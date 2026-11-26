@@ -267,8 +267,8 @@ export function createInitialState(): DormOSState {
           triggerEvent: 'Human.EnteredCar',
           priority: 20,
           cooldownMs: 2500,
-          triggerDescription: '人物上车出发',
-          actionSummary: '开启座舱空调并同步家庭进入离家节能模式',
+          triggerDescription: '人物进入车辆',
+          actionSummary: '自动开启座舱空调至设定温度，做好行车准备',
           lastTriggeredAt: null,
         },
         {

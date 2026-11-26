@@ -31,7 +31,12 @@ import {
   DAILY_SCHEDULE,
   getPositionForLocation,
   planAutonomousTransition,
+  planBoardCarEvents,
+  planDrivingDepartureEvents,
+  planWalkingLeaveEvents,
   resolveScheduleSlot,
+  shouldEmitEnteredCar,
+  shouldEmitLeftHome,
 } from '../src/core/humanEngine';
 import {
   APP_STAGE_LABEL,
@@ -1410,6 +1415,244 @@ runTest('VR-01', 'AUD-009: Stage version constants remain unified at Stage 5 acr
   const initial = createInitialState();
   assert.equal(initial.automation.logs[0]?.id, 'log_boot_5');
   assert.equal(initial.automation.logs[0]?.summary.startsWith(APP_STAGE_LABEL), true);
+});
+
+// =========================================================================
+// 6. AUD-002 Regression Tests (Human.LeftHome vs Human.EnteredCar Decoupling)
+// =========================================================================
+
+runTest('LH-01', 'AUD-002: Disabling rule_enter_car still runs rule_leave_home on departure; disabling rule_leave_home keeps home untouched', () => {
+  const homeComfort = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+  assert.equal(homeComfort.home.activeScene, 'home');
+  assert.equal(homeComfort.home.devices.light_living.kind === 'light' && homeComfort.home.devices.light_living.on, true);
+
+  // 1. Disable rule_enter_car, keep rule_leave_home enabled -> MANUAL_LEAVE_HOME turns home away, cabinAcOn stays false
+  const noEnterCar = dormOSReducer(homeComfort, {
+    type: 'AUTO_TOGGLE_RULE',
+    ruleId: 'rule_enter_car',
+  });
+  const afterLeave = dormOSReducer(noEnterCar, { type: 'MANUAL_LEAVE_HOME' });
+  assert.equal(afterLeave.human.location, 'outside');
+  assert.equal(afterLeave.car.location, 'away');
+  assert.equal(afterLeave.home.activeScene, 'away');
+  assert.equal(afterLeave.home.devices.light_living.kind === 'light' && afterLeave.home.devices.light_living.on, false);
+  assert.equal(afterLeave.home.devices.ac_living.kind === 'ac' && afterLeave.home.devices.ac_living.on, false);
+  assert.equal(afterLeave.home.devices.tv_living.kind === 'tv' && afterLeave.home.devices.tv_living.on, false);
+  assert.equal(afterLeave.car.cabinAcOn, false);
+  assert.equal(afterLeave.automation.logs[0]?.ruleId, 'rule_leave_home');
+
+  // Same for CAR_START_TRIP directly
+  const afterStartTrip = dormOSReducer(noEnterCar, { type: 'CAR_START_TRIP' });
+  assert.equal(afterStartTrip.home.activeScene, 'away');
+  assert.equal(afterStartTrip.car.cabinAcOn, false);
+
+  // 2. Disable rule_leave_home, keep rule_enter_car enabled -> ONLY cabinAcOn turns on; home stays 'home' with lights ON!
+  const noLeaveHome = dormOSReducer(homeComfort, {
+    type: 'AUTO_TOGGLE_RULE',
+    ruleId: 'rule_leave_home',
+  });
+  const afterLeaveOnlyCar = dormOSReducer(noLeaveHome, { type: 'MANUAL_LEAVE_HOME' });
+  assert.equal(afterLeaveOnlyCar.car.cabinAcOn, true);
+  assert.equal(afterLeaveOnlyCar.home.activeScene, 'home');
+  assert.equal(afterLeaveOnlyCar.home.devices.light_living.kind === 'light' && afterLeaveOnlyCar.home.devices.light_living.on, true);
+  assert.equal(afterLeaveOnlyCar.automation.logs[0]?.ruleId, 'rule_enter_car');
+});
+
+runTest('LH-02', 'AUD-002: Both rules enabled execute Human.LeftHome then Human.EnteredCar once each with zero duplicate away', () => {
+  const homeComfort = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+  const initialLogCount = homeComfort.automation.logs.length;
+
+  assert.deepEqual(
+    planDrivingDepartureEvents(homeComfort.human, homeComfort.car),
+    ['Human.LeftHome', 'Human.EnteredCar'],
+  );
+
+  const departed = dormOSReducer(homeComfort, { type: 'MANUAL_LEAVE_HOME' });
+  assert.equal(departed.home.activeScene, 'away');
+  assert.equal(departed.car.cabinAcOn, true);
+  assert.equal(departed.automation.logs.length, initialLogCount + 2);
+  // logs are newest-first: [0] = rule_enter_car (Human.EnteredCar), [1] = rule_leave_home (Human.LeftHome)
+  assert.equal(departed.automation.logs[0]?.ruleId, 'rule_enter_car');
+  assert.equal(departed.automation.logs[0]?.eventType, 'Human.EnteredCar');
+  assert.equal(departed.automation.logs[1]?.ruleId, 'rule_leave_home');
+  assert.equal(departed.automation.logs[1]?.eventType, 'Human.LeftHome');
+
+  // Evaluating Human.EnteredCar standalone must NOT alter home.activeScene or home devices
+  const soloEnter = evaluateAutomationRulesDetailed(homeComfort, {
+    eventType: 'Human.EnteredCar',
+    source: 'user',
+    now: 50000,
+  });
+  assert.deepEqual(soloEnter.executedRuleIds, ['rule_enter_car']);
+  assert.equal(soloEnter.nextState.car.cabinAcOn, true);
+  assert.equal(soloEnter.nextState.home.activeScene, 'home');
+  assert.equal(
+    soloEnter.nextState.home.devices.light_living.kind === 'light' &&
+      soloEnter.nextState.home.devices.light_living.on,
+    true,
+  );
+});
+
+runTest('LH-03', 'AUD-002: Stepped CAR_BOARD runs Human.EnteredCar once, CAR_EXIT cancels cleanly, and CAR_START_TRIP adds only Human.LeftHome', () => {
+  const homeComfort = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+
+  // 1. CAR_BOARD runs Human.EnteredCar via rule_enter_car (cabin AC on, home stays 'home' & lights ON)
+  assert.deepEqual(planBoardCarEvents(homeComfort.human, homeComfort.car), ['Human.EnteredCar']);
+  const boarded = dormOSReducer(homeComfort, { type: 'CAR_BOARD' });
+  assert.equal(boarded.human.location, 'garage');
+  assert.equal(boarded.human.inCar, true);
+  assert.equal(boarded.car.location, 'home');
+  assert.equal(boarded.car.cabinAcOn, true);
+  assert.equal(boarded.car.locked, false);
+  assert.equal(boarded.car.charging, false);
+  assert.equal(boarded.home.activeScene, 'home');
+  assert.equal(boarded.home.devices.light_living.kind === 'light' && boarded.home.devices.light_living.on, true);
+  assert.equal(boarded.automation.logs[0]?.ruleId, 'rule_enter_car');
+
+  // Duplicate CAR_BOARD is blocked as no-op
+  assert.deepEqual(planBoardCarEvents(boarded.human, boarded.car), []);
+  assert.equal(dormOSReducer(boarded, { type: 'CAR_BOARD' }), boarded);
+
+  // Disabling rule_enter_car before CAR_BOARD respects rule toggle (cabinAcOn stays false)
+  const enterCarDisabled = dormOSReducer(homeComfort, {
+    type: 'AUTO_TOGGLE_RULE',
+    ruleId: 'rule_enter_car',
+  });
+  const boardedRuleOff = dormOSReducer(enterCarDisabled, { type: 'CAR_BOARD' });
+  assert.equal(boardedRuleOff.human.inCar, true);
+  assert.equal(boardedRuleOff.car.cabinAcOn, false);
+
+  // 2. Mid-way cancel via CAR_EXIT: car locks & cabin AC turns off, home NEVER turned away
+  const cancelled = dormOSReducer(boarded, { type: 'CAR_EXIT' });
+  assert.equal(cancelled.human.location, 'entryway');
+  assert.equal(cancelled.human.inCar, false);
+  assert.equal(cancelled.car.locked, true);
+  assert.equal(cancelled.car.cabinAcOn, false);
+  assert.equal(cancelled.home.activeScene, 'home');
+  assert.equal(cancelled.home.devices.light_living.kind === 'light' && cancelled.home.devices.light_living.on, true);
+
+  // 3. Proceeding from CAR_BOARD -> CAR_START_TRIP emits ONLY Human.LeftHome (no duplicate Human.EnteredCar)
+  const logsAfterBoard = boarded.automation.logs.length;
+  assert.deepEqual(planDrivingDepartureEvents(boarded.human, boarded.car), ['Human.LeftHome']);
+  const started = dormOSReducer(boarded, { type: 'CAR_START_TRIP' });
+  assert.equal(started.home.activeScene, 'away');
+  assert.equal(started.car.location, 'away');
+  assert.equal(started.car.cabinAcOn, true);
+  assert.equal(started.automation.logs.length, logsAfterBoard + 1);
+  assert.equal(started.automation.logs[0]?.ruleId, 'rule_leave_home');
+});
+
+runTest('LH-04', 'AUD-002: Walking leave, entryway->drive dedup, duplicate departure guard, & autonomous 15:00->15:20 vs direct 15:30 jump', () => {
+  const homeComfort = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+
+  // 1. Walking leave via MANUAL_SET_ACTIVITY('leaving'): emits ONLY Human.LeftHome, car untouched
+  assert.deepEqual(planWalkingLeaveEvents(homeComfort.human), ['Human.LeftHome']);
+  assert.equal(shouldEmitEnteredCar(homeComfort.human, homeComfort.car, 'walk'), false);
+  const walkingLeft = dormOSReducer(homeComfort, {
+    type: 'MANUAL_SET_ACTIVITY',
+    activity: 'leaving',
+  });
+  assert.equal(walkingLeft.human.location, 'entryway');
+  assert.equal(walkingLeft.human.activity, 'leaving');
+  assert.equal(walkingLeft.human.inCar, false);
+  assert.equal(walkingLeft.home.activeScene, 'away');
+  assert.equal(walkingLeft.car.location, 'home');
+  assert.equal(walkingLeft.car.cabinAcOn, false);
+  assert.equal(walkingLeft.automation.logs[0]?.ruleId, 'rule_leave_home');
+
+  // 2. Departing by car after entryway leaving emits ONLY Human.EnteredCar (Human.LeftHome not duplicated)
+  assert.equal(shouldEmitLeftHome(walkingLeft.human), false);
+  assert.deepEqual(planDrivingDepartureEvents(walkingLeft.human, walkingLeft.car), ['Human.EnteredCar']);
+  const logCountAtEntryway = walkingLeft.automation.logs.length;
+  const droveAfterEntry = dormOSReducer(walkingLeft, { type: 'MANUAL_LEAVE_HOME' });
+  assert.equal(droveAfterEntry.automation.logs.length, logCountAtEntryway + 1);
+  assert.equal(droveAfterEntry.automation.logs[0]?.ruleId, 'rule_enter_car');
+  assert.equal(droveAfterEntry.car.cabinAcOn, true);
+
+  // 3. Duplicate MANUAL_LEAVE_HOME / CAR_START_TRIP when already outside is strict no-op (no extra battery drain)
+  const batteryBeforeDup = droveAfterEntry.car.batteryPercent;
+  assert.equal(dormOSReducer(droveAfterEntry, { type: 'MANUAL_LEAVE_HOME' }), droveAfterEntry);
+  assert.equal(dormOSReducer(droveAfterEntry, { type: 'CAR_START_TRIP' }), droveAfterEntry);
+  assert.equal(droveAfterEntry.car.batteryPercent, batteryBeforeDup);
+
+  // 4. Autonomous schedule: sequential 15:00 -> 15:20 vs direct living -> 15:30 jump
+  const slotLeave = resolveScheduleSlot(905); // 15:05 afternoon_leave
+  const slotDrive = resolveScheduleSlot(930); // 15:30 afternoon_drive
+
+  const seqStep1 = planAutonomousTransition(homeComfort.human, homeComfort.car, slotLeave);
+  assert.deepEqual(seqStep1.automationEvents, ['Human.LeftHome']);
+  const seqStep2 = planAutonomousTransition(walkingLeft.human, walkingLeft.car, slotDrive);
+  assert.deepEqual(seqStep2.automationEvents, ['Human.EnteredCar']);
+
+  const directJump = planAutonomousTransition(homeComfort.human, homeComfort.car, slotDrive);
+  assert.deepEqual(directJump.automationEvents, ['Human.LeftHome', 'Human.EnteredCar']);
+
+  // Autonomous Human.EnteredCar predicate strictly requires car.location === 'home' && !inCar
+  const approachingCar = { ...homeComfort.car, location: 'approaching' as const, tripStatus: 'returning' as const };
+  const jumpWithApproachingCar = planAutonomousTransition(homeComfort.human, approachingCar, slotDrive);
+  assert.deepEqual(jumpWithApproachingCar.automationEvents, ['Human.LeftHome']);
+});
+
+runTest('LH-05', 'AUD-002: When car is already away while human is at home, walking leave works but board/drive actions are blocked', () => {
+  const homeComfort = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+  const desyncState: DormOSState = {
+    ...homeComfort,
+    human: {
+      ...homeComfort.human,
+      location: 'living',
+      activity: 'idle',
+      inCar: false,
+    },
+    car: {
+      ...homeComfort.car,
+      location: 'away',
+      tripStatus: 'driving_out',
+      locked: false,
+      charging: false,
+      cabinAcOn: false,
+    },
+  };
+
+  // 1. Walking leave MUST succeed (depends strictly on human state, never blocked by car.location === 'away')
+  assert.equal(shouldEmitLeftHome(desyncState.human), true);
+  assert.deepEqual(planWalkingLeaveEvents(desyncState.human), ['Human.LeftHome']);
+  const walkedOut = dormOSReducer(desyncState, {
+    type: 'MANUAL_SET_ACTIVITY',
+    activity: 'leaving',
+  });
+  assert.equal(walkedOut.home.activeScene, 'away');
+  assert.equal(walkedOut.home.devices.light_living.kind === 'light' && walkedOut.home.devices.light_living.on, false);
+  assert.equal(walkedOut.automation.logs[0]?.ruleId, 'rule_leave_home');
+  assert.equal(walkedOut.car.cabinAcOn, false);
+
+  // 2. Boarding & driving actions MUST be blocked when car is already away (no forged Human.EnteredCar, no battery drain)
+  assert.equal(shouldEmitEnteredCar(desyncState.human, desyncState.car, 'board'), false);
+  assert.equal(shouldEmitEnteredCar(desyncState.human, desyncState.car, 'drive'), false);
+  assert.deepEqual(planBoardCarEvents(desyncState.human, desyncState.car), []);
+  assert.deepEqual(planDrivingDepartureEvents(desyncState.human, desyncState.car), []);
+
+  assert.equal(dormOSReducer(desyncState, { type: 'CAR_BOARD' }), desyncState);
+  assert.equal(dormOSReducer(desyncState, { type: 'CAR_START_TRIP' }), desyncState);
+  assert.equal(dormOSReducer(desyncState, { type: 'MANUAL_LEAVE_HOME' }), desyncState);
+  assert.equal(
+    dormOSReducer(desyncState, { type: 'MANUAL_SET_ACTIVITY', activity: 'driving' }),
+    desyncState,
+  );
 });
 
 // =========================================================================

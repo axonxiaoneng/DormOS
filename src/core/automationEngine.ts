@@ -307,22 +307,16 @@ function executeSingleRule(
     }
 
     case 'rule_enter_car': {
-      const nextDevices = applySceneToDevices(
-        state.home.devices,
-        'away',
-        outdoorTemp,
-      );
       return {
         nextState: {
           ...state,
-          home: { ...state.home, activeScene: 'away', devices: nextDevices },
           car: {
             ...state.car,
             cabinAcOn: true,
           },
         },
-        summary: `座舱空调已开启 (${state.car.cabinTargetTemp}°C)，家庭同步切换「离家节能」`,
-        downstreamEvent: 'Scene.Activated',
+        summary: `座舱空调已开启 (${state.car.cabinTargetTemp}°C)，车辆就绪待发`,
+        downstreamEvent: 'Device.Changed',
       };
     }
 

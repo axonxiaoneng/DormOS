@@ -187,6 +187,78 @@ export function getPositionForLocation(location: HumanLocationId): {
   return { x: anchor.x, y: anchor.y };
 }
 
+function hasHumanLeftAtEntryway(
+  human: Pick<HumanState, 'location' | 'activity' | 'inCar'>,
+): boolean {
+  return (
+    human.location === 'entryway' &&
+    human.activity === 'leaving' &&
+    !human.inCar
+  );
+}
+
+/**
+ * Independent home-departure semantic predicate (AUD-002):
+ * Depends strictly on human state and NEVER on car.location.
+ */
+export function shouldEmitLeftHome(
+  human: Pick<HumanState, 'location' | 'activity' | 'inCar'>,
+): boolean {
+  return human.location !== 'outside' && !hasHumanLeftAtEntryway(human);
+}
+
+/**
+ * Independent car-entry semantic predicate (AUD-002):
+ * Requires explicit board/drive intent, human not already in car, and car physically parked at home.
+ */
+export function shouldEmitEnteredCar(
+  human: Pick<HumanState, 'inCar'>,
+  car: Pick<CarState, 'location'>,
+  intent: 'walk' | 'board' | 'drive',
+): boolean {
+  if (intent === 'walk') {
+    return false;
+  }
+  return !human.inCar && car.location === 'home';
+}
+
+/** Walking / non-driving home departure: emits Human.LeftHome only, independent of car.location */
+export function planWalkingLeaveEvents(
+  human: Pick<HumanState, 'location' | 'activity' | 'inCar'>,
+): DormEventType[] {
+  return shouldEmitLeftHome(human) ? ['Human.LeftHome'] : [];
+}
+
+/** Boarding car parked at home: emits Human.EnteredCar only (does not leave home yet) */
+export function planBoardCarEvents(
+  human: Pick<HumanState, 'inCar'>,
+  car: Pick<CarState, 'location'>,
+): DormEventType[] {
+  return shouldEmitEnteredCar(human, car, 'board') ? ['Human.EnteredCar'] : [];
+}
+
+/**
+ * Driving departure (MANUAL_LEAVE_HOME / CAR_START_TRIP / MANUAL_SET_ACTIVITY('driving')):
+ * - Rejects duplicate departure when human is already outside or car is already away.
+ * - Plans Human.LeftHome and Human.EnteredCar independently from the pre-action snapshot.
+ */
+export function planDrivingDepartureEvents(
+  human: Pick<HumanState, 'location' | 'activity' | 'inCar'>,
+  car: Pick<CarState, 'location'>,
+): DormEventType[] {
+  if (human.location === 'outside' || car.location === 'away') {
+    return [];
+  }
+  const events: DormEventType[] = [];
+  if (shouldEmitLeftHome(human)) {
+    events.push('Human.LeftHome');
+  }
+  if (shouldEmitEnteredCar(human, car, 'drive')) {
+    events.push('Human.EnteredCar');
+  }
+  return events;
+}
+
 export interface AutonomousTransitionPlan {
   /** Whether human state or schedule label needs syncing to targetSlot */
   needsHumanUpdate: boolean;
@@ -268,9 +340,24 @@ export function planAutonomousTransition(
     pushUnique('Human.WokeUp');
   }
 
+  // AUD-002: Jumping directly from inside home to outside/driving must still emit Human.LeftHome first
+  if (targetIsOutside && shouldEmitLeftHome(prevHuman)) {
+    pushUnique('Human.LeftHome');
+  }
+
   // Step 2: Emit target slot's semantic entry event (or infer from target state transition)
   if (targetSlot.entryEvent) {
-    pushUnique(targetSlot.entryEvent);
+    if (targetSlot.entryEvent === 'Human.EnteredCar') {
+      if (shouldEmitEnteredCar(prevHuman, prevCar, 'drive')) {
+        pushUnique('Human.EnteredCar');
+      }
+    } else if (targetSlot.entryEvent === 'Human.LeftHome') {
+      if (shouldEmitLeftHome(prevHuman)) {
+        pushUnique('Human.LeftHome');
+      }
+    } else {
+      pushUnique(targetSlot.entryEvent);
+    }
   } else if (targetIsSleeping && !prevWasSleeping) {
     // Covers afternoon_nap (13:30 卧室午后小憩) transitioning from awake -> bedroom resting
     pushUnique('Human.EnteredBedroomSleep');
