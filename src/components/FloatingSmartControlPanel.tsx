@@ -308,7 +308,8 @@ export function FloatingSmartControlPanel({
   const humanRoom = ROOM_NAMES[state.human.location] ?? '家中';
   const humanActivity = ACTIVITY_META[state.human.activity]?.shortLabel ?? '居家';
   const isAuto = state.human.controlMode === 'autonomous';
-  const isOutside = state.human.location === 'outside';
+  const isOnTrip =
+    state.human.location === 'outside' || state.car.location !== 'home';
 
   const scrollTabsBy = (delta: number) => {
     tabsRef.current?.scrollBy({ left: delta, behavior: 'smooth' });
@@ -470,7 +471,7 @@ export function FloatingSmartControlPanel({
                   type="button"
                   tabIndex={expanded && humanDrawerOpen ? 0 : -1}
                   className={`aqua-chip-btn aqua-chip-btn--mini${
-                    state.human.activity === 'idle' && !isOutside ? ' is-active' : ''
+                    state.human.activity === 'idle' && !isOnTrip ? ' is-active' : ''
                   }`}
                   onClick={() => setHumanActivity('idle')}
                 >
@@ -480,11 +481,11 @@ export function FloatingSmartControlPanel({
                   type="button"
                   tabIndex={expanded && humanDrawerOpen ? 0 : -1}
                   className={`aqua-chip-btn aqua-chip-btn--mini${
-                    isOutside ? ' is-active-green' : ''
+                    isOnTrip ? ' is-active-green' : ''
                   }`}
-                  onClick={() => (isOutside ? bringHumanHome() : sendHumanOut())}
+                  onClick={() => (isOnTrip ? bringHumanHome() : sendHumanOut())}
                 >
-                  {isOutside ? '回家' : '出门'}
+                  {isOnTrip ? '回家' : '出门'}
                 </button>
               </div>
             </div>

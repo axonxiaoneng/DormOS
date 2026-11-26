@@ -239,14 +239,15 @@ export function planBoardCarEvents(
 
 /**
  * Driving departure (MANUAL_LEAVE_HOME / CAR_START_TRIP / MANUAL_SET_ACTIVITY('driving')):
- * - Rejects duplicate departure when human is already outside or car is already away.
- * - Plans Human.LeftHome and Human.EnteredCar independently from the pre-action snapshot.
+ * - Rejects departure unless the car is physically parked at home and the human is not already outside
+ *   (AUD-008: blocks both 'away' and 'approaching' to prevent lifecycle regression & duplicate battery drain).
+ * - Plans Human.LeftHome and Human.EnteredCar independently from the pre-action snapshot (AUD-002).
  */
 export function planDrivingDepartureEvents(
   human: Pick<HumanState, 'location' | 'activity' | 'inCar'>,
   car: Pick<CarState, 'location'>,
 ): DormEventType[] {
-  if (human.location === 'outside' || car.location === 'away') {
+  if (human.location === 'outside' || car.location !== 'home') {
     return [];
   }
   const events: DormEventType[] = [];

@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState } from 'react';
 import { ACTIVITY_META } from '../core/humanEngine';
 import { useDormOS } from '../core/store';
 
@@ -27,38 +26,13 @@ export function CarPage() {
     startCarTrip,
     approachHomeInCar,
     completeCarReturn,
+    tripDemoRunning,
+    startTripDemo,
+    stopTripDemo,
     setActivePage,
   } = useDormOS();
 
   const { car, human, home, environment } = state;
-  const [demoRunning, setDemoRunning] = useState(false);
-  const demoTimersRef = useRef<number[]>([]);
-
-  const clearDemoTimers = () => {
-    demoTimersRef.current.forEach((id) => window.clearTimeout(id));
-    demoTimersRef.current = [];
-    setDemoRunning(false);
-  };
-
-  useEffect(() => {
-    return () => {
-      demoTimersRef.current.forEach((id) => window.clearTimeout(id));
-    };
-  }, []);
-
-  const runGuidedTripDemo = () => {
-    clearDemoTimers();
-    setDemoRunning(true);
-    boardCar();
-    const t1 = window.setTimeout(() => startCarTrip(), 1400);
-    const t2 = window.setTimeout(() => approachHomeInCar(), 3400);
-    const t3 = window.setTimeout(() => {
-      completeCarReturn();
-      setDemoRunning(false);
-      demoTimersRef.current = [];
-    }, 5400);
-    demoTimersRef.current = [t1, t2, t3];
-  };
 
   const atHome = car.location === 'home';
   const isDrivingOut = car.location === 'away';
@@ -287,11 +261,12 @@ export function CarPage() {
           <button
             type="button"
             className={`aqua-btn aqua-btn--sm ${
-              demoRunning ? 'aqua-btn--sun' : 'aqua-btn--green'
+              tripDemoRunning ? 'aqua-btn--sun' : 'aqua-btn--green'
             }`}
-            onClick={() => (demoRunning ? clearDemoTimers() : runGuidedTripDemo())}
+            disabled={!tripDemoRunning && !atHome}
+            onClick={() => (tripDemoRunning ? stopTripDemo() : startTripDemo())}
           >
-            <span>{demoRunning ? '停止出行演示' : '一键模拟完整出行'}</span>
+            <span>{tripDemoRunning ? '停止出行演示' : '一键模拟完整出行'}</span>
           </button>
         </div>
 
@@ -313,10 +288,7 @@ export function CarPage() {
               human.inCar && atHome ? 'aqua-btn--green' : 'aqua-btn--neutral'
             }`}
             disabled={!atHome || human.inCar}
-            onClick={() => {
-              clearDemoTimers();
-              boardCar();
-            }}
+            onClick={boardCar}
           >
             <span>1. 人物上车</span>
           </button>
@@ -325,10 +297,7 @@ export function CarPage() {
             type="button"
             className="aqua-btn aqua-btn--sm aqua-btn--neutral"
             disabled={!atHome || !human.inCar}
-            onClick={() => {
-              clearDemoTimers();
-              exitCar();
-            }}
+            onClick={exitCar}
           >
             <span>下车回屋</span>
           </button>
@@ -338,11 +307,8 @@ export function CarPage() {
             className={`aqua-btn aqua-btn--sm ${
               isDrivingOut ? '' : 'aqua-btn--neutral'
             }`}
-            disabled={isDrivingOut}
-            onClick={() => {
-              clearDemoTimers();
-              startCarTrip();
-            }}
+            disabled={!atHome}
+            onClick={startCarTrip}
           >
             <span>2. 驾车出发（离家）</span>
           </button>
@@ -353,10 +319,7 @@ export function CarPage() {
               isApproaching ? 'aqua-btn--sun' : 'aqua-btn--neutral'
             }`}
             disabled={!isDrivingOut}
-            onClick={() => {
-              clearDemoTimers();
-              approachHomeInCar();
-            }}
+            onClick={approachHomeInCar}
           >
             <span>3. 返程接近家（迎宾）</span>
           </button>
@@ -364,11 +327,8 @@ export function CarPage() {
           <button
             type="button"
             className="aqua-btn aqua-btn--sm aqua-btn--green"
-            disabled={atHome && !human.inCar}
-            onClick={() => {
-              clearDemoTimers();
-              completeCarReturn();
-            }}
+            disabled={atHome}
+            onClick={completeCarReturn}
           >
             <span>4. 停库回家</span>
           </button>

@@ -54,9 +54,17 @@ import {
   STORAGE_KEY,
 } from '../src/core/storage';
 import {
+  canApproachHomeInCar,
+  canCompleteCarReturn,
+  canExitCar,
   dormOSReducer,
   resolveNextStorageStatus,
 } from '../src/core/store';
+import {
+  createTripDemoCoordinator,
+  planTripDemoSteps,
+  type TripDemoStepKind,
+} from '../src/core/tripDemoController';
 import type {
   CarLocation,
   DormOSState,
@@ -1653,6 +1661,551 @@ runTest('LH-05', 'AUD-002: When car is already away while human is at home, walk
     dormOSReducer(desyncState, { type: 'MANUAL_SET_ACTIVITY', activity: 'driving' }),
     desyncState,
   );
+});
+
+// =========================================================================
+// 7. AUD-008 Regression Tests (Vehicle Lifecycle Guards & Global Trip Demo)
+// =========================================================================
+
+function createFakeTimerHarness() {
+  let now = 0;
+  let nextId = 1;
+  const tasks = new Map<number, { due: number; fn: () => void; cancelled: boolean }>();
+
+  const setTimer = (fn: () => void, ms: number): number => {
+    const id = nextId++;
+    tasks.set(id, { due: now + ms, fn, cancelled: false });
+    return id;
+  };
+
+  const clearTimer = (id: number) => {
+    const task = tasks.get(id);
+    if (task) {
+      task.cancelled = true;
+      tasks.delete(id);
+    }
+  };
+
+  const advanceBy = (deltaMs: number) => {
+    const target = now + deltaMs;
+    while (true) {
+      let earliestId: number | null = null;
+      let earliestDue = Number.POSITIVE_INFINITY;
+      for (const [id, t] of tasks.entries()) {
+        if (!t.cancelled && t.due <= target && t.due < earliestDue) {
+          earliestDue = t.due;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) {
+        break;
+      }
+      const task = tasks.get(earliestId)!;
+      tasks.delete(earliestId);
+      now = task.due;
+      task.fn();
+    }
+    now = target;
+  };
+
+  return {
+    setTimer,
+    clearTimer,
+    advanceBy,
+    pendingCount: () => tasks.size,
+    getNow: () => now,
+  };
+}
+
+function createProviderDemoHarness(initial: DormOSState, timers: ReturnType<typeof createFakeTimerHarness>) {
+  let current = initial;
+  const observedEvents: string[] = [];
+  const runningHistory: boolean[] = [];
+
+  const performStep = (step: TripDemoStepKind): boolean => {
+    const pre = current;
+    if (step === 'board') {
+      const evts = planBoardCarEvents(pre.human, pre.car);
+      if (evts.length === 0) return false;
+      current = dormOSReducer(pre, { type: 'CAR_BOARD' });
+      observedEvents.push(...evts);
+      return true;
+    }
+    if (step === 'start_trip') {
+      const evts = planDrivingDepartureEvents(pre.human, pre.car);
+      if (evts.length === 0) return false;
+      current = dormOSReducer(pre, { type: 'CAR_START_TRIP' });
+      observedEvents.push(...evts);
+      return true;
+    }
+    if (step === 'approach') {
+      if (!canApproachHomeInCar(pre.car)) return false;
+      current = dormOSReducer(pre, { type: 'CAR_APPROACH_HOME' });
+      observedEvents.push('Car.ApproachingHome');
+      return true;
+    }
+    if (!canCompleteCarReturn(pre.human, pre.car)) return false;
+    current = dormOSReducer(pre, { type: 'CAR_COMPLETE_RETURN' });
+    observedEvents.push('Human.ArrivedHome');
+    return true;
+  };
+
+  const coordinator = createTripDemoCoordinator({
+    getState: () => current,
+    executeStep: performStep,
+    onRunningChange: (r) => runningHistory.push(r),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  // Public manual overrides (mirror DormOSProvider: stop demo first, check exact same guards)
+  const manualMoveHuman = (roomId: RoomId) => {
+    coordinator.stop();
+    const wasAway = current.human.location === 'outside' || current.car.location !== 'home';
+    current = dormOSReducer(current, { type: 'MANUAL_MOVE_HUMAN', roomId });
+    observedEvents.push(wasAway ? 'Human.ArrivedHome' : 'Human.MovedRoom');
+  };
+
+  const manualSetAutonomous = () => {
+    coordinator.stop();
+    current = dormOSReducer(current, { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+  };
+
+  const manualReset = () => {
+    coordinator.stop();
+    current = dormOSReducer(current, { type: 'RESET_STATE', nextState: createInitialState() });
+  };
+
+  return {
+    coordinator,
+    getState: () => current,
+    setStateExternal: (next: DormOSState) => {
+      current = next;
+    },
+    observedEvents,
+    runningHistory,
+    manualMoveHuman,
+    manualSetAutonomous,
+    manualReset,
+  };
+}
+
+runTest('VL-01', 'AUD-008: approaching state blocks departure/board/exit/re-approach with zero battery drain or welcome disruption', () => {
+  const homeComfort = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+  const awayState = dormOSReducer(homeComfort, { type: 'CAR_START_TRIP' });
+  const approachingState = dormOSReducer(awayState, { type: 'CAR_APPROACH_HOME' });
+
+  assert.equal(approachingState.car.location, 'approaching');
+  assert.equal(approachingState.car.tripStatus, 'returning');
+  assert.equal(approachingState.human.location, 'garage');
+  assert.equal(approachingState.human.activity, 'returning');
+  assert.equal(approachingState.human.inCar, true);
+  assert.equal(
+    approachingState.home.devices.ac_living.kind === 'ac' &&
+      approachingState.home.devices.ac_living.on,
+    true,
+  );
+  assert.equal(
+    approachingState.home.devices.light_entryway.kind === 'light' &&
+      approachingState.home.devices.light_entryway.on,
+    true,
+  );
+
+  const batteryBefore = approachingState.car.batteryPercent;
+  const logCountBefore = approachingState.automation.logs.length;
+
+  // All illegal guards must evaluate false/empty so Provider emits ZERO phantom events
+  assert.deepEqual(planDrivingDepartureEvents(approachingState.human, approachingState.car), []);
+  assert.deepEqual(planBoardCarEvents(approachingState.human, approachingState.car), []);
+  assert.equal(canExitCar(approachingState.human, approachingState.car), false);
+  assert.equal(canApproachHomeInCar(approachingState.car), false);
+  assert.equal(canCompleteCarReturn(approachingState.human, approachingState.car), true);
+
+  // Every illegal Action must return exact same state reference (zero battery drain, zero log growth)
+  const blockedActions = [
+    { type: 'CAR_START_TRIP' as const },
+    { type: 'MANUAL_LEAVE_HOME' as const },
+    { type: 'MANUAL_SET_ACTIVITY' as const, activity: 'driving' as const },
+    { type: 'CAR_BOARD' as const },
+    { type: 'CAR_EXIT' as const },
+    { type: 'CAR_APPROACH_HOME' as const },
+    { type: 'MANUAL_SET_ACTIVITY' as const, activity: 'returning' as const },
+  ];
+
+  for (const act of blockedActions) {
+    const out = dormOSReducer(approachingState, act);
+    assert.equal(out, approachingState, `Action ${act.type} must be blocked in approaching state`);
+    assert.equal(out.car.batteryPercent, batteryBefore);
+    assert.equal(out.automation.logs.length, logCountBefore);
+  }
+
+  // Welcome devices remain ON untouched
+  assert.equal(
+    approachingState.home.devices.ac_living.kind === 'ac' &&
+      approachingState.home.devices.ac_living.on,
+    true,
+  );
+  assert.equal(
+    approachingState.home.devices.light_entryway.kind === 'light' &&
+      approachingState.home.devices.light_entryway.on,
+    true,
+  );
+
+  // Only completion of return is legal from approaching -> transitions cleanly to home
+  const arrived = dormOSReducer(approachingState, { type: 'CAR_COMPLETE_RETURN' });
+  assert.equal(arrived.car.location, 'home');
+  assert.equal(arrived.car.tripStatus, 'parked');
+  assert.equal(arrived.car.locked, true);
+  assert.equal(arrived.car.cabinAcOn, false);
+  assert.equal(arrived.human.location, 'living');
+  assert.equal(arrived.human.inCar, false);
+  assert.equal(arrived.home.activeScene, 'home');
+  assert.equal(arrived.car.batteryPercent, batteryBefore);
+});
+
+runTest('VL-02', 'AUD-008: Full S0/S1/S2 illegal transition guard matrix preserves reference equality, battery, and logs', () => {
+  // S0: parked at home, human not in car
+  const s0 = createInitialState();
+  const s0Battery = s0.car.batteryPercent;
+  const s0Logs = s0.automation.logs.length;
+
+  assert.equal(canExitCar(s0.human, s0.car), false);
+  assert.equal(canApproachHomeInCar(s0.car), false);
+  assert.equal(canCompleteCarReturn(s0.human, s0.car), false);
+
+  for (const act of [
+    { type: 'CAR_EXIT' as const },
+    { type: 'CAR_APPROACH_HOME' as const },
+    { type: 'MANUAL_SET_ACTIVITY' as const, activity: 'returning' as const },
+    { type: 'CAR_COMPLETE_RETURN' as const },
+    { type: 'MANUAL_RETURN_HOME' as const },
+  ]) {
+    const out = dormOSReducer(s0, act);
+    assert.equal(out, s0, `S0 must block ${act.type}`);
+    assert.equal(out.car.batteryPercent, s0Battery);
+    assert.equal(out.automation.logs.length, s0Logs);
+  }
+
+  // S1: parked at home, human boarded in car -> 4. complete return MUST be blocked (only CAR_EXIT cancels)
+  const s1 = dormOSReducer(s0, { type: 'CAR_BOARD' });
+  const s1Battery = s1.car.batteryPercent;
+  const s1Logs = s1.automation.logs.length;
+
+  assert.equal(canExitCar(s1.human, s1.car), true);
+  assert.equal(canApproachHomeInCar(s1.car), false);
+  assert.equal(canCompleteCarReturn(s1.human, s1.car), false);
+
+  for (const act of [
+    { type: 'CAR_BOARD' as const },
+    { type: 'CAR_APPROACH_HOME' as const },
+    { type: 'MANUAL_SET_ACTIVITY' as const, activity: 'returning' as const },
+    { type: 'CAR_COMPLETE_RETURN' as const },
+    { type: 'MANUAL_RETURN_HOME' as const },
+  ]) {
+    const out = dormOSReducer(s1, act);
+    assert.equal(out, s1, `S1 must block ${act.type}`);
+    assert.equal(out.car.batteryPercent, s1Battery);
+    assert.equal(out.automation.logs.length, s1Logs);
+  }
+
+  // S2: away driving out -> blocks board/exit/departure/lock/charge; allows approach & direct return
+  const s2 = dormOSReducer(s1, { type: 'CAR_START_TRIP' });
+  const s2Battery = s2.car.batteryPercent;
+  const s2Logs = s2.automation.logs.length;
+
+  assert.equal(canExitCar(s2.human, s2.car), false);
+  assert.equal(canApproachHomeInCar(s2.car), true);
+  assert.equal(canCompleteCarReturn(s2.human, s2.car), true);
+
+  for (const act of [
+    { type: 'CAR_BOARD' as const },
+    { type: 'CAR_EXIT' as const },
+    { type: 'CAR_START_TRIP' as const },
+    { type: 'MANUAL_LEAVE_HOME' as const },
+    { type: 'MANUAL_SET_ACTIVITY' as const, activity: 'driving' as const },
+    { type: 'CAR_TOGGLE_LOCK' as const },
+    { type: 'CAR_TOGGLE_CHARGING' as const },
+  ]) {
+    const out = dormOSReducer(s2, act);
+    assert.equal(out, s2, `S2 must block ${act.type}`);
+    assert.equal(out.car.batteryPercent, s2Battery);
+    assert.equal(out.automation.logs.length, s2Logs);
+  }
+
+  // MANUAL_SET_ACTIVITY('returning') from S2 succeeds cleanly
+  const returningFromS2 = dormOSReducer(s2, {
+    type: 'MANUAL_SET_ACTIVITY',
+    activity: 'returning',
+  });
+  assert.equal(returningFromS2.car.location, 'approaching');
+  assert.equal(returningFromS2.car.batteryPercent, s2Battery - 3);
+});
+
+runTest('VL-03', 'AUD-008: Global trip demo integrates with real reducer (S0 4-step 5400ms, S1 3-step 4000ms, S2/S3 rejected)', () => {
+  // 1. S0 full 4-step round-trip (5400ms total)
+  const timers0 = createFakeTimerHarness();
+  const initial0 = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+  const startBattery = initial0.car.batteryPercent;
+  const h0 = createProviderDemoHarness(initial0, timers0);
+
+  assert.equal(planTripDemoSteps(initial0.human, initial0.car).length, 4);
+  assert.equal(h0.coordinator.start(), true);
+  assert.equal(h0.coordinator.isRunning(), true);
+  // t=0ms: boarded at home (cabin AC on, home still 'home')
+  assert.equal(h0.getState().car.location, 'home');
+  assert.equal(h0.getState().human.inCar, true);
+  assert.equal(h0.getState().car.cabinAcOn, true);
+  assert.equal(h0.getState().home.activeScene, 'home');
+  assert.equal(timers0.pendingCount(), 1);
+
+  // t=1400ms: departed (away, -5% battery, home 'away', only Human.LeftHome added)
+  timers0.advanceBy(1400);
+  assert.equal(h0.getState().car.location, 'away');
+  assert.equal(h0.getState().human.location, 'outside');
+  assert.equal(h0.getState().home.activeScene, 'away');
+  assert.equal(h0.getState().car.batteryPercent, startBattery - 5);
+  assert.equal(h0.coordinator.isRunning(), true);
+
+  // t=3400ms (+2000ms): approaching (-3% more battery, welcome AC/light on)
+  timers0.advanceBy(2000);
+  assert.equal(h0.getState().car.location, 'approaching');
+  assert.equal(h0.getState().car.batteryPercent, startBattery - 8);
+  assert.equal(h0.coordinator.isRunning(), true);
+
+  // t=5400ms (+2000ms): returned home (parked, locked, cabinAc off, home scene, charging on, running=false)
+  timers0.advanceBy(2000);
+  assert.equal(h0.getState().car.location, 'home');
+  assert.equal(h0.getState().car.locked, true);
+  assert.equal(h0.getState().car.cabinAcOn, false);
+  assert.equal(h0.getState().car.charging, true);
+  assert.equal(h0.getState().home.activeScene, 'home');
+  assert.equal(h0.getState().car.batteryPercent, startBattery - 8);
+  assert.equal(h0.coordinator.isRunning(), false);
+  assert.equal(timers0.pendingCount(), 0);
+  assert.deepEqual(h0.observedEvents, [
+    'Human.EnteredCar',
+    'Human.LeftHome',
+    'Car.ApproachingHome',
+    'Human.ArrivedHome',
+  ]);
+  assert.deepEqual(h0.runningHistory, [true, false]);
+
+  // 2. S1 already-boarded 3-step round-trip (4000ms total, zero duplicate Human.EnteredCar)
+  const timers1 = createFakeTimerHarness();
+  const boarded = dormOSReducer(initial0, { type: 'CAR_BOARD' });
+  const h1 = createProviderDemoHarness(boarded, timers1);
+  assert.equal(planTripDemoSteps(boarded.human, boarded.car).length, 3);
+  assert.equal(h1.coordinator.start(), true);
+  assert.equal(h1.getState().car.location, 'away'); // immediate departure at t=0
+  timers1.advanceBy(2000);
+  assert.equal(h1.getState().car.location, 'approaching');
+  timers1.advanceBy(2000);
+  assert.equal(h1.getState().car.location, 'home');
+  assert.equal(h1.coordinator.isRunning(), false);
+  assert.deepEqual(h1.observedEvents, [
+    'Human.LeftHome',
+    'Car.ApproachingHome',
+    'Human.ArrivedHome',
+  ]);
+
+  // 3. S2 (away) and S3 (approaching) reject start() with zero timers
+  const awaySt = dormOSReducer(initial0, { type: 'CAR_START_TRIP' });
+  const approachSt = dormOSReducer(awaySt, { type: 'CAR_APPROACH_HOME' });
+  for (const st of [awaySt, approachSt]) {
+    const t = createFakeTimerHarness();
+    const h = createProviderDemoHarness(st, t);
+    assert.deepEqual(planTripDemoSteps(st.human, st.car), []);
+    assert.equal(h.coordinator.start(), false);
+    assert.equal(h.coordinator.isRunning(), false);
+    assert.equal(t.pendingCount(), 0);
+    assert.deepEqual(h.observedEvents, []);
+  }
+});
+
+runTest('VL-04', 'AUD-008: Provider-owned demo survives page switches & manual takeover aborts remaining steps cleanly', () => {
+  // 1. Page switch simulation: CarPage unmounts at t=500ms while Provider coordinator remains alive
+  const timers = createFakeTimerHarness();
+  const h = createProviderDemoHarness(createInitialState(), timers);
+  let carPageMounted = true;
+  assert.equal(h.coordinator.start(), true);
+  timers.advanceBy(500);
+  carPageMounted = false; // user switches to HomePage to watch live automation
+  assert.equal(carPageMounted, false);
+  timers.advanceBy(4900); // full remaining duration passes while CarPage is unmounted
+  assert.equal(h.getState().car.location, 'home');
+  assert.equal(h.getState().home.activeScene, 'home');
+  assert.equal(h.coordinator.isRunning(), false);
+
+  // 2. Manual takeover mid-demo (at t=1400ms in 'away') aborts remaining approach/return steps
+  const timers2 = createFakeTimerHarness();
+  const h2 = createProviderDemoHarness(createInitialState(), timers2);
+  assert.equal(h2.coordinator.start(), true);
+  timers2.advanceBy(1400);
+  assert.equal(h2.getState().car.location, 'away');
+
+  h2.manualMoveHuman('bedroom');
+  assert.equal(h2.coordinator.isRunning(), false);
+  assert.equal(timers2.pendingCount(), 0);
+  const stateAfterManual = h2.getState();
+  const eventsAfterManual = [...h2.observedEvents];
+
+  // Advance 10s -> old demo MUST NOT overwrite manual bedroom state
+  timers2.advanceBy(10000);
+  assert.equal(h2.getState(), stateAfterManual);
+  assert.equal(h2.getState().human.location, 'bedroom');
+  assert.deepEqual(h2.observedEvents, eventsAfterManual);
+
+  // 3. Switching to autonomous mode mid-demo also cancels remaining steps
+  const timers3 = createFakeTimerHarness();
+  const h3 = createProviderDemoHarness(createInitialState(), timers3);
+  assert.equal(h3.coordinator.start(), true);
+  h3.manualSetAutonomous();
+  assert.equal(h3.coordinator.isRunning(), false);
+  assert.equal(timers3.pendingCount(), 0);
+  const autoState = h3.getState();
+  timers3.advanceBy(10000);
+  assert.equal(h3.getState(), autoState);
+});
+
+runTest('VL-05', 'AUD-008: RESET_STATE cleans demo & runId generation guard prevents rapid restart, re-entrant stop, and stale callback races', () => {
+  // 1. RESET mid-demo prevents post-reset state from being overwritten
+  const timersReset = createFakeTimerHarness();
+  const hReset = createProviderDemoHarness(createInitialState(), timersReset);
+  assert.equal(hReset.coordinator.start(), true);
+  timersReset.advanceBy(1400);
+  assert.equal(hReset.getState().car.location, 'away');
+
+  hReset.manualReset();
+  assert.equal(hReset.coordinator.isRunning(), false);
+  assert.equal(timersReset.pendingCount(), 0);
+  const freshAfterReset = hReset.getState();
+  timersReset.advanceBy(10000);
+  assert.equal(hReset.getState(), freshAfterReset);
+  assert.equal(hReset.getState().car.location, 'home');
+  assert.equal(hReset.getState().human.location, 'living');
+
+  // 2. Rapid start -> stop -> start & forced stale timer invocation ignored via runId
+  const capturedCallbacks: Array<() => void> = [];
+  let state = createInitialState();
+  const battery0 = state.car.batteryPercent;
+  const executedSteps: TripDemoStepKind[] = [];
+  let running = false;
+
+  const coord = createTripDemoCoordinator({
+    getState: () => state,
+    executeStep: (step) => {
+      executedSteps.push(step);
+      if (step === 'board') {
+        state = dormOSReducer(state, { type: 'CAR_BOARD' });
+        return true;
+      }
+      if (step === 'start_trip') {
+        state = dormOSReducer(state, { type: 'CAR_START_TRIP' });
+        return true;
+      }
+      if (step === 'approach') {
+        state = dormOSReducer(state, { type: 'CAR_APPROACH_HOME' });
+        return true;
+      }
+      state = dormOSReducer(state, { type: 'CAR_COMPLETE_RETURN' });
+      return true;
+    },
+    onRunningChange: (r) => {
+      running = r;
+    },
+    setTimer: (fn) => {
+      capturedCallbacks.push(fn);
+      return capturedCallbacks.length;
+    },
+    clearTimer: () => {
+      // Intentionally do NOT drop capturedCallbacks so we can force-invoke stale callbacks!
+    },
+  });
+
+  // Run 1 starts -> boards car, schedules stale callback #0
+  assert.equal(coord.start(), true);
+  const runId1 = coord.getRunId();
+  assert.equal(capturedCallbacks.length, 1);
+
+  // Stop & restart immediately from S1 (boarded) -> departs immediately, schedules callback #1
+  coord.stop();
+  assert.equal(running, false);
+  assert.equal(coord.start(), true);
+  assert.equal(coord.getRunId() > runId1, true);
+  assert.equal(state.car.location, 'away');
+  assert.equal(state.car.batteryPercent, battery0 - 5);
+
+  // Force-invoke stale callback #0 from Run 1 -> MUST be completely ignored!
+  const stepsBeforeStale = executedSteps.length;
+  capturedCallbacks[0]();
+  assert.equal(executedSteps.length, stepsBeforeStale);
+  assert.equal(state.car.batteryPercent, battery0 - 5);
+
+  // Complete Run 2 normally via callbacks #1 (approach) and #2 (complete_return)
+  capturedCallbacks[1]();
+  assert.equal(state.car.location, 'approaching');
+  assert.equal(state.car.batteryPercent, battery0 - 8);
+  capturedCallbacks[2]();
+  assert.equal(state.car.location, 'home');
+  assert.equal(running, false);
+
+  // Re-entrant stop() inside executeStep must NOT schedule any further timer
+  const reentrantTimers = createFakeTimerHarness();
+  let reentrantRunning = false;
+  let reentrantCoord!: ReturnType<typeof createTripDemoCoordinator>;
+  reentrantCoord = createTripDemoCoordinator({
+    getState: () => createInitialState(),
+    executeStep: () => {
+      reentrantCoord.stop();
+      return true;
+    },
+    onRunningChange: (r) => {
+      reentrantRunning = r;
+    },
+    setTimer: reentrantTimers.setTimer,
+    clearTimer: reentrantTimers.clearTimer,
+  });
+  reentrantCoord.start();
+  assert.equal(reentrantRunning, false);
+  assert.equal(reentrantTimers.pendingCount(), 0);
+});
+
+runTest('VL-06', 'AUD-008: Mid-demo precondition divergence triggers automatic fail-safe abort with zero phantom events', () => {
+  const timers = createFakeTimerHarness();
+  const h = createProviderDemoHarness(createInitialState(), timers);
+  assert.equal(h.coordinator.start(), true);
+  assert.equal(h.getState().human.inCar, true);
+  assert.equal(timers.pendingCount(), 1);
+
+  // Simulate unexpected external state mutation bypassing public callbacks (car becomes 'approaching')
+  const tampered: DormOSState = {
+    ...h.getState(),
+    car: {
+      ...h.getState().car,
+      location: 'approaching',
+      tripStatus: 'returning',
+    },
+  };
+  h.setStateExternal(tampered);
+  const eventsBeforeFail = h.observedEvents.length;
+
+  // Next scheduled step ('start_trip') fails guard -> automatic abort, no further timers, no phantom events
+  timers.advanceBy(1400);
+  assert.equal(h.coordinator.isRunning(), false);
+  assert.equal(timers.pendingCount(), 0);
+  assert.equal(h.getState(), tampered);
+  assert.equal(h.observedEvents.length, eventsBeforeFail);
+
+  // Advancing further does nothing
+  timers.advanceBy(10000);
+  assert.equal(h.getState(), tampered);
+  assert.equal(h.observedEvents.length, eventsBeforeFail);
 });
 
 // =========================================================================

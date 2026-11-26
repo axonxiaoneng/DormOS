@@ -9,6 +9,7 @@ import React, {
   useState,
 } from 'react';
 import type {
+  CarState,
   ControlMode,
   DormEvent,
   DormEventType,
@@ -17,6 +18,7 @@ import type {
   HomeSceneId,
   HumanActivity,
   HumanLocationId,
+  HumanState,
   PageId,
   RoomId,
   SmartDevice,
@@ -60,15 +62,52 @@ import {
   savePersistedState,
   type StorageStatus,
 } from './storage';
+import {
+  createTripDemoCoordinator,
+  planTripDemoSteps,
+  type TripDemoCoordinator,
+  type TripDemoStepKind,
+} from './tripDemoController';
 
 export type { DeviceUpdatePatch };
 export {
+  createTripDemoCoordinator,
   planBoardCarEvents,
   planDrivingDepartureEvents,
+  planTripDemoSteps,
   planWalkingLeaveEvents,
   shouldEmitEnteredCar,
   shouldEmitLeftHome,
 };
+
+const HUMAN_CAR_MUTATING_EVENTS = new Set<DormEventType>([
+  'Human.EnteredCar',
+  'Car.ApproachingHome',
+  'Human.ArrivedHome',
+  'Human.EnteredBedroomSleep',
+  'Human.StartedStudying',
+  'Human.WokeUp',
+  'Human.LeftHome',
+]);
+
+/** AUD-008: Shared vehicle lifecycle guards (identical across Reducer & Provider). */
+export function canExitCar(
+  human: Pick<HumanState, 'inCar'>,
+  car: Pick<CarState, 'location'>,
+): boolean {
+  return car.location === 'home' && human.inCar;
+}
+
+export function canApproachHomeInCar(car: Pick<CarState, 'location'>): boolean {
+  return car.location === 'away';
+}
+
+export function canCompleteCarReturn(
+  human: Pick<HumanState, 'location'>,
+  car: Pick<CarState, 'location'>,
+): boolean {
+  return car.location !== 'home' || human.location === 'outside';
+}
 
 /** Maps human location to the corresponding control panel room tab (outside/in-car -> garage EV card). */
 export function locationToPanelRoom(location: HumanLocationId): RoomId {
@@ -544,6 +583,11 @@ export function dormOSReducer(state: DormOSState, action: DormOSAction): DormOSS
         return nextState;
       }
 
+      // AUD-008: Returning activity shares CAR_APPROACH_HOME precondition (only allowed from 'away')
+      if (action.activity === 'returning' && !canApproachHomeInCar(state.car)) {
+        return state;
+      }
+
       const walkingLeaveEvents =
         action.activity === 'leaving'
           ? planWalkingLeaveEvents(state.human)
@@ -693,7 +737,8 @@ export function dormOSReducer(state: DormOSState, action: DormOSAction): DormOSS
     }
 
     case 'CAR_EXIT': {
-      if (state.car.location === 'away') {
+      // AUD-008: Only allowed when car is parked at home AND human is inside car
+      if (!canExitCar(state.human, state.car)) {
         return state;
       }
       const nextState: DormOSState = {
@@ -720,6 +765,10 @@ export function dormOSReducer(state: DormOSState, action: DormOSAction): DormOSS
     }
 
     case 'CAR_APPROACH_HOME': {
+      // AUD-008: Only allowed when car is away driving out (blocks 'home' and duplicate 'approaching')
+      if (!canApproachHomeInCar(state.car)) {
+        return state;
+      }
       const baseState = preparePhysicalApproach({
         ...state,
         human: {
@@ -740,6 +789,10 @@ export function dormOSReducer(state: DormOSState, action: DormOSAction): DormOSS
 
     case 'MANUAL_RETURN_HOME':
     case 'CAR_COMPLETE_RETURN': {
+      // AUD-008: Prevent redundant arrival when car & human are already at home (including home && inCar)
+      if (!canCompleteCarReturn(state.human, state.car)) {
+        return state;
+      }
       const baseState = preparePhysicalArrival({
         ...state,
         human: {
@@ -1073,6 +1126,9 @@ export interface DormOSContextValue {
   startCarTrip: () => void;
   approachHomeInCar: () => void;
   completeCarReturn: () => void;
+  tripDemoRunning: boolean;
+  startTripDemo: () => void;
+  stopTripDemo: () => void;
   setAutomationEngineEnabled: (enabled: boolean) => void;
   toggleAutomationRule: (ruleId: string) => void;
   setAutomationRulePriority: (ruleId: string, priority: number) => void;
@@ -1126,9 +1182,130 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
     typeof document === 'undefined' ? true : !document.hidden,
   );
   const [recentEvents, setRecentEvents] = useState<readonly DormEvent[]>([]);
+  const [tripDemoRunning, setTripDemoRunning] = useState<boolean>(false);
 
   const stateRef = useRef(state);
   stateRef.current = state;
+
+  // AUD-008: Internal trip step executors (strictly separated from public manual callbacks so
+  // guided demo steps never cancel themselves while enforcing identical guards & bus observations)
+  const performBoardCar = useCallback((): boolean => {
+    const preState = stateRef.current;
+    const plannedEvents = planBoardCarEvents(preState.human, preState.car);
+    if (plannedEvents.length === 0) {
+      return false;
+    }
+    dispatch({ type: 'CAR_BOARD' });
+    for (const evtType of plannedEvents) {
+      eventBus.emit({
+        type: evtType,
+        source: 'user',
+        simMinutes: preState.environment.simMinutes,
+        payload: { action: 'board_car' },
+      });
+    }
+    return true;
+  }, [eventBus]);
+
+  const performStartCarTrip = useCallback((): boolean => {
+    const preState = stateRef.current;
+    const plannedEvents = planDrivingDepartureEvents(
+      preState.human,
+      preState.car,
+    );
+    if (plannedEvents.length === 0) {
+      return false;
+    }
+    dispatch({ type: 'CAR_START_TRIP' });
+    for (const evtType of plannedEvents) {
+      eventBus.emit({
+        type: evtType,
+        source: 'user',
+        simMinutes: preState.environment.simMinutes,
+        payload: { trip: 'start' },
+      });
+    }
+    return true;
+  }, [eventBus]);
+
+  const performApproachHome = useCallback((): boolean => {
+    const preState = stateRef.current;
+    if (!canApproachHomeInCar(preState.car)) {
+      return false;
+    }
+    dispatch({ type: 'CAR_APPROACH_HOME' });
+    eventBus.emit({
+      type: 'Car.ApproachingHome',
+      source: 'user',
+      simMinutes: preState.environment.simMinutes,
+      payload: { trip: 'approaching' },
+    });
+    return true;
+  }, [eventBus]);
+
+  const performCompleteCarReturn = useCallback((): boolean => {
+    const preState = stateRef.current;
+    if (!canCompleteCarReturn(preState.human, preState.car)) {
+      return false;
+    }
+    dispatch({ type: 'CAR_COMPLETE_RETURN' });
+    eventBus.emit({
+      type: 'Human.ArrivedHome',
+      source: 'user',
+      simMinutes: preState.environment.simMinutes,
+      payload: { trip: 'arrived_home' },
+    });
+    return true;
+  }, [eventBus]);
+
+  const executeTripDemoStep = useCallback(
+    (step: TripDemoStepKind): boolean => {
+      switch (step) {
+        case 'board':
+          return performBoardCar();
+        case 'start_trip':
+          return performStartCarTrip();
+        case 'approach':
+          return performApproachHome();
+        case 'complete_return':
+          return performCompleteCarReturn();
+      }
+    },
+    [
+      performBoardCar,
+      performStartCarTrip,
+      performApproachHome,
+      performCompleteCarReturn,
+    ],
+  );
+
+  const executeTripDemoStepRef = useRef<(step: TripDemoStepKind) => boolean>(
+    executeTripDemoStep,
+  );
+  executeTripDemoStepRef.current = executeTripDemoStep;
+
+  const tripDemoRef = useRef<TripDemoCoordinator | null>(null);
+  if (!tripDemoRef.current) {
+    tripDemoRef.current = createTripDemoCoordinator({
+      getState: () => stateRef.current,
+      executeStep: (step) => executeTripDemoStepRef.current(step),
+      onRunningChange: setTripDemoRunning,
+    });
+  }
+
+  useEffect(() => {
+    return () => {
+      tripDemoRef.current?.stop();
+    };
+  }, []);
+
+  const stopTripDemo = useCallback(() => {
+    tripDemoRef.current?.stop();
+  }, []);
+
+  const startTripDemo = useCallback(() => {
+    tripDemoRef.current?.start();
+  }, []);
 
   // Automatic single-source sync: whenever human location changes (manual, autonomous, trip, time jump, reset),
   // immediately sync the control panel room to where the human actually is (outside/in-car -> garage).
@@ -1442,6 +1619,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
 
   const setHumanMode = useCallback(
     (mode: ControlMode) => {
+      stopTripDemo();
       const current = stateRef.current;
       const simMinutes = current.environment.simMinutes;
       const targetSlot = resolveScheduleSlot(simMinutes);
@@ -1476,7 +1654,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
         });
       }
     },
-    [eventBus],
+    [eventBus, stopTripDemo],
   );
 
   const setHumanPaused = useCallback(
@@ -1519,6 +1697,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
 
   const moveHumanToRoom = useCallback(
     (roomId: RoomId) => {
+      stopTripDemo();
       const wasAway =
         stateRef.current.human.location === 'outside' ||
         stateRef.current.car.location !== 'home';
@@ -1531,11 +1710,12 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
         payload: { roomId },
       });
     },
-    [eventBus],
+    [eventBus, stopTripDemo],
   );
 
   const setHumanActivity = useCallback(
     (activity: HumanActivity) => {
+      stopTripDemo();
       const preState = stateRef.current;
       if (activity === 'driving') {
         const plannedEvents = planDrivingDepartureEvents(
@@ -1554,6 +1734,20 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
             payload: { activity },
           });
         }
+        return;
+      }
+
+      if (activity === 'returning') {
+        if (!canApproachHomeInCar(preState.car)) {
+          return;
+        }
+        dispatch({ type: 'MANUAL_SET_ACTIVITY', activity });
+        eventBus.emit({
+          type: 'Car.ApproachingHome',
+          source: 'user',
+          simMinutes: preState.environment.simMinutes,
+          payload: { activity },
+        });
         return;
       }
 
@@ -1577,9 +1771,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
           ? 'Human.EnteredBedroomSleep'
           : activity === 'studying'
             ? 'Human.StartedStudying'
-            : activity === 'returning'
-              ? 'Car.ApproachingHome'
-              : 'Human.ActivityChanged';
+            : 'Human.ActivityChanged';
       eventBus.emit({
         type: eventType,
         source: 'user',
@@ -1587,10 +1779,11 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
         payload: { activity },
       });
     },
-    [eventBus],
+    [eventBus, stopTripDemo],
   );
 
   const sendHumanOut = useCallback(() => {
+    stopTripDemo();
     const preState = stateRef.current;
     const plannedEvents = planDrivingDepartureEvents(
       preState.human,
@@ -1608,25 +1801,32 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
         payload: { trip: 'out' },
       });
     }
-  }, [eventBus]);
+  }, [eventBus, stopTripDemo]);
 
   const bringHumanHome = useCallback(() => {
+    stopTripDemo();
+    const preState = stateRef.current;
+    if (!canCompleteCarReturn(preState.human, preState.car)) {
+      return;
+    }
     dispatch({ type: 'MANUAL_RETURN_HOME' });
     eventBus.emit({
       type: 'Human.ArrivedHome',
       source: 'user',
-      simMinutes: stateRef.current.environment.simMinutes,
+      simMinutes: preState.environment.simMinutes,
       payload: { trip: 'home' },
     });
-  }, [eventBus]);
+  }, [eventBus, stopTripDemo]);
 
   const toggleCarLock = useCallback(() => {
+    stopTripDemo();
     dispatch({ type: 'CAR_TOGGLE_LOCK' });
-  }, []);
+  }, [stopTripDemo]);
 
   const toggleCarCharging = useCallback(() => {
+    stopTripDemo();
     dispatch({ type: 'CAR_TOGGLE_CHARGING' });
-  }, []);
+  }, [stopTripDemo]);
 
   const updateCarCabinAc = useCallback(
     (patch: { on?: boolean; targetTemp?: number }) => {
@@ -1636,71 +1836,39 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
   );
 
   const boardCar = useCallback(() => {
-    const preState = stateRef.current;
-    const plannedEvents = planBoardCarEvents(preState.human, preState.car);
-    if (plannedEvents.length === 0) {
-      return;
-    }
-    dispatch({ type: 'CAR_BOARD' });
-    for (const evtType of plannedEvents) {
-      eventBus.emit({
-        type: evtType,
-        source: 'user',
-        simMinutes: preState.environment.simMinutes,
-        payload: { action: 'board_car' },
-      });
-    }
-  }, [eventBus]);
+    stopTripDemo();
+    performBoardCar();
+  }, [stopTripDemo, performBoardCar]);
 
   const exitCar = useCallback(() => {
+    stopTripDemo();
+    const preState = stateRef.current;
+    if (!canExitCar(preState.human, preState.car)) {
+      return;
+    }
     dispatch({ type: 'CAR_EXIT' });
     eventBus.emit({
       type: 'Human.MovedRoom',
       source: 'user',
-      simMinutes: stateRef.current.environment.simMinutes,
+      simMinutes: preState.environment.simMinutes,
       payload: { action: 'exit_car', roomId: 'entryway' },
     });
-  }, [eventBus]);
+  }, [eventBus, stopTripDemo]);
 
   const startCarTrip = useCallback(() => {
-    const preState = stateRef.current;
-    const plannedEvents = planDrivingDepartureEvents(
-      preState.human,
-      preState.car,
-    );
-    if (plannedEvents.length === 0) {
-      return;
-    }
-    dispatch({ type: 'CAR_START_TRIP' });
-    for (const evtType of plannedEvents) {
-      eventBus.emit({
-        type: evtType,
-        source: 'user',
-        simMinutes: preState.environment.simMinutes,
-        payload: { trip: 'start' },
-      });
-    }
-  }, [eventBus]);
+    stopTripDemo();
+    performStartCarTrip();
+  }, [stopTripDemo, performStartCarTrip]);
 
   const approachHomeInCar = useCallback(() => {
-    dispatch({ type: 'CAR_APPROACH_HOME' });
-    eventBus.emit({
-      type: 'Car.ApproachingHome',
-      source: 'user',
-      simMinutes: stateRef.current.environment.simMinutes,
-      payload: { trip: 'approaching' },
-    });
-  }, [eventBus]);
+    stopTripDemo();
+    performApproachHome();
+  }, [stopTripDemo, performApproachHome]);
 
   const completeCarReturn = useCallback(() => {
-    dispatch({ type: 'CAR_COMPLETE_RETURN' });
-    eventBus.emit({
-      type: 'Human.ArrivedHome',
-      source: 'user',
-      simMinutes: stateRef.current.environment.simMinutes,
-      payload: { trip: 'arrived_home' },
-    });
-  }, [eventBus]);
+    stopTripDemo();
+    performCompleteCarReturn();
+  }, [stopTripDemo, performCompleteCarReturn]);
 
   const setAutomationEngineEnabled = useCallback((enabled: boolean) => {
     dispatch({ type: 'AUTO_SET_ENGINE_ENABLED', enabled });
@@ -1719,6 +1887,9 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
 
   const triggerAutomationEvent = useCallback(
     (eventType: DormEventType, bypassCooldown = false) => {
+      if (HUMAN_CAR_MUTATING_EVENTS.has(eventType)) {
+        stopTripDemo();
+      }
       const parentEvt = eventBus.emit({
         type: eventType,
         source: 'user',
@@ -1743,7 +1914,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
         });
       }
     },
-    [eventBus],
+    [eventBus, stopTripDemo],
   );
 
   // Verifies legitimate automation-derived downstream events (depth=1) are NOT falsely blocked!
@@ -1844,6 +2015,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
   );
 
   const resetState = useCallback(() => {
+    stopTripDemo();
     clearPersistedState();
     const fresh = createInitialState();
     dispatch({ type: 'RESET_STATE', nextState: fresh });
@@ -1857,7 +2029,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       simMinutes: fresh.environment.simMinutes,
       payload: { reset: true },
     });
-  }, [eventBus, clearDeviceFlash]);
+  }, [eventBus, clearDeviceFlash, stopTripDemo]);
 
   const value = useMemo<DormOSContextValue>(
     () => ({
@@ -1886,6 +2058,9 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       startCarTrip,
       approachHomeInCar,
       completeCarReturn,
+      tripDemoRunning,
+      startTripDemo,
+      stopTripDemo,
       setAutomationEngineEnabled,
       toggleAutomationRule,
       setAutomationRulePriority,
@@ -1928,6 +2103,9 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       startCarTrip,
       approachHomeInCar,
       completeCarReturn,
+      tripDemoRunning,
+      startTripDemo,
+      stopTripDemo,
       setAutomationEngineEnabled,
       toggleAutomationRule,
       setAutomationRulePriority,

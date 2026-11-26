@@ -82,7 +82,8 @@ export function ControlCenterPage() {
   const currentSlot = resolveScheduleSlot(state.environment.simMinutes);
   const nextSlot = getNextScheduleSlot(currentSlot.id);
   const isAuto = state.human.controlMode === 'autonomous';
-  const isOutside = state.human.location === 'outside';
+  const isOnTrip =
+    state.human.location === 'outside' || state.car.location !== 'home';
 
   return (
     <>
@@ -190,11 +191,11 @@ export function ControlCenterPage() {
               <button
                 type="button"
                 className={`aqua-chip-btn${
-                  isOutside ? ' is-active-green' : ''
+                  isOnTrip ? ' is-active-green' : ''
                 }`}
-                onClick={() => (isOutside ? bringHumanHome() : sendHumanOut())}
+                onClick={() => (isOnTrip ? bringHumanHome() : sendHumanOut())}
               >
-                {isOutside ? '驾车回家' : '出门上车'}
+                {isOnTrip ? '驾车回家' : '出门上车'}
               </button>
               {isAuto && (
                 <>
