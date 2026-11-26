@@ -9,7 +9,7 @@ const LOCATION_LABELS = {
 };
 
 const SCENE_LABELS: Record<string, string> = {
-  none: '默认',
+  none: '自定义',
   morning: '晨间唤醒',
   home: '回家舒适',
   away: '离家节能',

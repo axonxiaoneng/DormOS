@@ -22,6 +22,7 @@ import {
   computeAmbientLux,
   computeIndoorTemp,
   createInitialState,
+  isSimulationClockActive,
 } from './initialState';
 import { getPositionForLocation } from './humanEngine';
 
@@ -277,9 +278,7 @@ export function isTickOnlyStateChange(
   // Only treat simMinutes advance as a periodic tick when the clock loop is active
   // and the delta matches a single scheduled step (manual SET_SIM_MINUTES jumps persist immediately)
   if (prev.environment.simMinutes !== next.environment.simMinutes) {
-    const clockLoopActive =
-      next.environment.isClockRunning ||
-      (next.human.controlMode === 'autonomous' && !next.human.isPaused);
+    const clockLoopActive = isSimulationClockActive(next, true);
     const forwardDelta =
       (next.environment.simMinutes - prev.environment.simMinutes + 1440) % 1440;
     if (!clockLoopActive || forwardDelta !== next.environment.timeScale) {

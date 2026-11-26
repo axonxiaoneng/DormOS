@@ -79,6 +79,9 @@ export function EnvironmentPage() {
                 </button>
               ))}
             </div>
+            {state.human.controlMode === 'autonomous' && !environment.isClockRunning && (
+              <span className="metric-sub">时钟已暂停，自主日程同步暂停</span>
+            )}
           </div>
 
           <div className="metric-tile">

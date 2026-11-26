@@ -1,4 +1,4 @@
-import { formatSimTime } from '../core/initialState';
+import { APP_STAGE_LABEL, formatSimTime } from '../core/initialState';
 import { useDormOS } from '../core/store';
 import { HomeIcon } from './Icons';
 
@@ -24,7 +24,7 @@ export function TopBar() {
         <div style={{ minWidth: 0 }}>
           <h1 className="brand-title">
             DormOS
-            <span className="phase-badge">阶段 5</span>
+            <span className="phase-badge">{APP_STAGE_LABEL}</span>
           </h1>
           <p className="brand-sub">人是中心 · 家是主体 · 车是延伸</p>
         </div>

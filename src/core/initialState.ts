@@ -5,6 +5,21 @@ import type {
   SmartDevice,
 } from '../types/dormos';
 
+export const APP_STAGE_NUMBER = 5;
+export const APP_STAGE_LABEL = `阶段 ${APP_STAGE_NUMBER}`;
+
+/**
+ * Single source of truth for whether the simulation clock (and autonomous schedule ticks)
+ * should run. Pausing the clock via `isClockRunning === false` always halts ticking,
+ * including in autonomous human mode (AUD-003).
+ */
+export function isSimulationClockActive(
+  state: Pick<DormOSState, 'environment'>,
+  isPageVisible = true,
+): boolean {
+  return isPageVisible && state.environment.isClockRunning;
+}
+
 export function formatSimTime(simMinutes: number): string {
   const normalized = ((Math.floor(simMinutes) % 1440) + 1440) % 1440;
   const hours = Math.floor(normalized / 60);
@@ -303,14 +318,14 @@ export function createInitialState(): DormOSState {
       ],
       logs: [
         {
-          id: 'log_boot_5',
+          id: `log_boot_${APP_STAGE_NUMBER}`,
           timestamp: Date.now(),
           simTimeLabel: formatSimTime(simMinutes),
           ruleId: 'system_init',
           ruleName: '自动化引擎就绪',
           eventType: 'System.Initialized',
           outcome: 'info',
-          summary: '阶段 5 统一事件系统与 8 条人车家联动规则已加载（优先级 P10/P20/P30 与精准防循环）',
+          summary: `${APP_STAGE_LABEL} 统一事件系统与 8 条人车家联动规则已加载（优先级 P10/P20/P30 与精准防循环）`,
         },
       ],
     },

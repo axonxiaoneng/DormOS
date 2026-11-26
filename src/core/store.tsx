@@ -31,10 +31,12 @@ import {
   type DeviceUpdatePatch,
 } from './automationEngine';
 import {
+  APP_STAGE_NUMBER,
   computeAmbientLux,
   computeIndoorTemp,
   createInitialState,
   formatSimTime,
+  isSimulationClockActive,
 } from './initialState';
 import {
   ACTIVITY_META,
@@ -333,6 +335,40 @@ function applyAutonomousSchedule(
   };
 }
 
+function isSameDeviceState(a: SmartDevice, b: SmartDevice): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.id !== b.id || a.kind !== b.kind) {
+    return false;
+  }
+  if (a.kind === 'light' && b.kind === 'light') {
+    return (
+      a.on === b.on &&
+      a.brightness === b.brightness &&
+      a.colorTemp === b.colorTemp
+    );
+  }
+  if (a.kind === 'ac' && b.kind === 'ac') {
+    return (
+      a.on === b.on &&
+      a.targetTemp === b.targetTemp &&
+      a.mode === b.mode &&
+      a.runningState === b.runningState
+    );
+  }
+  if (a.kind === 'curtain' && b.kind === 'curtain') {
+    return a.openPercent === b.openPercent;
+  }
+  if (a.kind === 'tv' && b.kind === 'tv') {
+    return a.on === b.on && a.playing === b.playing && a.channel === b.channel;
+  }
+  if (a.kind === 'plug' && b.kind === 'plug') {
+    return a.on === b.on && a.powerWatts === b.powerWatts;
+  }
+  return false;
+}
+
 export function dormOSReducer(state: DormOSState, action: DormOSAction): DormOSState {
   switch (action.type) {
     case 'UPDATE_DEVICE': {
@@ -347,12 +383,17 @@ export function dormOSReducer(state: DormOSState, action: DormOSAction): DormOSS
         state.environment.outdoorTemp,
       );
 
+      // AUD-004: Empty patch, duplicate value, or clamped no-op must NOT invalidate activeScene
+      if (isSameDeviceState(target, updated)) {
+        return state;
+      }
+
       const nextDevices: Record<string, SmartDevice> = {
         ...state.home.devices,
         [action.deviceId]: updated,
       };
 
-      return withRecomputedSensors(state, nextDevices);
+      return withRecomputedSensors(state, nextDevices, 'none');
     }
 
     case 'ACTIVATE_SCENE': {
@@ -1084,7 +1125,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       source: 'system',
       simMinutes: stateRef.current.environment.simMinutes,
       payload: {
-        phase: 5,
+        phase: APP_STAGE_NUMBER,
         rooms: stateRef.current.home.rooms.length,
         devices: Object.keys(stateRef.current.home.devices).length,
         rules: stateRef.current.automation.rules.length,
@@ -1234,12 +1275,9 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
     state.car.batteryPercent,
   ]);
 
-  // Simulation clock loop
+  // Simulation clock loop (single source of truth: isSimulationClockActive; AUD-003)
   useEffect(() => {
-    const shouldRun =
-      isPageVisible &&
-      (state.environment.isClockRunning ||
-        (state.human.controlMode === 'autonomous' && !state.human.isPaused));
+    const shouldRun = isSimulationClockActive(state, isPageVisible);
 
     if (!shouldRun) {
       return;
@@ -1282,13 +1320,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
     }, 1000);
 
     return () => window.clearInterval(timer);
-  }, [
-    isPageVisible,
-    state.environment.isClockRunning,
-    state.human.controlMode,
-    state.human.isPaused,
-    eventBus,
-  ]);
+  }, [isPageVisible, state.environment.isClockRunning, eventBus]);
 
   const setSelectedRoomId = useCallback(
     (roomId: RoomId) => {

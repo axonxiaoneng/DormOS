@@ -33,7 +33,12 @@ import {
   planAutonomousTransition,
   resolveScheduleSlot,
 } from '../src/core/humanEngine';
-import { createInitialState } from '../src/core/initialState';
+import {
+  APP_STAGE_LABEL,
+  APP_STAGE_NUMBER,
+  createInitialState,
+  isSimulationClockActive,
+} from '../src/core/initialState';
 import {
   clearPersistedState,
   isTickOnlyStateChange,
@@ -1268,6 +1273,143 @@ runTest('CM-12', 'Manual & pendingReturnFocus viewport profile clamping (mobile 
   assert.equal(resetSession.cameraState.manualOverride, false);
   assert.equal(resetSession.pendingReturnFocus, null);
   assert.equal(resetSession.cameraState.isAnimating, false);
+});
+
+// =========================================================================
+// 5. Step 1 Batch 1 Regression Tests (AUD-003, AUD-004, AUD-009)
+// =========================================================================
+
+runTest('CK-01', 'AUD-003: Pausing clock halts simulation & autonomous ticking; resuming restarts cleanly', () => {
+  const base = createInitialState();
+  assert.equal(base.environment.isClockRunning, false);
+  assert.equal(isSimulationClockActive(base, true), false);
+
+  // Enabling autonomous mode still starts the clock automatically (preserves existing startup behavior)
+  const autoOn = dormOSReducer(base, { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+  assert.equal(autoOn.human.controlMode, 'autonomous');
+  assert.equal(autoOn.human.isPaused, false);
+  assert.equal(autoOn.environment.isClockRunning, true);
+  assert.equal(isSimulationClockActive(autoOn, true), true);
+  assert.equal(isSimulationClockActive(autoOn, false), false); // background tab still pauses
+
+  // Pausing clock while autonomous mode is active & human is NOT paused MUST stop the clock loop!
+  const clockPaused = dormOSReducer(autoOn, { type: 'SET_CLOCK_RUNNING', running: false });
+  assert.equal(clockPaused.human.controlMode, 'autonomous');
+  assert.equal(clockPaused.human.isPaused, false);
+  assert.equal(clockPaused.environment.isClockRunning, false);
+  assert.equal(isSimulationClockActive(clockPaused, true), false);
+
+  // storage.ts clockLoopActive aligns with isSimulationClockActive:
+  // a manual simMinutes change while autonomous + clock paused is NOT misclassified as a periodic tick
+  const manualJumpWhilePaused = dormOSReducer(clockPaused, {
+    type: 'SET_SIM_MINUTES',
+    simMinutes: (clockPaused.environment.simMinutes + clockPaused.environment.timeScale) % 1440,
+  });
+  assert.equal(isTickOnlyStateChange(clockPaused, manualJumpWhilePaused), false);
+
+  // Resuming clock restores active clock state
+  const clockResumed = dormOSReducer(clockPaused, { type: 'SET_CLOCK_RUNNING', running: true });
+  assert.equal(clockResumed.environment.isClockRunning, true);
+  assert.equal(isSimulationClockActive(clockResumed, true), true);
+});
+
+runTest('SC-01', 'AUD-004: Manual device change invalidates activeScene to none; no-op/duplicate/invalid edits preserve activeScene', () => {
+  const base = createInitialState();
+  const sleepState = dormOSReducer(base, { type: 'ACTIVATE_SCENE', sceneId: 'sleep' });
+  assert.equal(sleepState.home.activeScene, 'sleep');
+
+  // 1. Invalid deviceId -> state unchanged, activeScene preserved
+  const invalidEdit = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'nonexistent_device',
+    patch: { on: true },
+  });
+  assert.equal(invalidEdit, sleepState);
+  assert.equal(invalidEdit.home.activeScene, 'sleep');
+
+  // 2. Empty patch -> no actual device state change, activeScene preserved
+  const emptyPatch = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'light_bedroom',
+    patch: {},
+  });
+  assert.equal(emptyPatch, sleepState);
+  assert.equal(emptyPatch.home.activeScene, 'sleep');
+
+  // 3. Duplicate value patch (sleep already has light_bedroom on=true, brightness=20, colorTemp=3000) -> preserved
+  const duplicatePatch = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'light_bedroom',
+    patch: { on: true, brightness: 20, colorTemp: 3000 },
+  });
+  assert.equal(duplicatePatch, sleepState);
+  assert.equal(duplicatePatch.home.activeScene, 'sleep');
+
+  // 4. Clamped no-op patch (sleep has tv_living on=false, playing=false; setting playing=true while off stays playing=false) -> preserved
+  const clampedNoOpTv = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'tv_living',
+    patch: { playing: true },
+  });
+  assert.equal(clampedNoOpTv, sleepState);
+  assert.equal(clampedNoOpTv.home.activeScene, 'sleep');
+
+  // 5. Clamped no-op on curtain (sleep has openPercent=0; setting -20 clamps to 0) -> preserved
+  const clampedNoOpCurtain = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'curtain_living',
+    patch: { openPercent: -20 },
+  });
+  assert.equal(clampedNoOpCurtain, sleepState);
+  assert.equal(clampedNoOpCurtain.home.activeScene, 'sleep');
+
+  // 6. Real device changes across all 5 device kinds invalidate activeScene to 'none'
+  const editedLight = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'light_living',
+    patch: { on: true },
+  });
+  assert.equal(editedLight.home.activeScene, 'none');
+
+  const editedAc = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'ac_bedroom',
+    patch: { targetTemp: 24 },
+  });
+  assert.equal(editedAc.home.activeScene, 'none');
+
+  const editedCurtain = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'curtain_living',
+    patch: { openPercent: 50 },
+  });
+  assert.equal(editedCurtain.home.activeScene, 'none');
+
+  const editedTv = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'tv_living',
+    patch: { on: true, playing: true },
+  });
+  assert.equal(editedTv.home.activeScene, 'none');
+
+  const editedPlug = dormOSReducer(sleepState, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'plug_study',
+    patch: { on: true, powerWatts: 42 },
+  });
+  assert.equal(editedPlug.home.activeScene, 'none');
+
+  // 7. Re-activating a scene cleanly restores activeScene
+  const reactivated = dormOSReducer(editedLight, { type: 'ACTIVATE_SCENE', sceneId: 'home' });
+  assert.equal(reactivated.home.activeScene, 'home');
+});
+
+runTest('VR-01', 'AUD-009: Stage version constants remain unified at Stage 5 across initial state & logs', () => {
+  assert.equal(APP_STAGE_NUMBER, 5);
+  assert.equal(APP_STAGE_LABEL, '阶段 5');
+  const initial = createInitialState();
+  assert.equal(initial.automation.logs[0]?.id, 'log_boot_5');
+  assert.equal(initial.automation.logs[0]?.summary.startsWith(APP_STAGE_LABEL), true);
 });
 
 // =========================================================================

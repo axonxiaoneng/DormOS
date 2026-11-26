@@ -9,6 +9,7 @@ import { ApartmentIsoSvg } from '../components/ApartmentIsoSvg';
 import { FloatingSmartControlPanel } from '../components/FloatingSmartControlPanel';
 import { HomeIcon } from '../components/Icons';
 import { useCamera } from '../core/cameraContext';
+import { APP_STAGE_LABEL } from '../core/initialState';
 import { useDormOS } from '../core/store';
 
 export interface SheetDragMetrics {
@@ -155,7 +156,7 @@ export function HomePage() {
             <div className="home-brand-text">
               <h1 className="home-brand-title">
                 {state.home.apartmentName}
-                <span className="phase-badge">阶段 6</span>
+                <span className="phase-badge">{APP_STAGE_LABEL}</span>
               </h1>
               <p className="home-brand-sub">DormOS · Live in your smart world</p>
             </div>
