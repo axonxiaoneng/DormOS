@@ -1,0 +1,291 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
+import { ApartmentIsoSvg } from '../components/ApartmentIsoSvg';
+import { FloatingSmartControlPanel } from '../components/FloatingSmartControlPanel';
+import { HomeIcon } from '../components/Icons';
+import { useCamera } from '../core/cameraContext';
+import { useDormOS } from '../core/store';
+
+export interface SheetDragMetrics {
+  active: boolean;
+  heightPx: number;
+  progress: number; // 0 (collapsed) -> 1 (expanded)
+}
+
+export function HomePage() {
+  const { state, selectedDeviceId } = useDormOS();
+  // Mobile portrait (<=760px) starts collapsed so the full centered apartment is hero; PC/PAD (>760px) starts expanded
+  const [panelExpanded, setPanelExpanded] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth > 760,
+  );
+  const [dragMetrics, setDragMetrics] = useState<SheetDragMetrics | null>(null);
+  const [settleDurationMs, setSettleDurationMs] = useState<number>(340);
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
+
+  const handleToggle = useCallback(() => {
+    setSettleDurationMs(340);
+    setDragMetrics(null);
+    setPanelExpanded((prev) => !prev);
+  }, []);
+
+  const handleForceExpand = useCallback(() => {
+    setSettleDurationMs(340);
+    setDragMetrics(null);
+    setPanelExpanded(true);
+  }, []);
+
+  const handleDragChange = useCallback((next: SheetDragMetrics | null) => {
+    setDragMetrics(next);
+  }, []);
+
+  const handleDragCommit = useCallback(
+    (nextExpanded: boolean, durationMs: number) => {
+      setSettleDurationMs(durationMs);
+      setDragMetrics(null);
+      setPanelExpanded(nextExpanded);
+    },
+    [],
+  );
+
+  const focusedDevice = selectedDeviceId
+    ? state.home.devices[selectedDeviceId]
+    : null;
+
+  const camera = useCamera();
+  const isDragging = Boolean(dragMetrics?.active);
+  const isMobileViewport = camera.profile.deviceProfile === 'mobile';
+  // Mobile preserves strict Bottom Sheet zoom gate (!panelExpanded && !isDragging);
+  // PC / PAD use layered floating overlays so scene zoom/pan works independently of panel state.
+  // Forced overview (away / driving / sleeping) locks manual zoom to preserve full overview rule.
+  const sceneZoomEnabled = camera.forcedOverview.force
+    ? false
+    : isMobileViewport
+      ? !panelExpanded && !isDragging
+      : true;
+  const zoomSliderPct =
+    ((camera.cameraState.zoom - camera.profile.minZoom) /
+      Math.max(0.01, camera.profile.maxZoom - camera.profile.minZoom)) *
+    100;
+
+  // Prevent browser-level webpage pinch-zoom anywhere on the Home screen while keeping single-finger scroll/tap/drag intact
+  useEffect(() => {
+    const blockMultiTouchPageZoom = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        e.preventDefault();
+      }
+    };
+    const blockGesturePageZoom = (e: Event) => {
+      e.preventDefault();
+    };
+    const blockCtrlWheelPageZoom = (e: WheelEvent) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+      }
+    };
+
+    document.addEventListener('touchstart', blockMultiTouchPageZoom, { passive: false });
+    document.addEventListener('touchmove', blockMultiTouchPageZoom, { passive: false });
+    document.addEventListener('gesturestart', blockGesturePageZoom, { passive: false });
+    document.addEventListener('gesturechange', blockGesturePageZoom, { passive: false });
+    document.addEventListener('wheel', blockCtrlWheelPageZoom, { passive: false });
+
+    return () => {
+      document.removeEventListener('touchstart', blockMultiTouchPageZoom);
+      document.removeEventListener('touchmove', blockMultiTouchPageZoom);
+      document.removeEventListener('gesturestart', blockGesturePageZoom);
+      document.removeEventListener('gesturechange', blockGesturePageZoom);
+      document.removeEventListener('wheel', blockCtrlWheelPageZoom);
+    };
+  }, []);
+
+  const workspaceStyle: CSSProperties = {
+    '--sheet-settle-ms': `${settleDurationMs}ms`,
+    ...(dragMetrics?.active
+      ? {
+          '--sheet-drag-h': `${dragMetrics.heightPx.toFixed(1)}px`,
+          '--sheet-drag-opacity': `${Math.max(
+            0,
+            Math.min(1, (dragMetrics.progress - 0.1) / 0.45),
+          ).toFixed(3)}`,
+        }
+      : {}),
+  } as CSSProperties;
+
+  return (
+    <div
+      ref={workspaceRef}
+      style={workspaceStyle}
+      className={`home-workspace${
+        panelExpanded ? ' is-panel-expanded' : ' is-panel-collapsed'
+      }${isDragging ? ' is-sheet-dragging' : ''}`}
+    >
+      {/* Layer 1: SceneLayer — Full-bleed bottom 3D apartment canvas, unaffected by floating UI */}
+      <div className="home-hero-canvas home-scene-layer">
+        <section
+          className="apartment-hero-stage"
+          aria-label="等距智能公寓主空间"
+        >
+          <ApartmentIsoSvg
+            cameraState={camera.cameraState}
+            minZoom={camera.profile.minZoom}
+            maxZoom={camera.profile.maxZoom}
+            zoomEnabled={sceneZoomEnabled}
+            onLinearZoomChange={camera.applyLinearZoom}
+            onManualPanChange={camera.applyManualPan}
+            onManualInteractingChange={camera.setManualInteracting}
+            onAnimatingChange={camera.setAnimating}
+            onFocusDeviceRoom={camera.focusRoom}
+          />
+        </section>
+      </div>
+
+      {/* Layer 4: StatusOverlay — Click-through transparent container; only actual pills capture input */}
+      <div className="home-status-overlay">
+        {/* Desktop/PAD floating brand badge */}
+        <div className="home-brand-bar">
+          <div className="glass-panel home-brand-pill">
+            <div className="aero-orb" aria-hidden="true">
+              <HomeIcon width={17} height={17} />
+            </div>
+            <div className="home-brand-text">
+              <h1 className="home-brand-title">
+                {state.home.apartmentName}
+                <span className="phase-badge">阶段 6</span>
+              </h1>
+              <p className="home-brand-sub">DormOS · Live in your smart world</p>
+            </div>
+          </div>
+        </div>
+
+        {/* Smart Camera Status & Continuous Linear Zoom Control */}
+        <div
+          className="camera-hud-pill"
+          role="status"
+          aria-label="智能镜头与连续缩放控制"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span
+            className={`camera-hud-dot${
+              camera.cameraState.mode === 'FollowHuman'
+                ? ' is-follow'
+                : camera.cameraState.mode === 'FocusRoom'
+                  ? ' is-focus'
+                  : camera.cameraState.mode === 'Manual'
+                    ? ' is-manual'
+                    : ''
+            }`}
+            aria-hidden="true"
+          />
+          <span className="camera-hud-label">
+            {camera.cameraState.targetLabel}
+          </span>
+
+          {/* Continuous linear zoom control for PC / PAD (disabled during forced overview) */}
+          {!isMobileViewport && (
+            <div
+              className="camera-linear-zoom"
+              aria-label="场景线性缩放控制"
+            >
+              <button
+                type="button"
+                className="camera-zoom-step"
+                aria-label="线性缩小场景"
+                disabled={
+                  camera.forcedOverview.force ||
+                  camera.cameraState.zoom <= camera.profile.minZoom + 0.005
+                }
+                onClick={() =>
+                  camera.applyLinearZoom(camera.cameraState.zoom - 0.1, {
+                    immediate: true,
+                  })
+                }
+              >
+                −
+              </button>
+              <input
+                type="range"
+                className="aqua-slider camera-zoom-slider"
+                min={camera.profile.minZoom}
+                max={camera.profile.maxZoom}
+                step={0.01}
+                value={Number(camera.cameraState.zoom.toFixed(2))}
+                disabled={camera.forcedOverview.force}
+                aria-label="场景线性缩放倍率"
+                style={{ '--slider-pct': `${zoomSliderPct.toFixed(1)}%` } as CSSProperties}
+                onChange={(e) =>
+                  camera.applyLinearZoom(Number(e.target.value), {
+                    immediate: true,
+                  })
+                }
+              />
+              <button
+                type="button"
+                className="camera-zoom-step"
+                aria-label="线性放大场景"
+                disabled={
+                  camera.forcedOverview.force ||
+                  camera.cameraState.zoom >= camera.profile.maxZoom - 0.005
+                }
+                onClick={() =>
+                  camera.applyLinearZoom(camera.cameraState.zoom + 0.1, {
+                    immediate: true,
+                  })
+                }
+              >
+                +
+              </button>
+              <span className="camera-zoom-readout">
+                {camera.cameraState.zoom.toFixed(2)}×
+              </span>
+            </div>
+          )}
+
+          {camera.cameraState.mode !== 'Overview' && (
+            <button
+              type="button"
+              className="camera-hud-action"
+              onClick={camera.resetOverview}
+            >
+              总览
+            </button>
+          )}
+          {camera.cameraState.mode !== 'FollowHuman' &&
+            !camera.forcedOverview.force && (
+              <button
+                type="button"
+                className="camera-hud-action is-primary"
+                onClick={camera.followHumanNow}
+              >
+                跟随
+              </button>
+            )}
+        </div>
+
+        {focusedDevice && (
+          <div className="hero-hint-bar">
+            <span>已聚焦：{focusedDevice.name}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Layer 3: ControlPanelOverlay — Click-through wrapper; only actual panel surface captures events */}
+      <div className="home-control-overlay">
+        <FloatingSmartControlPanel
+          expanded={panelExpanded}
+          isDragging={isDragging}
+          workspaceRef={workspaceRef}
+          onToggleExpanded={handleToggle}
+          onForceExpand={handleForceExpand}
+          onDragChange={handleDragChange}
+          onDragCommit={handleDragCommit}
+          onFocusRoom={camera.focusRoom}
+        />
+      </div>
+    </div>
+  );
+}

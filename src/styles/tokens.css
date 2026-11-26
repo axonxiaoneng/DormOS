@@ -1,0 +1,90 @@
+:root {
+  /* === DormOS Frutiger Aero Palette === */
+  --aero-blue: #38bdf8;
+  --ocean-blue: #0ea5e9;
+  --deep-blue: #075985;
+  --aqua-cyan: #22c3c9;
+  --nature-green: #4ade80;
+  --leaf-green: #22c55e;
+  --emerald-deep: #15803d;
+  --glass-white: #f8fbff;
+  --sky-white: #e0f4ff;
+
+  --sunshine: #f59e0b;
+  --soft-yellow: #fef3c7;
+  --mint-soft: #dcfce7;
+
+  /* Ink & Contrast (High readability over frosted glass) */
+  --ink-900: #0c2b44;
+  --ink-700: #1f4f6e;
+  --ink-500: #4c738d;
+
+  /* === Windows Vista Aero Glass Tokens === */
+  --aero-glass-fallback: rgba(244, 250, 255, 0.92);
+  --aero-glass-bg: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.86) 0%,
+    rgba(240, 250, 255, 0.68) 49%,
+    rgba(222, 245, 255, 0.56) 51%,
+    rgba(244, 253, 250, 0.72) 100%
+  );
+  --aero-glass-border-outer: rgba(7, 89, 133, 0.18);
+  --aero-glass-border-inner: rgba(255, 255, 255, 0.92);
+  --aero-glass-shadow: 0 12px 32px rgba(7, 89, 133, 0.16),
+    0 2px 8px rgba(7, 89, 133, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 rgba(186, 230, 253, 0.55);
+
+  /* === Mac OS X Aqua / Gel Control Tokens === */
+  --aqua-blue-grad: linear-gradient(
+    180deg,
+    #8be0ff 0%,
+    #38bdf8 47%,
+    #0284c7 52%,
+    #0ea5e9 100%
+  );
+  --aqua-green-grad: linear-gradient(
+    180deg,
+    #9df7bd 0%,
+    #4ade80 47%,
+    #16a34a 52%,
+    #22c55e 100%
+  );
+  --aqua-sun-grad: linear-gradient(
+    180deg,
+    #fde68a 0%,
+    #fbbf24 47%,
+    #d97706 52%,
+    #f59e0b 100%
+  );
+  --aqua-neutral-grad: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(235, 247, 255, 0.92) 48%,
+    rgba(213, 237, 252, 0.86) 52%,
+    rgba(239, 250, 255, 0.95) 100%
+  );
+
+  /* Typography — Humanist Sans-Serif (no external CDN) */
+  --font-humanist: 'Frutiger', 'Segoe UI', 'MiSans', 'Microsoft YaHei',
+    'PingFang SC', system-ui, -apple-system, sans-serif;
+
+  /* Geometry & Safe Areas */
+  --radius-sm: 12px;
+  --radius-md: 18px;
+  --radius-lg: 22px;
+  --radius-pill: 9999px;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+
+  --nav-mobile-height: 68px;
+  --nav-desktop-width: 210px;
+
+  /* Unified Frutiger Aero Motion System (silky deceleration, zero harsh bounce) */
+  --motion-ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --motion-fast: 180ms;
+  --motion-base: 340ms;
+}

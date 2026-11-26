@@ -1,0 +1,706 @@
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type RefObject,
+} from 'react';
+import { ACTIVITY_META } from '../core/humanEngine';
+import { formatSimTime } from '../core/initialState';
+import { useDormOS } from '../core/store';
+import type { SheetDragMetrics } from '../pages/HomePage';
+import type { RoomId } from '../types/dormos';
+import { DeviceControlCard } from './DeviceControlCard';
+
+const MOBILE_BREAKPOINT = 760;
+const SHEET_COLLAPSED_H = 60;
+const DRAG_ACTIVATION_PX = 4;
+const VELOCITY_SNAP_THRESHOLD = 0.36; // px/ms
+
+const ROOM_NAMES: Record<string, string> = {
+  living: '客厅',
+  bedroom: '卧室',
+  study: '书房',
+  entryway: '玄关',
+  garage: '车位',
+  outside: '外出',
+};
+
+const QUICK_ROOMS: Array<{ id: RoomId; label: string }> = [
+  { id: 'living', label: '客厅' },
+  { id: 'bedroom', label: '卧室' },
+  { id: 'study', label: '书房' },
+  { id: 'entryway', label: '玄关' },
+  { id: 'garage', label: '车位' },
+];
+
+interface DragSession {
+  pointerId: number;
+  startY: number;
+  startHeight: number;
+  minHeight: number;
+  maxHeight: number;
+  currentHeight: number;
+  lastY: number;
+  lastTime: number;
+  velocity: number; // px/ms, positive = upward
+  hasMoved: boolean;
+}
+
+interface FloatingSmartControlPanelProps {
+  expanded: boolean;
+  isDragging: boolean;
+  workspaceRef: RefObject<HTMLDivElement | null>;
+  onToggleExpanded: () => void;
+  onForceExpand: () => void;
+  onDragChange: (metrics: SheetDragMetrics | null) => void;
+  onDragCommit: (nextExpanded: boolean, durationMs: number) => void;
+  onFocusRoom?: (roomId: RoomId) => void;
+}
+
+export function FloatingSmartControlPanel({
+  expanded,
+  isDragging,
+  workspaceRef,
+  onToggleExpanded,
+  onForceExpand,
+  onDragChange,
+  onDragCommit,
+  onFocusRoom,
+}: FloatingSmartControlPanelProps) {
+  const {
+    state,
+    selectedRoomId,
+    setSelectedRoomId,
+    deviceFlash,
+    setActivePage,
+    setHumanMode,
+    setHumanPaused,
+    moveHumanToRoom,
+    setHumanActivity,
+    sendHumanOut,
+    bringHumanHome,
+    toggleCarLock,
+    toggleCarCharging,
+    boardCar,
+    approachHomeInCar,
+    completeCarReturn,
+  } = useDormOS();
+
+  const [humanDrawerOpen, setHumanDrawerOpen] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const tabsRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<DragSession | null>(null);
+
+  // Only concrete device selection expands the panel and scrolls the inner container to the target card
+  useEffect(() => {
+    if (!deviceFlash) {
+      return;
+    }
+    onForceExpand();
+    setHumanDrawerOpen(false);
+    const timer = window.setTimeout(() => {
+      const container = bodyRef.current;
+      if (!container) return;
+      const target = container.querySelector<HTMLElement>(
+        `[data-device-id="${deviceFlash.deviceId}"]`,
+      );
+      if (target) {
+        const containerRect = container.getBoundingClientRect();
+        const targetRect = target.getBoundingClientRect();
+        const targetTop =
+          targetRect.top - containerRect.top + container.scrollTop - 6;
+        container.scrollTo({
+          top: Math.max(0, targetTop),
+          behavior: 'smooth',
+        });
+      }
+    }, 45);
+    return () => window.clearTimeout(timer);
+  }, [deviceFlash, onForceExpand]);
+
+  // Keep selected room tab horizontally visible without causing outer page scroll
+  useEffect(() => {
+    const strip = tabsRef.current;
+    if (!strip) return;
+    const activeTab = strip.querySelector<HTMLElement>(
+      `[data-room-tab="${selectedRoomId}"]`,
+    );
+    if (activeTab) {
+      const stripRect = strip.getBoundingClientRect();
+      const tabRect = activeTab.getBoundingClientRect();
+      if (tabRect.left < stripRect.left) {
+        strip.scrollBy({
+          left: tabRect.left - stripRect.left - 4,
+          behavior: 'smooth',
+        });
+      } else if (tabRect.right > stripRect.right) {
+        strip.scrollBy({
+          left: tabRect.right - stripRect.right + 4,
+          behavior: 'smooth',
+        });
+      }
+    }
+  }, [selectedRoomId]);
+
+  const handleGrabberPointerDown = (e: PointerEvent<HTMLButtonElement>) => {
+    if (typeof window !== 'undefined' && window.innerWidth > MOBILE_BREAKPOINT) {
+      return;
+    }
+    if (e.pointerType === 'mouse' && e.button !== 0) {
+      return;
+    }
+    const workspaceEl = workspaceRef.current;
+    const panelEl = panelRef.current;
+    if (!workspaceEl || !panelEl) {
+      return;
+    }
+
+    const wsHeight = workspaceEl.getBoundingClientRect().height;
+    const minHeight = SHEET_COLLAPSED_H;
+    const maxHeight = Math.max(
+      minHeight + 120,
+      Math.min(Math.round(wsHeight * 0.6), 440),
+    );
+    const liveHeight = Math.max(
+      minHeight,
+      Math.min(maxHeight, panelEl.getBoundingClientRect().height),
+    );
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safe fallback if synthetic pointer event has no active browser capture
+    }
+
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      startHeight: liveHeight,
+      minHeight,
+      maxHeight,
+      currentHeight: liveHeight,
+      lastY: e.clientY,
+      lastTime: performance.now(),
+      velocity: 0,
+      hasMoved: false,
+    };
+  };
+
+  const handleGrabberPointerMove = (e: PointerEvent<HTMLButtonElement>) => {
+    const session = dragRef.current;
+    if (!session || session.pointerId !== e.pointerId) {
+      return;
+    }
+
+    const deltaFromStart = session.startY - e.clientY; // positive = drag upward
+    if (!session.hasMoved && Math.abs(deltaFromStart) < DRAG_ACTIVATION_PX) {
+      return;
+    }
+    session.hasMoved = true;
+
+    const now = performance.now();
+    const dt = Math.max(4, now - session.lastTime);
+    const instantV = (session.lastY - e.clientY) / dt;
+    // If finger paused for >90ms before release, decay velocity smoothly to zero
+    session.velocity =
+      now - session.lastTime > 90
+        ? instantV * 0.25
+        : session.velocity * 0.35 + instantV * 0.65;
+    session.lastY = e.clientY;
+    session.lastTime = now;
+
+    const clamped = Math.max(
+      session.minHeight,
+      Math.min(session.maxHeight, session.startHeight + deltaFromStart),
+    );
+    session.currentHeight = clamped;
+
+    const span = Math.max(1, session.maxHeight - session.minHeight);
+    const progress = (clamped - session.minHeight) / span;
+
+    onDragChange({
+      active: true,
+      heightPx: clamped,
+      progress,
+    });
+  };
+
+  const finishDragSession = (
+    e: PointerEvent<HTMLButtonElement>,
+    cancelled: boolean,
+  ) => {
+    const session = dragRef.current;
+    if (!session || session.pointerId !== e.pointerId) {
+      return;
+    }
+    dragRef.current = null;
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore release errors on synthetic events
+    }
+
+    if (cancelled) {
+      onDragChange(null);
+      return;
+    }
+
+    // Pure tap on grabber bar without drag movement -> toggle cleanly
+    if (!session.hasMoved) {
+      onToggleExpanded();
+      return;
+    }
+
+    // Check if pointer rested still before releasing (if idle > 120ms, treat release velocity as ~0)
+    const idleMs = performance.now() - session.lastTime;
+    const effectiveVelocity = idleMs > 120 ? 0 : session.velocity;
+    const span = Math.max(1, session.maxHeight - session.minHeight);
+    const progress = (session.currentHeight - session.minHeight) / span;
+    const travel = session.currentHeight - session.startHeight;
+
+    let targetExpanded: boolean;
+    if (effectiveVelocity >= VELOCITY_SNAP_THRESHOLD) {
+      targetExpanded = true;
+    } else if (effectiveVelocity <= -VELOCITY_SNAP_THRESHOLD) {
+      targetExpanded = false;
+    } else if (!expanded) {
+      targetExpanded = progress >= 0.35 || travel >= 64;
+    } else {
+      targetExpanded = !(progress <= 0.65 || travel <= -64);
+    }
+
+    const remainingRatio = targetExpanded ? 1 - progress : progress;
+    const baseMs = 190 + remainingRatio * 150;
+    const velocityAdjustedMs = Math.round(
+      Math.max(170, Math.min(340, baseMs / (1 + Math.abs(effectiveVelocity) * 0.45))),
+    );
+
+    onDragCommit(targetExpanded, velocityAdjustedMs);
+  };
+
+  const handleGrabberKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onToggleExpanded();
+    }
+  };
+
+  const allDevices = Object.values(state.home.devices);
+  const roomDevices = allDevices.filter((d) => d.roomId === selectedRoomId);
+  const activeTotal = allDevices.filter((d) =>
+    d.kind === 'curtain' ? d.openPercent > 0 : d.on,
+  ).length;
+
+  const countActiveInRoom = (roomId: string) =>
+    allDevices.filter(
+      (d) =>
+        d.roomId === roomId &&
+        (d.kind === 'curtain' ? d.openPercent > 0 : d.on),
+    ).length;
+
+  const simTime = formatSimTime(state.environment.simMinutes);
+  const humanRoom = ROOM_NAMES[state.human.location] ?? '家中';
+  const humanActivity = ACTIVITY_META[state.human.activity]?.shortLabel ?? '居家';
+  const isAuto = state.human.controlMode === 'autonomous';
+  const isOutside = state.human.location === 'outside';
+
+  const scrollTabsBy = (delta: number) => {
+    tabsRef.current?.scrollBy({ left: delta, behavior: 'smooth' });
+  };
+
+  const contentVisible = expanded || isDragging;
+
+  return (
+    <aside
+      ref={panelRef}
+      className={`glass-panel floating-control-panel${
+        expanded ? ' is-expanded' : ' is-collapsed'
+      }${isDragging ? ' is-dragging' : ''}`}
+      aria-label="智能家居悬浮控制面板"
+    >
+      {/* Mobile Dedicated Bottom Sheet Drag Handle (Grabber ONLY handles drag gestures) */}
+      <button
+        type="button"
+        className="fcp-sheet-grabber"
+        aria-label={expanded ? '向下拖动或点击收起控制抽屉' : '向上拖动或点击展开控制抽屉'}
+        onPointerDown={handleGrabberPointerDown}
+        onPointerMove={handleGrabberPointerMove}
+        onPointerUp={(e) => finishDragSession(e, false)}
+        onPointerCancel={(e) => finishDragSession(e, true)}
+        onKeyDown={handleGrabberKeyDown}
+      >
+        <span className="fcp-sheet-pill" aria-hidden="true" />
+      </button>
+
+      {/* Compact Header: Title + Concise Status + Collapse/Expand Toggle */}
+      <div className="fcp-header">
+        <div className="fcp-title-row">
+          <div className="fcp-heading">
+            <span className="status-dot" />
+            <span className="fcp-title">智能控制</span>
+            <span className="fcp-inline-meta">
+              {simTime} · {state.environment.sensors.indoorTemp}°C · EV{' '}
+              {state.car.batteryPercent}%
+            </span>
+          </div>
+          <button
+            type="button"
+            className="aqua-btn aqua-btn--xs"
+            aria-expanded={expanded}
+            onClick={onToggleExpanded}
+          >
+            <span>{expanded ? '收起' : '展开'}</span>
+          </button>
+        </div>
+
+        {/* Collapsible Secondary Controls inside Bottom Sheet on Mobile (always visible on PC) */}
+        <div
+          className={`fcp-sheet-subhead${contentVisible ? ' is-open' : ''}`}
+          aria-hidden={!contentVisible && undefined}
+        >
+          {/* Compact 1-Row Human Mode & Quick Drawer Bar */}
+          <div className="fcp-human-bar" aria-label="人物快捷控制">
+            <span className="fcp-human-summary">
+              {state.human.name} · {humanRoom}({humanActivity})
+            </span>
+            <div className="fcp-human-actions">
+              <button
+                type="button"
+                className={`aqua-chip-btn aqua-chip-btn--mini${
+                  isAuto ? ' is-active-green' : ''
+                }`}
+                onClick={() => setHumanMode(isAuto ? 'manual' : 'autonomous')}
+              >
+                {isAuto ? '自主中' : '手动'}
+              </button>
+              {isAuto && (
+                <button
+                  type="button"
+                  className="aqua-chip-btn aqua-chip-btn--mini"
+                  onClick={() => setHumanPaused(!state.human.isPaused)}
+                >
+                  {state.human.isPaused ? '继续' : '暂停'}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`aqua-chip-btn aqua-chip-btn--mini${
+                  humanDrawerOpen ? ' is-active' : ''
+                }`}
+                aria-expanded={humanDrawerOpen}
+                onClick={() => {
+                  if (!expanded) onForceExpand();
+                  setHumanDrawerOpen((prev) => !prev);
+                }}
+              >
+                人物
+              </button>
+            </div>
+          </div>
+
+          <div className="fcp-status-strip">
+            <span className="fcp-chip">{state.human.scheduleLabel}</span>
+            <span className="fcp-chip">
+              {state.environment.sensors.ambientLux} lux
+            </span>
+            <span className="fcp-chip">
+              活跃 {activeTotal}/{allDevices.length}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Collapsible Compact Human Control Drawer (mounted inside smooth Grid shell) */}
+      <div
+        className={`fcp-drawer-shell${
+          expanded && humanDrawerOpen ? ' is-open' : ''
+        }`}
+        aria-hidden={!(expanded && humanDrawerOpen)}
+      >
+        <div className="fcp-drawer-inner">
+          <div className="fcp-human-drawer" aria-label="人物移动与活动控制">
+            <div className="fcp-human-row">
+              <span className="fcp-mini-label">移动</span>
+              <div className="compact-seg-group">
+                {QUICK_ROOMS.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    tabIndex={expanded && humanDrawerOpen ? 0 : -1}
+                    className={`aqua-chip-btn aqua-chip-btn--mini${
+                      state.human.location === r.id ? ' is-active' : ''
+                    }`}
+                    onClick={() => moveHumanToRoom(r.id)}
+                  >
+                    {r.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="fcp-human-row">
+              <span className="fcp-mini-label">活动</span>
+              <div className="compact-seg-group">
+                <button
+                  type="button"
+                  tabIndex={expanded && humanDrawerOpen ? 0 : -1}
+                  className={`aqua-chip-btn aqua-chip-btn--mini${
+                    state.human.activity === 'studying' ? ' is-active' : ''
+                  }`}
+                  onClick={() => setHumanActivity('studying')}
+                >
+                  学习
+                </button>
+                <button
+                  type="button"
+                  tabIndex={expanded && humanDrawerOpen ? 0 : -1}
+                  className={`aqua-chip-btn aqua-chip-btn--mini${
+                    state.human.activity === 'resting' ? ' is-active' : ''
+                  }`}
+                  onClick={() => setHumanActivity('resting')}
+                >
+                  休息
+                </button>
+                <button
+                  type="button"
+                  tabIndex={expanded && humanDrawerOpen ? 0 : -1}
+                  className={`aqua-chip-btn aqua-chip-btn--mini${
+                    state.human.activity === 'idle' && !isOutside ? ' is-active' : ''
+                  }`}
+                  onClick={() => setHumanActivity('idle')}
+                >
+                  居家
+                </button>
+                <button
+                  type="button"
+                  tabIndex={expanded && humanDrawerOpen ? 0 : -1}
+                  className={`aqua-chip-btn aqua-chip-btn--mini${
+                    isOutside ? ' is-active-green' : ''
+                  }`}
+                  onClick={() => (isOutside ? bringHumanHome() : sendHumanOut())}
+                >
+                  {isOutside ? '回家' : '出门'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Horizontal Room & Car List — Direct switching, no animation */}
+      <div className="fcp-tabs-shell">
+        <button
+          type="button"
+          className="fcp-tab-arrow"
+          aria-label="向左滚动房间列表"
+          onClick={() => scrollTabsBy(-120)}
+        >
+          ‹
+        </button>
+        <div
+          className="fcp-room-tabs"
+          ref={tabsRef}
+          role="tablist"
+          aria-label="选择房间与车位"
+        >
+          {state.home.rooms.map((room) => {
+            const active = selectedRoomId === room.id;
+            const onCount = countActiveInRoom(room.id);
+            return (
+              <button
+                key={room.id}
+                type="button"
+                role="tab"
+                data-room-tab={room.id}
+                aria-selected={active}
+                className={`fcp-room-tab${active ? ' active' : ''}`}
+                onClick={() => {
+                  setSelectedRoomId(room.id);
+                  if (!expanded) {
+                    onForceExpand();
+                  }
+                }}
+              >
+                <span>{room.name}</span>
+                {room.id !== 'garage' && (
+                  <span className="fcp-room-count">{onCount}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          className="fcp-tab-arrow"
+          aria-label="向右滚动房间列表"
+          onClick={() => scrollTabsBy(120)}
+        >
+          ›
+        </button>
+      </div>
+
+      {/* Independent Scrollable Device Area (kept mounted inside smooth Grid collapse shell) */}
+      <div
+        className={`fcp-body-shell${contentVisible ? ' is-open' : ''}`}
+        aria-hidden={!contentVisible}
+      >
+        <div className="fcp-body-inner">
+          <div
+            className="fcp-body"
+            ref={bodyRef}
+            aria-label="当前房间设备控制列表"
+          >
+            {selectedRoomId === 'garage' ? (
+              <div
+                className={`device-card device-card--compact${
+                  onFocusRoom ? ' device-card--focusable' : ''
+                }`}
+                data-device-id="garage_ev"
+                onClick={() => onFocusRoom?.('garage')}
+              >
+                <div className="device-card-head">
+                  <div className="device-title-wrap">
+                    <span className="device-title">
+                      <span
+                        className={`device-led${
+                          state.car.charging ? ' on' : ' cool'
+                        }`}
+                      />
+                      {state.car.modelName}
+                    </span>
+                    <span className="device-sub">
+                      {state.car.location === 'home'
+                        ? '家中车位'
+                        : state.car.location === 'approaching'
+                          ? '返程接近家中'
+                          : '外出行驶中'}{' '}
+                      · {state.car.batteryPercent}% · {state.car.estimatedRangeKm} km ·{' '}
+                      {state.car.locked ? '已锁' : '解锁'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="aqua-btn aqua-btn--xs"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setActivePage('car');
+                    }}
+                  >
+                    <span>车辆页</span>
+                  </button>
+                </div>
+                <div className="compact-seg-group compact-seg-group--stretch">
+                  <button
+                    type="button"
+                    className={`aqua-chip-btn${state.car.locked ? ' is-active-green' : ''}`}
+                    disabled={state.car.location !== 'home' || state.human.inCar}
+                    onClick={toggleCarLock}
+                  >
+                    {state.car.locked ? '解锁' : '锁车'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`aqua-chip-btn${state.car.charging ? ' is-active-green' : ''}`}
+                    disabled={
+                      state.car.location !== 'home' ||
+                      state.human.inCar ||
+                      state.car.batteryPercent >= 100
+                    }
+                    onClick={toggleCarCharging}
+                  >
+                    {state.car.charging ? '停充' : '充电'}
+                  </button>
+                  {state.car.location === 'home' && !state.human.inCar && (
+                    <button
+                      type="button"
+                      className="aqua-chip-btn"
+                      onClick={boardCar}
+                    >
+                      上车
+                    </button>
+                  )}
+                  {state.car.location === 'home' && state.human.inCar && (
+                    <button
+                      type="button"
+                      className="aqua-chip-btn is-active"
+                      onClick={sendHumanOut}
+                    >
+                      出发
+                    </button>
+                  )}
+                  {state.car.location === 'away' && (
+                    <button
+                      type="button"
+                      className="aqua-chip-btn is-active"
+                      onClick={approachHomeInCar}
+                    >
+                      返程
+                    </button>
+                  )}
+                  {state.car.location === 'approaching' && (
+                    <button
+                      type="button"
+                      className="aqua-chip-btn is-active-green"
+                      onClick={completeCarReturn}
+                    >
+                      归家
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              roomDevices.map((device) => (
+                <DeviceControlCard
+                  key={device.id}
+                  device={device}
+                  flashNonce={
+                    deviceFlash && deviceFlash.deviceId === device.id
+                      ? deviceFlash.nonce
+                      : null
+                  }
+                  compact
+                  onCardFocusRoom={onFocusRoom}
+                />
+              ))
+            )}
+
+            {selectedRoomId === 'entryway' && (
+              <div
+                className={`device-card device-card--compact${
+                  onFocusRoom ? ' device-card--focusable' : ''
+                }`}
+                onClick={() => onFocusRoom?.('entryway')}
+              >
+                <div className="device-card-head">
+                  <div className="device-title-wrap">
+                    <span className="device-title">
+                      <span
+                        className={`device-led${
+                          state.environment.sensors.presence ? ' on' : ''
+                        }`}
+                      />
+                      玄关人体存在传感器
+                    </span>
+                    <span className="device-sub">
+                      {state.environment.sensors.presence
+                        ? `检测到人员活动（${state.human.name} · ${humanRoom}）`
+                        : '当前室内无人（人物已外出）'}
+                    </span>
+                  </div>
+                  <span className={`state-tag ${state.environment.sensors.presence ? 'on' : 'off'}`}>
+                    {state.environment.sensors.presence ? '有人' : '无人'}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </aside>
+  );
+}

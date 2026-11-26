@@ -1,0 +1,26 @@
+{
+  "name": "dormos",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "dev:lan": "vite --host 0.0.0.0 --port 5173",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc --noEmit",
+    "test:core": "esbuild tests/core_regression.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.tmp/core_regression.mjs && node node_modules/.tmp/core_regression.mjs",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "preview:lan": "vite preview --host 0.0.0.0 --port 4173"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}

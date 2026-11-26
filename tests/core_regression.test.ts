@@ -1,0 +1,1296 @@
+import assert from 'node:assert/strict';
+import {
+  applyDevicePatch,
+  evaluateAutomationRulesDetailed,
+} from '../src/core/automationEngine';
+import {
+  applyFocusRoomToSession,
+  applyHomeDeactivatedToSession,
+  applyLinearZoomToSession,
+  applyManualPanToSession,
+  applyProfileChangeToSession,
+  applySetAnimatingToSession,
+  applySignalChangeToSession,
+  BASE_VIEWBOX,
+  buildFocusRoomState,
+  buildFollowHumanState,
+  buildOverviewState,
+  clampViewBoxFromCenter,
+  clampViewBoxFromTopLeft,
+  completePendingReturnFocusInSession,
+  createCameraSignalSnapshot,
+  createInitialCameraSession,
+  detectDeviceCameraProfile,
+  evaluateForcedOverview,
+  RETURN_OVERVIEW_HOLD_MS,
+  ROOM_CAMERA_META,
+  type DeviceZoomProfile,
+} from '../src/core/cameraController';
+import { MAX_EVENT_DEPTH } from '../src/core/eventBus';
+import {
+  DAILY_SCHEDULE,
+  getPositionForLocation,
+  planAutonomousTransition,
+  resolveScheduleSlot,
+} from '../src/core/humanEngine';
+import { createInitialState } from '../src/core/initialState';
+import {
+  clearPersistedState,
+  isTickOnlyStateChange,
+  loadPersistedState,
+  PERSIST_TICK_THROTTLE_MS,
+  reconcileHumanCarState,
+  savePersistedState,
+  STORAGE_KEY,
+} from '../src/core/storage';
+import {
+  dormOSReducer,
+  resolveNextStorageStatus,
+} from '../src/core/store';
+import type {
+  CarLocation,
+  DormOSState,
+  HumanLocationId,
+  RoomId,
+} from '../src/types/dormos';
+
+interface TestRecord {
+  id: string;
+  name: string;
+  passed: boolean;
+  error?: string;
+}
+
+const records: TestRecord[] = [];
+
+function runTest(id: string, name: string, fn: () => void) {
+  try {
+    fn();
+    records.push({ id, name, passed: true });
+  } catch (err) {
+    records.push({
+      id,
+      name,
+      passed: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+interface MockStorageOptions {
+  throwOnAccess?: Error;
+  throwOnGet?: Error;
+  throwOnSet?: unknown;
+  throwOnRemove?: Error;
+}
+
+function installMockStorage(
+  initial: Record<string, string> = {},
+  options?: MockStorageOptions,
+) {
+  const store = new Map<string, string>(Object.entries(initial));
+  const mockLocalStorage = {
+    getItem(k: string) {
+      if (options?.throwOnGet) throw options.throwOnGet;
+      return store.has(k) ? store.get(k)! : null;
+    },
+    setItem(k: string, v: string) {
+      if (options?.throwOnSet) throw options.throwOnSet;
+      store.set(k, v);
+    },
+    removeItem(k: string) {
+      if (options?.throwOnRemove) throw options.throwOnRemove;
+      store.delete(k);
+    },
+    clear() {
+      store.clear();
+    },
+    key(i: number) {
+      return Array.from(store.keys())[i] ?? null;
+    },
+    get length() {
+      return store.size;
+    },
+  };
+
+  const win: Record<string, unknown> = {};
+  Object.defineProperty(win, 'localStorage', {
+    configurable: true,
+    get() {
+      if (options?.throwOnAccess) throw options.throwOnAccess;
+      return mockLocalStorage;
+    },
+  });
+  (globalThis as unknown as { window: unknown }).window = win;
+  return store;
+}
+
+// =========================================================================
+// 1. Persistence, State Recovery, Clamping & SecurityError Regression Tests
+// =========================================================================
+
+runTest('ST-01', 'Missing storage key returns null/ready', () => {
+  installMockStorage({});
+  const res = loadPersistedState();
+  assert.equal(res.state, null);
+  assert.equal(res.status, 'ready');
+});
+
+runTest('ST-02', 'Corrupted JSON recovers cleanly and removes dirty key', () => {
+  const store = installMockStorage({ [STORAGE_KEY]: '{broken_json' });
+  const res = loadPersistedState();
+  assert.equal(res.state, null);
+  assert.equal(res.status, 'recovered');
+  assert.equal(store.has(STORAGE_KEY), false);
+});
+
+runTest('ST-03', 'Legacy schemaVersion=0 recovers and removes dirty key', () => {
+  const store = installMockStorage({
+    [STORAGE_KEY]: JSON.stringify({
+      schemaVersion: 0,
+      human: { location: 'living' },
+      home: {},
+      car: {},
+      environment: {},
+      automation: {},
+    }),
+  });
+  const res = loadPersistedState();
+  assert.equal(res.state, null);
+  assert.equal(res.status, 'recovered');
+  assert.equal(store.has(STORAGE_KEY), false);
+});
+
+runTest('ST-04', 'Invalid human.location recovers cleanly without TypeError and removes key', () => {
+  const bad = createInitialState();
+  (bad.human as unknown as { location: string }).location = 'kitchen_invalid';
+  const store = installMockStorage({ [STORAGE_KEY]: JSON.stringify(bad) });
+  const res = loadPersistedState();
+  assert.equal(res.state, null);
+  assert.equal(res.status, 'recovered');
+  assert.equal(store.has(STORAGE_KEY), false);
+});
+
+runTest('ST-04B', 'Malformed section types (array/primitive) recover cleanly and remove key', () => {
+  const cases = [
+    { schemaVersion: 1, human: 'bad', home: {}, car: {}, environment: {}, automation: {} },
+    { schemaVersion: 1, human: { location: 'living' }, home: [], car: {}, environment: {}, automation: {} },
+    { schemaVersion: 1, human: { location: 'living' }, home: { devices: [] }, car: {}, environment: {}, automation: {} },
+    { schemaVersion: 1, human: { location: 'living' }, home: {}, car: {}, environment: {}, automation: { rules: 'invalid' } },
+  ];
+  for (const payload of cases) {
+    const store = installMockStorage({ [STORAGE_KEY]: JSON.stringify(payload) });
+    const res = loadPersistedState();
+    assert.equal(res.state, null);
+    assert.equal(res.status, 'recovered');
+    assert.equal(store.has(STORAGE_KEY), false);
+  }
+});
+
+runTest('ST-05', 'Out-of-range persisted batteryPercent, simMinutes, and ALL numeric/enum fields are sanitized', () => {
+  const tampered = createInitialState();
+  tampered.car.batteryPercent = 999;
+  tampered.car.estimatedRangeKm = 99999;
+  tampered.car.cabinTargetTemp = 88;
+  tampered.car.charging = true;
+  (tampered.car as unknown as { location: string }).location = 'mars';
+  (tampered.car as unknown as { tripStatus: string }).tripStatus = 'teleported';
+
+  tampered.human.energy = -40;
+  (tampered.human as unknown as { activity: string }).activity = 'flying';
+  (tampered.human as unknown as { controlMode: string }).controlMode = 'turbo';
+
+  tampered.environment.simMinutes = -500;
+  tampered.environment.outdoorTemp = 300;
+  (tampered.environment as unknown as { timeScale: number }).timeScale = 99;
+  (tampered.environment as unknown as { weather: string }).weather = 'tornado';
+
+  (tampered.home as unknown as { activeScene: string }).activeScene = 'party';
+  (tampered.home.devices.light_living as unknown as { brightness: number; colorTemp: number }).brightness = 500;
+  (tampered.home.devices.light_living as unknown as { brightness: number; colorTemp: number }).colorTemp = 100;
+  (tampered.home.devices.ac_living as unknown as { targetTemp: number; mode: string }).targetTemp = -10;
+  (tampered.home.devices.ac_living as unknown as { targetTemp: number; mode: string }).mode = 'invalid_mode';
+  (tampered.home.devices.curtain_living as unknown as { openPercent: number }).openPercent = 250;
+  (tampered.home.devices.tv_living as unknown as { on: boolean; playing: boolean }).on = false;
+  (tampered.home.devices.tv_living as unknown as { on: boolean; playing: boolean }).playing = true;
+  (tampered.home.devices.plug_study as unknown as { on: boolean; powerWatts: number }).on = true;
+  (tampered.home.devices.plug_study as unknown as { on: boolean; powerWatts: number }).powerWatts = 99999;
+
+  tampered.automation.blockedLoopCount = -7;
+  tampered.automation.rules[0].priority = 999;
+  tampered.automation.rules[0].lastTriggeredAt = Date.now() + 3600_000;
+  tampered.automation.rules[1].priority = 25; // legacy P25 -> P30
+  (tampered.automation.logs as unknown as unknown[]).push({ broken: true }, null);
+
+  installMockStorage({ [STORAGE_KEY]: JSON.stringify(tampered) });
+  const res = loadPersistedState();
+  assert.equal(res.status, 'ready');
+  assert.ok(res.state);
+
+  const s = res.state;
+  assert.equal(s.car.batteryPercent, 100);
+  assert.equal(s.car.estimatedRangeKm, 550);
+  assert.equal(s.car.charging, false); // auto-disabled at 100%
+  assert.equal(s.car.cabinTargetTemp, 30);
+  assert.equal(s.car.location, 'home');
+  assert.equal(s.car.tripStatus, 'parked');
+
+  assert.equal(s.human.energy, 0);
+  assert.equal(s.human.activity, 'idle');
+  assert.equal(s.human.controlMode, 'manual');
+
+  assert.equal(s.environment.simMinutes, 940); // ((-500 % 1440) + 1440) % 1440
+  assert.equal(s.environment.outdoorTemp, 55);
+  assert.equal(s.environment.timeScale, 1);
+  assert.equal(s.environment.weather, 'sunny');
+
+  assert.equal(s.home.activeScene, 'morning');
+  assert.equal(s.home.devices.light_living.kind === 'light' && s.home.devices.light_living.brightness, 100);
+  assert.equal(s.home.devices.light_living.kind === 'light' && s.home.devices.light_living.colorTemp, 2700);
+  assert.equal(s.home.devices.ac_living.kind === 'ac' && s.home.devices.ac_living.targetTemp, 16);
+  assert.equal(s.home.devices.ac_living.kind === 'ac' && s.home.devices.ac_living.mode, 'eco');
+  assert.equal(s.home.devices.curtain_living.kind === 'curtain' && s.home.devices.curtain_living.openPercent, 100);
+  assert.equal(s.home.devices.tv_living.kind === 'tv' && s.home.devices.tv_living.playing, false);
+  assert.equal(s.home.devices.plug_study.kind === 'plug' && s.home.devices.plug_study.powerWatts, 5000);
+
+  assert.equal(s.automation.blockedLoopCount, 0);
+  assert.equal(s.automation.rules[0].priority, 100);
+  assert.equal(s.automation.rules[0].lastTriggeredAt, null);
+  assert.equal(s.automation.rules[1].priority, 30);
+  assert.equal(s.automation.logs.length, 1); // broken log entries filtered out
+});
+
+runTest('ST-05B', 'Negative battery & NaN/Infinity fields sanitize to safe defaults', () => {
+  const s = createInitialState();
+  s.car.batteryPercent = -25;
+  s.environment.simMinutes = 2000;
+  installMockStorage({ [STORAGE_KEY]: JSON.stringify(s) });
+  const loaded = loadPersistedState();
+  assert.ok(loaded.state);
+  assert.equal(loaded.state.car.batteryPercent, 0);
+  assert.equal(loaded.state.car.estimatedRangeKm, 0);
+  assert.equal(loaded.state.environment.simMinutes, 560);
+});
+
+runTest('ST-06', 'QuotaExceededError (DOMException & Firefox NS_ERROR_DOM_QUOTA_REACHED) degrades gracefully', () => {
+  installMockStorage({}, { throwOnSet: new DOMException('Quota exceeded', 'QuotaExceededError') });
+  assert.equal(savePersistedState(createInitialState()), 'quota_exceeded');
+
+  installMockStorage({}, { throwOnSet: { name: 'NS_ERROR_DOM_QUOTA_REACHED', code: 1014 } });
+  assert.equal(savePersistedState(createInitialState()), 'quota_exceeded');
+});
+
+runTest('ST-07', 'SecurityError on localStorage getter/getItem/setItem/removeItem degrades safely without throwing', () => {
+  const secErr = new DOMException('Storage access denied', 'SecurityError');
+
+  installMockStorage({}, { throwOnAccess: secErr });
+  assert.deepEqual(loadPersistedState(), { state: null, status: 'unavailable' });
+  assert.equal(savePersistedState(createInitialState()), 'unavailable');
+  assert.equal(clearPersistedState(), 'unavailable');
+
+  installMockStorage({}, { throwOnGet: secErr });
+  assert.deepEqual(loadPersistedState(), { state: null, status: 'unavailable' });
+
+  installMockStorage({}, { throwOnSet: secErr });
+  assert.equal(savePersistedState(createInitialState()), 'unavailable');
+
+  // Even if removeItem throws SecurityError while cleaning corrupted JSON, recovery returns 'recovered'
+  installMockStorage({ [STORAGE_KEY]: '{broken' }, { throwOnRemove: secErr });
+  assert.deepEqual(loadPersistedState(), { state: null, status: 'recovered' });
+});
+
+runTest('ST-08', 'Real dormOSReducer transitions accurately distinguish periodic ticks from immediate-persist actions', () => {
+  assert.equal(PERSIST_TICK_THROTTLE_MS, 5000);
+  const base = createInitialState();
+
+  // 1. Real TICK_SIMULATION with running clock (even though reconcileHumanCarState clones `human`) -> tick-only!
+  const clockRunning = dormOSReducer(base, { type: 'SET_CLOCK_RUNNING', running: true });
+  assert.equal(isTickOnlyStateChange(base, clockRunning), false); // toggling clock persists immediately
+  const realClockTick = dormOSReducer(clockRunning, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+  assert.notEqual(clockRunning.human, realClockTick.human); // prove reconcileHumanCarState cloned human
+  assert.equal(isTickOnlyStateChange(clockRunning, realClockTick), true);
+
+  // 2. Real autonomous TICK_SIMULATION crossing a schedule boundary (07:59 -> 08:00 study + automation) -> immediate!
+  const preStudy = dormOSReducer(
+    dormOSReducer(base, { type: 'SET_SIM_MINUTES', simMinutes: 479 }),
+    { type: 'SET_HUMAN_MODE', mode: 'autonomous' },
+  );
+  const crossedStudy = dormOSReducer(preStudy, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+  assert.equal(crossedStudy.human.location, 'study');
+  assert.equal(isTickOnlyStateChange(preStudy, crossedStudy), false);
+
+  // 3. Real CAR_CHARGE_TICK: 84% -> 85% (charging stays true) is throttled; 99% -> 100% (charging flips false) is immediate!
+  const midChargeTick = dormOSReducer(base, { type: 'CAR_CHARGE_TICK' });
+  assert.equal(midChargeTick.car.batteryPercent, 85);
+  assert.equal(isTickOnlyStateChange(base, midChargeTick), true);
+
+  const nearFull: DormOSState = { ...base, car: { ...base.car, batteryPercent: 99, charging: true } };
+  const fullChargeTick = dormOSReducer(nearFull, { type: 'CAR_CHARGE_TICK' });
+  assert.equal(fullChargeTick.car.batteryPercent, 100);
+  assert.equal(fullChargeTick.car.charging, false);
+  assert.equal(isTickOnlyStateChange(nearFull, fullChargeTick), false);
+
+  // 4. Manual SET_SIM_MINUTES time jump (clock stopped or jump != timeScale) -> immediate!
+  const manualJump = dormOSReducer(base, { type: 'SET_SIM_MINUTES', simMinutes: 1360 });
+  assert.equal(isTickOnlyStateChange(base, manualJump), false);
+
+  // 5. Device edit, scene activation, human move, automation event, weather, car lock -> ALL immediate!
+  const deviceEdit = dormOSReducer(base, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'light_living',
+    patch: { on: false },
+  });
+  assert.equal(isTickOnlyStateChange(base, deviceEdit), false);
+
+  const sceneAct = dormOSReducer(base, { type: 'ACTIVATE_SCENE', sceneId: 'sleep' });
+  assert.equal(isTickOnlyStateChange(base, sceneAct), false);
+
+  const humanMove = dormOSReducer(base, { type: 'MANUAL_MOVE_HUMAN', roomId: 'study' });
+  assert.equal(isTickOnlyStateChange(base, humanMove), false);
+
+  const autoTrigger = dormOSReducer(base, {
+    type: 'AUTO_DISPATCH_EVENT',
+    eventType: 'Human.EnteredBedroomSleep',
+    source: 'user',
+    bypassCooldown: true,
+  });
+  assert.equal(isTickOnlyStateChange(base, autoTrigger), false);
+
+  const weatherChange = dormOSReducer(base, { type: 'SET_WEATHER', weather: 'rainy' });
+  assert.equal(isTickOnlyStateChange(base, weatherChange), false);
+
+  const lockToggle = dormOSReducer(base, { type: 'CAR_TOGGLE_LOCK' });
+  assert.equal(isTickOnlyStateChange(base, lockToggle), false);
+});
+
+runTest('ST-09', '60s real clock ticks throttle to <=12 writes/min and lifecycle flush writes latest tick once', () => {
+  const store = installMockStorage({});
+  let writeCount = 0;
+  const origSet = (globalThis as unknown as { window: { localStorage: Storage } }).window.localStorage.setItem;
+  (globalThis as unknown as { window: { localStorage: Storage } }).window.localStorage.setItem = (k, v) => {
+    writeCount += 1;
+    origSet(k, v);
+  };
+
+  let cur = dormOSReducer(createInitialState(), { type: 'SET_CLOCK_RUNNING', running: true });
+  let lastSavedAt = 0;
+  let dirty = false;
+  const persist = (st: DormOSState, nowMs: number) => {
+    savePersistedState(st);
+    lastSavedAt = nowMs;
+    dirty = false;
+  };
+
+  // Initial save at t=0
+  persist(cur, 0);
+  writeCount = 0;
+
+  // Simulate 60 consecutive 1s real TICK_SIMULATION updates (t = 1000..60000ms)
+  for (let sec = 1; sec <= 60; sec++) {
+    const prev = cur;
+    cur = dormOSReducer(cur, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+    assert.equal(isTickOnlyStateChange(prev, cur), true);
+    dirty = true;
+    const nowMs = sec * 1000;
+    if (nowMs - lastSavedAt >= PERSIST_TICK_THROTTLE_MS) {
+      persist(cur, nowMs);
+    }
+  }
+  assert.equal(writeCount, 12); // exact 80% reduction: 12 writes/min instead of 60
+
+  // Advance 2 more seconds (dirty=true, not yet due for 5s window), then simulate visibilitychange + pagehide
+  cur = dormOSReducer(cur, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+  cur = dormOSReducer(cur, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+  dirty = true;
+
+  const flushIfDirty = (nowMs: number) => {
+    if (dirty) persist(cur, nowMs);
+  };
+  flushIfDirty(62000); // e.g., visibilitychange(hidden)
+  flushIfDirty(62010); // e.g., pagehide immediately after -> must NOT duplicate write
+  assert.equal(writeCount, 13);
+  const persisted = JSON.parse(store.get(STORAGE_KEY)!) as DormOSState;
+  assert.equal(persisted.environment.simMinutes, cur.environment.simMinutes);
+});
+
+runTest('ST-10', 'recovered storageStatus transitions: self-heal preserves recovered, failure never becomes ready, next write becomes ready', () => {
+  // 1. Initial self-heal write succeeds -> preserves 'recovered'
+  assert.equal(resolveNextStorageStatus('recovered', 'ready', true), 'recovered');
+  // 2. Initial self-heal write fails -> surfaces failure, NEVER wrongly becomes 'ready'
+  assert.equal(resolveNextStorageStatus('recovered', 'quota_exceeded', true), 'quota_exceeded');
+  assert.equal(resolveNextStorageStatus('recovered', 'unavailable', true), 'unavailable');
+  // 3. Subsequent normal write succeeds -> transitions cleanly to 'ready'
+  assert.equal(resolveNextStorageStatus('recovered', 'ready', false), 'ready');
+  // 4. Subsequent normal write fails -> surfaces failure
+  assert.equal(resolveNextStorageStatus('recovered', 'quota_exceeded', false), 'quota_exceeded');
+  assert.equal(resolveNextStorageStatus('ready', 'unavailable', false), 'unavailable');
+});
+
+// =========================================================================
+// 2. Human Engine Defensive Position & Physical Invariant Matrix
+// =========================================================================
+
+runTest('HE-01', 'getPositionForLocation safely falls back on unknown location without throwing', () => {
+  const pos = getPositionForLocation('kitchen_invalid' as unknown as HumanLocationId);
+  assert.equal(Number.isFinite(pos.x), true);
+  assert.equal(Number.isFinite(pos.y), true);
+});
+
+runTest('HE-02', '72-combination reconcileHumanCarState physical invariant matrix passes', () => {
+  const humanLocs: HumanLocationId[] = ['living', 'bedroom', 'study', 'entryway', 'garage', 'outside'];
+  const carLocs: CarLocation[] = ['home', 'away', 'approaching'];
+  for (const hLoc of humanLocs) {
+    for (const cLoc of carLocs) {
+      for (const inCar of [false, true]) {
+        for (const charging of [false, true]) {
+          const s = createInitialState();
+          s.human.location = hLoc;
+          s.human.inCar = inCar;
+          s.human.activity = hLoc === 'outside' ? 'driving' : 'idle';
+          s.car.location = cLoc;
+          s.car.charging = charging;
+          s.car.batteryPercent = 80;
+          const out = reconcileHumanCarState(s);
+          if (out.human.location === 'outside') assert.equal(out.car.location, 'away');
+          if (out.human.location !== 'outside' && out.human.activity !== 'returning') {
+            assert.equal(out.car.location, 'home');
+          }
+          if (out.car.charging) {
+            assert.equal(out.car.location, 'home');
+            assert.equal(out.human.inCar, false);
+          }
+          if (out.car.locked) {
+            assert.equal(out.car.location, 'home');
+            assert.equal(out.human.inCar, false);
+          }
+        }
+      }
+    }
+  }
+});
+
+runTest('HE-03', '24h schedule covers all 1440 minutes & 100-pair transition matrix has zero self-triggers', () => {
+  for (let m = 0; m < 1440; m++) {
+    assert.ok(resolveScheduleSlot(m));
+  }
+  for (const fromSlot of DAILY_SCHEDULE) {
+    for (const toSlot of DAILY_SCHEDULE) {
+      const s = createInitialState();
+      s.human.location = fromSlot.targetLocation;
+      s.human.activity = fromSlot.activity;
+      s.human.inCar = fromSlot.inCar;
+      s.human.scheduleLabel = fromSlot.label;
+      s.car.location =
+        fromSlot.targetLocation === 'outside'
+          ? 'away'
+          : fromSlot.activity === 'returning'
+            ? 'approaching'
+            : 'home';
+      const plan = planAutonomousTransition(s.human, s.car, toSlot);
+      if (fromSlot.id === toSlot.id) {
+        assert.equal(plan.automationEvents.length, 0);
+      }
+    }
+  }
+});
+
+// =========================================================================
+// 3. Automation Engine Complex Combinations & Consecutive Trigger Edges
+// =========================================================================
+
+runTest('AU-01', 'Equal priority tie-breaking preserves deterministic declaration order & dynamic reordering works', () => {
+  const s = createInitialState();
+  s.car.location = 'home';
+  s.car.batteryPercent = 80;
+
+  // Equal priority P20 for both Human.ArrivedHome rules -> declaration order
+  const eqState: DormOSState = {
+    ...s,
+    automation: {
+      ...s.automation,
+      rules: s.automation.rules.map((r) =>
+        r.triggerEvent === 'Human.ArrivedHome' ? { ...r, priority: 20 } : r,
+      ),
+    },
+  };
+  const eqRes = evaluateAutomationRulesDetailed(eqState, {
+    eventType: 'Human.ArrivedHome',
+    source: 'user',
+    now: 10000,
+  });
+  assert.deepEqual(eqRes.executedRuleIds, ['rule_arrive_home', 'rule_arrive_charge']);
+
+  // Swap priorities: rule_arrive_charge P10 < rule_arrive_home P30
+  const swapState: DormOSState = {
+    ...s,
+    automation: {
+      ...s.automation,
+      rules: s.automation.rules.map((r) =>
+        r.id === 'rule_arrive_charge'
+          ? { ...r, priority: 10 }
+          : r.id === 'rule_arrive_home'
+            ? { ...r, priority: 30 }
+            : r,
+      ),
+    },
+  };
+  const swapRes = evaluateAutomationRulesDetailed(swapState, {
+    eventType: 'Human.ArrivedHome',
+    source: 'user',
+    now: 10000,
+  });
+  assert.deepEqual(swapRes.executedRuleIds, ['rule_arrive_charge', 'rule_arrive_home']);
+});
+
+runTest('AU-02', 'Exact cooldown boundary (2499ms skip, 2500ms fire, bypassCooldown, and backward clock jump)', () => {
+  const s = createInitialState();
+  const r1 = evaluateAutomationRulesDetailed(s, {
+    eventType: 'Human.WokeUp',
+    source: 'user',
+    now: 10000,
+  });
+  assert.deepEqual(r1.executedRuleIds, ['rule_morning_wakeup']);
+
+  // 2499ms later -> skipped_cooldown
+  const r2 = evaluateAutomationRulesDetailed(r1.nextState, {
+    eventType: 'Human.WokeUp',
+    source: 'user',
+    now: 12499,
+  });
+  assert.deepEqual(r2.executedRuleIds, []);
+  assert.equal(r2.nextState.automation.logs[0]?.outcome, 'skipped_cooldown');
+
+  // Exact 2500ms -> allowed
+  const r3 = evaluateAutomationRulesDetailed(r2.nextState, {
+    eventType: 'Human.WokeUp',
+    source: 'user',
+    now: 12500,
+  });
+  assert.deepEqual(r3.executedRuleIds, ['rule_morning_wakeup']);
+
+  // bypassCooldown=true inside window -> allowed
+  const r4 = evaluateAutomationRulesDetailed(r3.nextState, {
+    eventType: 'Human.WokeUp',
+    source: 'user',
+    bypassCooldown: true,
+    now: 12600,
+  });
+  assert.deepEqual(r4.executedRuleIds, ['rule_morning_wakeup']);
+
+  // Clock jumped backwards (now < lastTriggeredAt) -> must NOT lock rule in cooldown forever
+  const r5 = evaluateAutomationRulesDetailed(r4.nextState, {
+    eventType: 'Human.WokeUp',
+    source: 'user',
+    now: 5000,
+  });
+  assert.deepEqual(r5.executedRuleIds, ['rule_morning_wakeup']);
+});
+
+runTest('AU-03', 'Master engine toggle & partial/full rule disabling on multi-rule event', () => {
+  const s = createInitialState();
+  s.car.location = 'home';
+  s.car.batteryPercent = 70;
+  s.car.charging = false;
+
+  // Master switch OFF -> 0 rules run
+  const disabledEngine: DormOSState = {
+    ...s,
+    automation: { ...s.automation, engineEnabled: false },
+  };
+  const rOff = evaluateAutomationRulesDetailed(disabledEngine, {
+    eventType: 'Human.ArrivedHome',
+    source: 'user',
+    now: 20000,
+  });
+  assert.deepEqual(rOff.executedRuleIds, []);
+  assert.equal(rOff.nextState.car.charging, false);
+
+  // Disable only rule_arrive_home -> rule_arrive_charge still executes!
+  const partialDisabled: DormOSState = {
+    ...s,
+    automation: {
+      ...s.automation,
+      rules: s.automation.rules.map((r) =>
+        r.id === 'rule_arrive_home' ? { ...r, enabled: false } : r,
+      ),
+    },
+  };
+  const rPartial = evaluateAutomationRulesDetailed(partialDisabled, {
+    eventType: 'Human.ArrivedHome',
+    source: 'user',
+    now: 20000,
+  });
+  assert.deepEqual(rPartial.executedRuleIds, ['rule_arrive_charge']);
+  assert.equal(rPartial.nextState.car.charging, true);
+  assert.equal(rPartial.nextState.home.activeScene, 'morning'); // home scene unchanged
+});
+
+runTest('AU-04', 'Full-day consecutive multi-event sequence & 50-entry log ring buffer cap', () => {
+  let state = createInitialState();
+  state.car.batteryPercent = 78;
+  const sequence: Array<{ evt: Parameters<typeof evaluateAutomationRulesDetailed>[1]['eventType']; prep?: (st: DormOSState) => DormOSState }> = [
+    { evt: 'Human.WokeUp' },
+    { evt: 'Human.StartedStudying' },
+    { evt: 'Human.LeftHome' },
+    { evt: 'Human.EnteredCar', prep: (st) => ({ ...st, car: { ...st.car, location: 'away', charging: false, locked: false } }) },
+    { evt: 'Car.ApproachingHome', prep: (st) => ({ ...st, car: { ...st.car, location: 'approaching' } }) },
+    { evt: 'Human.ArrivedHome', prep: (st) => ({ ...st, car: { ...st.car, location: 'home', tripStatus: 'parked' } }) },
+    { evt: 'Human.EnteredBedroomSleep' },
+  ];
+
+  let now = 50000;
+  for (const step of sequence) {
+    if (step.prep) state = step.prep(state);
+    const res = evaluateAutomationRulesDetailed(state, {
+      eventType: step.evt,
+      source: 'human_ai',
+      now,
+    });
+    assert.ok(res.executedRuleIds.length >= 1, `Expected rule execution for ${step.evt}`);
+    state = res.nextState;
+    now += 3000;
+  }
+  assert.equal(state.home.activeScene, 'sleep');
+  assert.equal(state.car.charging, true); // preserved from ArrivedHome
+
+  // Burst 60 events to verify ring-buffer cap === 50
+  for (let i = 0; i < 60; i++) {
+    state = evaluateAutomationRulesDetailed(state, {
+      eventType: 'Human.WokeUp',
+      source: 'user',
+      now: now + i * 3000,
+    }).nextState;
+  }
+  assert.equal(state.automation.logs.length, 50);
+});
+
+runTest('AU-05', 'Depth boundary (depth=4 allowed, depth=5 blocked), multi-rule cycle guard, & downstream passthrough', () => {
+  const s = createInitialState();
+  s.car.location = 'home';
+  s.car.batteryPercent = 82;
+
+  const atLimit = evaluateAutomationRulesDetailed(s, {
+    eventType: 'Human.WokeUp',
+    source: 'automation',
+    depth: MAX_EVENT_DEPTH,
+    now: 80000,
+  });
+  assert.equal(atLimit.blockedLoop, false);
+  assert.deepEqual(atLimit.executedRuleIds, ['rule_morning_wakeup']);
+
+  const overLimit = evaluateAutomationRulesDetailed(s, {
+    eventType: 'Human.WokeUp',
+    source: 'automation',
+    depth: MAX_EVENT_DEPTH + 1,
+    now: 83000,
+  });
+  assert.equal(overLimit.blockedLoop, true);
+  assert.equal(overLimit.executedRuleIds.length, 0);
+  assert.equal(overLimit.nextState.automation.blockedLoopCount, 1);
+
+  // Both rules in visitedRuleIds -> both blocked
+  const bothVisited = evaluateAutomationRulesDetailed(s, {
+    eventType: 'Human.ArrivedHome',
+    source: 'automation',
+    depth: 2,
+    visitedRuleIds: ['rule_arrive_home', 'rule_arrive_charge'],
+    now: 86000,
+  });
+  assert.equal(bothVisited.blockedLoop, true);
+  assert.deepEqual(bothVisited.executedRuleIds, []);
+  assert.equal(bothVisited.nextState.automation.blockedLoopCount, 2);
+
+  // Legitimate downstream Scene.Activated passes cleanly
+  const passthrough = evaluateAutomationRulesDetailed(s, {
+    eventType: 'Scene.Activated',
+    source: 'automation',
+    depth: 1,
+    now: 89000,
+  });
+  assert.equal(passthrough.blockedLoop, false);
+  assert.equal(passthrough.nextState.automation.logs[0]?.ruleId, 'downstream_passthrough');
+});
+
+runTest('AU-06', 'rule_arrive_charge respects car.location and batteryPercent===100 boundaries', () => {
+  const sAway = createInitialState();
+  sAway.car.location = 'away';
+  sAway.car.batteryPercent = 60;
+  sAway.car.charging = false;
+  const rAway = evaluateAutomationRulesDetailed(sAway, {
+    eventType: 'Human.ArrivedHome',
+    source: 'user',
+    now: 90000,
+  });
+  assert.equal(rAway.nextState.car.charging, false);
+
+  const sFull = createInitialState();
+  sFull.car.location = 'home';
+  sFull.car.batteryPercent = 100;
+  sFull.car.charging = false;
+  const rFull = evaluateAutomationRulesDetailed(sFull, {
+    eventType: 'Human.ArrivedHome',
+    source: 'user',
+    now: 93000,
+  });
+  assert.equal(rFull.nextState.car.charging, false);
+});
+
+// =========================================================================
+// 4. Camera Controller & State Interaction Boundaries
+// =========================================================================
+
+runTest('CM-01', 'clampViewBoxFromTopLeft and clampViewBoxFromCenter are NaN/Infinity-proof', () => {
+  const c1 = clampViewBoxFromCenter(NaN, Infinity, NaN, 1, 2.4);
+  assert.equal(Number.isFinite(c1.zoom), true);
+  assert.equal(Number.isFinite(c1.viewBox.x), true);
+  assert.equal(Number.isFinite(c1.viewBox.y), true);
+  assert.equal(Number.isFinite(c1.viewBox.w), true);
+  assert.equal(Number.isFinite(c1.viewBox.h), true);
+  assert.deepEqual(c1.viewBox, BASE_VIEWBOX);
+
+  const c2 = clampViewBoxFromTopLeft(-Infinity, NaN, 1.8, 1, 2.4);
+  assert.equal(Number.isFinite(c2.viewBox.x), true);
+  assert.equal(Number.isFinite(c2.viewBox.y), true);
+  assert.equal(c2.zoom, 1.8);
+});
+
+runTest('CM-02', 'evaluateForcedOverview priority order (away > driving > sleeping > none)', () => {
+  const s = createInitialState();
+  assert.deepEqual(evaluateForcedOverview(s.human, s.car), { force: false, reason: null });
+
+  assert.deepEqual(
+    evaluateForcedOverview({ ...s.human, location: 'outside', activity: 'resting' }, s.car),
+    { force: true, reason: 'away' },
+  );
+  assert.deepEqual(
+    evaluateForcedOverview({ ...s.human, location: 'garage', activity: 'returning', inCar: true }, { ...s.car, location: 'approaching', tripStatus: 'returning' }),
+    { force: true, reason: 'driving' },
+  );
+  assert.deepEqual(
+    evaluateForcedOverview({ ...s.human, location: 'bedroom', activity: 'resting' }, s.car),
+    { force: true, reason: 'sleeping' },
+  );
+});
+
+runTest('CM-03', 'Camera state builders preserve userZoomOverride on follow & cover all 5 rooms without mutating state', () => {
+  const s = createInitialState();
+  const profile = detectDeviceCameraProfile();
+
+  const followCustom = buildFollowHumanState(s.human, profile, 2, { overrideZoom: 1.75 });
+  assert.equal(followCustom.mode, 'FollowHuman');
+  assert.equal(followCustom.zoom, 1.75);
+  assert.equal(followCustom.userZoomOverride, 1.75);
+  assert.equal(followCustom.followingHuman, true);
+
+  const overview = buildOverviewState(profile, 'user', 3);
+  assert.equal(overview.mode, 'Overview');
+  assert.equal(overview.zoom, 1);
+  assert.equal(overview.userZoomOverride, null);
+  assert.equal(overview.manualOverride, false);
+
+  for (const roomId of Object.keys(ROOM_CAMERA_META) as RoomId[]) {
+    const focused = buildFocusRoomState(roomId, profile, 4);
+    assert.equal(focused.mode, 'FocusRoom');
+    assert.equal(focused.targetRoomId, roomId);
+    assert.equal(focused.viewBox.x >= BASE_VIEWBOX.x - 0.01, true);
+    assert.equal(focused.viewBox.x + focused.viewBox.w <= BASE_VIEWBOX.x + BASE_VIEWBOX.w + 0.01, true);
+  }
+});
+
+runTest('CM-04', 'AUD-006 State 1: Custom zoom in FollowHuman persists across off-page round-trip when human does not move', () => {
+  const s = createInitialState();
+  const profile = detectDeviceCameraProfile();
+  let session = createInitialCameraSession(s.human, s.car, profile);
+  const sig = createCameraSignalSnapshot(s.human, s.car);
+
+  // User sets custom zoom 1.72x on Home
+  session = applyLinearZoomToSession(session, 1.72, s.human, s.car, profile, { immediate: true });
+  assert.equal(session.cameraState.mode, 'FollowHuman');
+  assert.equal(session.cameraState.zoom, 1.72);
+  assert.equal(session.cameraState.userZoomOverride, 1.72);
+  const viewBoxBeforeLeave = { ...session.cameraState.viewBox };
+
+  // Leave Home -> unrelated business updates (human/car unchanged) -> Return Home
+  session = applyHomeDeactivatedToSession(session);
+  const unchanged = applySignalChangeToSession(session, sig, s.human, s.car, profile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  });
+  session = unchanged.session;
+
+  assert.equal(session.cameraState.mode, 'FollowHuman');
+  assert.equal(session.cameraState.zoom, 1.72);
+  assert.equal(session.cameraState.userZoomOverride, 1.72);
+  assert.deepEqual(session.cameraState.viewBox, viewBoxBeforeLeave);
+  assert.equal(session.pendingReturnFocus, null);
+  assert.equal(session.cameraState.isAnimating, false);
+});
+
+runTest('CM-05', 'AUD-006 State 2: Manual pan viewBox persists across round-trip & pure pan does not pollute userZoomOverride', () => {
+  const s = createInitialState();
+  const profile = detectDeviceCameraProfile();
+  let session = createInitialCameraSession(s.human, s.car, profile);
+  const sig = createCameraSignalSnapshot(s.human, s.car);
+
+  // 1. Pure pan at system-default zoom (userZoomOverride was null) keeps userZoomOverride === null
+  const purePan = applyManualPanToSession(
+    session,
+    { x: 140, y: 60, w: BASE_VIEWBOX.w / profile.followHumanZoom, h: BASE_VIEWBOX.h / profile.followHumanZoom },
+    profile.followHumanZoom,
+    s.human,
+    s.car,
+    profile,
+  );
+  assert.equal(purePan.cameraState.mode, 'Manual');
+  assert.equal(purePan.cameraState.manualOverride, true);
+  assert.equal(purePan.cameraState.userZoomOverride, null);
+
+  // 2. Zoom to 1.80x then manual pan preserves both viewBox and userZoomOverride === 1.80 across round-trip
+  session = applyLinearZoomToSession(session, 1.8, s.human, s.car, profile, { immediate: true });
+  session = applyManualPanToSession(
+    session,
+    { x: 130, y: 55, w: BASE_VIEWBOX.w / 1.8, h: BASE_VIEWBOX.h / 1.8 },
+    1.8,
+    s.human,
+    s.car,
+    profile,
+  );
+  const expectedViewBox = { ...session.cameraState.viewBox };
+  assert.equal(session.cameraState.mode, 'Manual');
+  assert.equal(session.cameraState.manualOverride, true);
+  assert.equal(session.cameraState.userZoomOverride, 1.8);
+
+  session = applyHomeDeactivatedToSession(session);
+  session = applySignalChangeToSession(session, sig, s.human, s.car, profile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  }).session;
+
+  assert.equal(session.cameraState.mode, 'Manual');
+  assert.equal(session.cameraState.manualOverride, true);
+  assert.equal(session.cameraState.zoom, 1.8);
+  assert.deepEqual(session.cameraState.viewBox, expectedViewBox);
+  assert.equal(session.pendingReturnFocus, null);
+  assert.equal(session.cameraState.isAnimating, false);
+});
+
+runTest('CM-06', 'AUD-006 State 3: FocusRoom (and custom zoom inside FocusRoom) persists across round-trip', () => {
+  const s = createInitialState();
+  const profile = detectDeviceCameraProfile();
+  let session = createInitialCameraSession(s.human, s.car, profile);
+  const sig = createCameraSignalSnapshot(s.human, s.car);
+
+  // Enter FocusRoom('study') and verify round-trip
+  session = applyFocusRoomToSession(session, 'study', s.human, s.car, profile);
+  assert.equal(session.cameraState.mode, 'FocusRoom');
+  assert.equal(session.cameraState.targetRoomId, 'study');
+  assert.equal(session.cameraState.userZoomOverride, null);
+
+  // Adjust custom zoom 1.65x while in FocusRoom
+  session = applyLinearZoomToSession(session, 1.65, s.human, s.car, profile, { immediate: true });
+  assert.equal(session.cameraState.mode, 'FocusRoom');
+  assert.equal(session.cameraState.targetRoomId, 'study');
+  assert.equal(session.cameraState.zoom, 1.65);
+  assert.equal(session.cameraState.userZoomOverride, 1.65);
+  const expectedViewBox = { ...session.cameraState.viewBox };
+
+  // Leave Home -> Return Home
+  session = applyHomeDeactivatedToSession(session);
+  session = applySignalChangeToSession(session, sig, s.human, s.car, profile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  }).session;
+
+  assert.equal(session.cameraState.mode, 'FocusRoom');
+  assert.equal(session.cameraState.targetRoomId, 'study');
+  assert.equal(session.cameraState.zoom, 1.65);
+  assert.equal(session.cameraState.userZoomOverride, 1.65);
+  assert.deepEqual(session.cameraState.viewBox, expectedViewBox);
+  assert.equal(session.pendingReturnFocus, null);
+  assert.equal(session.cameraState.isAnimating, false);
+});
+
+runTest('CM-07', 'AUD-006 Return-Overview then FollowHuman on off-page single & multi-hop human moves (preserves custom zoom, discards stale Manual/FocusRoom)', () => {
+  assert.equal(RETURN_OVERVIEW_HOLD_MS > 0, true);
+  const s = createInitialState();
+  const profile = detectDeviceCameraProfile();
+
+  // Start with custom zoom 1.68x + Manual pan before leaving Home
+  let session = createInitialCameraSession(s.human, s.car, profile);
+  session = applyLinearZoomToSession(session, 1.68, s.human, s.car, profile, { immediate: true });
+  session = applyManualPanToSession(
+    session,
+    { x: 140, y: 60, w: BASE_VIEWBOX.w / 1.68, h: BASE_VIEWBOX.h / 1.68 },
+    1.68,
+    s.human,
+    s.car,
+    profile,
+  );
+  session = applyHomeDeactivatedToSession(session);
+
+  // Move 1 while away: living -> study
+  const sig0 = createCameraSignalSnapshot(s.human, s.car);
+  const humanStudy = { ...s.human, location: 'study' as const, activity: 'studying' as const };
+  session = applySignalChangeToSession(session, sig0, humanStudy, s.car, profile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  }).session;
+
+  assert.equal(session.cameraState.mode, 'Overview');
+  assert.equal(session.cameraState.overviewReason, 'return_transition');
+  assert.equal(session.cameraState.zoom, 1);
+  assert.equal(session.cameraState.isAnimating, false);
+  assert.equal(session.cameraState.transitionDurationMs, 0);
+  assert.ok(session.pendingReturnFocus);
+  assert.equal(session.pendingReturnFocus.reason, 'human_moved');
+  assert.equal(session.pendingReturnFocus.preservedZoomOverride, 1.68);
+  const firstPendingId = session.pendingReturnFocus.id;
+
+  // Move 2 while still away: study -> entryway
+  const sig1 = createCameraSignalSnapshot(humanStudy, s.car);
+  const humanEntry = { ...s.human, location: 'entryway' as const, activity: 'leaving' as const };
+  session = applySignalChangeToSession(session, sig1, humanEntry, s.car, profile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  }).session;
+
+  // Move 3 while still away: entryway -> living
+  const sig2 = createCameraSignalSnapshot(humanEntry, s.car);
+  const humanLatest = { ...s.human, location: 'living' as const, activity: 'idle' as const };
+  session = applySignalChangeToSession(session, sig2, humanLatest, s.car, profile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  }).session;
+
+  // Same pendingReturnFocus token & original preservedZoomOverride survive all hops; still silent Overview
+  assert.ok(session.pendingReturnFocus);
+  assert.equal(session.pendingReturnFocus.id, firstPendingId);
+  assert.equal(session.pendingReturnFocus.preservedZoomOverride, 1.68);
+  assert.equal(session.cameraState.mode, 'Overview');
+  assert.equal(session.cameraState.isAnimating, false);
+
+  // Before hold timer expires (wrong/no completion): camera MUST remain in Overview
+  const premature = completePendingReturnFocusInSession(
+    session,
+    firstPendingId + 999,
+    humanLatest,
+    s.car,
+    profile,
+  );
+  assert.equal(premature.cameraState.mode, 'Overview');
+  assert.ok(premature.pendingReturnFocus);
+
+  // Hold timer expires -> smoothly transitions to FollowHuman at LATEST location (living) with 1.68x preserved
+  const prevTransitionId = session.cameraState.transitionId;
+  const completed = completePendingReturnFocusInSession(
+    session,
+    firstPendingId,
+    humanLatest,
+    s.car,
+    profile,
+  );
+  assert.equal(completed.pendingReturnFocus, null);
+  assert.equal(completed.cameraState.mode, 'FollowHuman');
+  assert.equal(completed.cameraState.targetRoomId, 'living');
+  assert.equal(completed.cameraState.zoom, 1.68);
+  assert.equal(completed.cameraState.userZoomOverride, 1.68);
+  assert.equal(completed.cameraState.manualOverride, false);
+  assert.equal(completed.cameraState.transitionId > prevTransitionId, true);
+  assert.equal(completed.cameraState.isAnimating, true);
+});
+
+runTest('CM-08', 'AUD-006 Off-page Forced Overview stays Overview (no delayed focus) & clearing Forced Overview runs Overview -> FollowHuman with cleared zoom override', () => {
+  const s = createInitialState();
+  const profile = detectDeviceCameraProfile();
+  let session = createInitialCameraSession(s.human, s.car, profile);
+  session = applyLinearZoomToSession(session, 1.85, s.human, s.car, profile, { immediate: true });
+  session = applyManualPanToSession(
+    session,
+    { x: 150, y: 70, w: BASE_VIEWBOX.w / 1.85, h: BASE_VIEWBOX.h / 1.85 },
+    1.85,
+    s.human,
+    s.car,
+    profile,
+  );
+  session = applyHomeDeactivatedToSession(session);
+
+  // 1. Trigger forced Overview while away (driving out)
+  const sig0 = createCameraSignalSnapshot(s.human, s.car);
+  const drivingState = dormOSReducer(s, { type: 'CAR_START_TRIP' });
+  session = applySignalChangeToSession(session, sig0, drivingState.human, drivingState.car, profile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  }).session;
+
+  assert.equal(session.cameraState.mode, 'Overview');
+  assert.equal(session.cameraState.overviewReason, 'away');
+  assert.equal(session.cameraState.zoom, 1);
+  assert.equal(session.cameraState.userZoomOverride, null);
+  assert.equal(session.cameraState.isAnimating, false);
+  assert.equal(session.pendingReturnFocus, null); // MUST NOT schedule FollowHuman
+
+  // 2. Clear forced Overview while still away (complete return home -> living)
+  const sig1 = createCameraSignalSnapshot(drivingState.human, drivingState.car);
+  const returnedState = dormOSReducer(drivingState, { type: 'CAR_COMPLETE_RETURN' });
+  session = applySignalChangeToSession(session, sig1, returnedState.human, returnedState.car, profile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  }).session;
+
+  assert.equal(session.cameraState.mode, 'Overview');
+  assert.equal(session.cameraState.overviewReason, 'return_transition');
+  assert.equal(session.cameraState.isAnimating, false);
+  assert.ok(session.pendingReturnFocus);
+  assert.equal(session.pendingReturnFocus.reason, 'forced_overview_cleared');
+  assert.equal(session.pendingReturnFocus.preservedZoomOverride, null);
+
+  // 3. Return to Home -> after Overview hold, focus latest location at default zoom (old Manual & 1.85x cleared)
+  const completed = completePendingReturnFocusInSession(
+    session,
+    session.pendingReturnFocus.id,
+    returnedState.human,
+    returnedState.car,
+    profile,
+  );
+  assert.equal(completed.pendingReturnFocus, null);
+  assert.equal(completed.cameraState.mode, 'FollowHuman');
+  assert.equal(completed.cameraState.targetRoomId, 'living');
+  assert.equal(completed.cameraState.userZoomOverride, null);
+  assert.equal(completed.cameraState.zoom, profile.followHumanZoom);
+  assert.equal(completed.cameraState.manualOverride, false);
+});
+
+runTest('CM-09', 'Overview hold boundaries: human move mid-hold does not cut hold short, forced Overview & user action cancel hold', () => {
+  const s = createInitialState();
+  const profile = detectDeviceCameraProfile();
+  let session = createInitialCameraSession(s.human, s.car, profile);
+  session = applyHomeDeactivatedToSession(session);
+
+  // Move while away: living -> study
+  const sig0 = createCameraSignalSnapshot(s.human, s.car);
+  const humanStudy = { ...s.human, location: 'study' as const, activity: 'studying' as const };
+  session = applySignalChangeToSession(session, sig0, humanStudy, s.car, profile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  }).session;
+  const pendingId = session.pendingReturnFocus!.id;
+
+  // Back on Home (isHomeActive: true), human moves again mid-hold: study -> entryway
+  const sig1 = createCameraSignalSnapshot(humanStudy, s.car);
+  const humanEntry = { ...s.human, location: 'entryway' as const, activity: 'leaving' as const };
+  const midHoldMove = applySignalChangeToSession(session, sig1, humanEntry, s.car, profile, {
+    isHomeActive: true,
+    isManualInteracting: false,
+  }).session;
+  // Must stay in Overview hold without premature focus or changing pendingId
+  assert.equal(midHoldMove.cameraState.mode, 'Overview');
+  assert.equal(midHoldMove.pendingReturnFocus?.id, pendingId);
+
+  // When hold finishes, it focuses LATEST human (entryway, not study!)
+  const afterHold = completePendingReturnFocusInSession(
+    midHoldMove,
+    pendingId,
+    humanEntry,
+    s.car,
+    profile,
+  );
+  assert.equal(afterHold.cameraState.mode, 'FollowHuman');
+  assert.equal(afterHold.cameraState.targetRoomId, 'entryway');
+
+  // Branch B: Forced Overview triggered mid-hold cancels hold immediately
+  const humanSleep = { ...s.human, location: 'bedroom' as const, activity: 'resting' as const };
+  const midHoldForced = applySignalChangeToSession(session, sig1, humanSleep, s.car, profile, {
+    isHomeActive: true,
+    isManualInteracting: false,
+  }).session;
+  assert.equal(midHoldForced.cameraState.mode, 'Overview');
+  assert.equal(midHoldForced.cameraState.overviewReason, 'sleeping');
+  assert.equal(midHoldForced.pendingReturnFocus, null);
+
+  // Branch C: User manual focusRoom mid-hold cancels hold immediately
+  const midHoldUserFocus = applyFocusRoomToSession(session, 'bedroom', humanStudy, s.car, profile);
+  assert.equal(midHoldUserFocus.cameraState.mode, 'FocusRoom');
+  assert.equal(midHoldUserFocus.cameraState.targetRoomId, 'bedroom');
+  assert.equal(midHoldUserFocus.pendingReturnFocus, null);
+});
+
+runTest('CM-10', 'focusRoom is strictly blocked under all 3 forced Overview conditions (away, driving, sleeping)', () => {
+  const s = createInitialState();
+  const profile = detectDeviceCameraProfile();
+
+  const forcedCases: Array<{
+    label: string;
+    human: DormOSState['human'];
+    car: DormOSState['car'];
+    expectedReason: 'away' | 'driving' | 'sleeping';
+  }> = [
+    {
+      label: 'away',
+      human: { ...s.human, location: 'outside', activity: 'driving', inCar: true },
+      car: { ...s.car, location: 'away', tripStatus: 'driving_out' },
+      expectedReason: 'away',
+    },
+    {
+      label: 'driving',
+      human: { ...s.human, location: 'garage', activity: 'returning', inCar: true },
+      car: { ...s.car, location: 'approaching', tripStatus: 'returning' },
+      expectedReason: 'driving',
+    },
+    {
+      label: 'sleeping',
+      human: { ...s.human, location: 'bedroom', activity: 'resting', inCar: false },
+      car: s.car,
+      expectedReason: 'sleeping',
+    },
+  ];
+
+  for (const c of forcedCases) {
+    const initial = createInitialCameraSession(c.human, c.car, profile);
+    assert.equal(initial.cameraState.mode, 'Overview', c.label);
+    assert.equal(initial.cameraState.overviewReason, c.expectedReason, c.label);
+
+    const attempted = applyFocusRoomToSession(initial, 'study', c.human, c.car, profile);
+    assert.equal(attempted, initial, `focusRoom must be blocked during ${c.label}`);
+    assert.equal(attempted.cameraState.mode, 'Overview');
+    assert.equal(attempted.cameraState.zoom, 1);
+    assert.equal(attempted.cameraState.targetRoomId, null);
+  }
+});
+
+runTest('CM-11', 'setAnimating transitionId race guard ignores stale animation callbacks & Home deactivation clears isAnimating', () => {
+  const s = createInitialState();
+  const profile = detectDeviceCameraProfile();
+  let session = createInitialCameraSession(s.human, s.car, profile);
+
+  // Transition N: focus bedroom
+  session = applyFocusRoomToSession(session, 'bedroom', s.human, s.car, profile);
+  const idN = session.cameraState.transitionId;
+  assert.equal(session.cameraState.isAnimating, true);
+
+  // Transition N+1: focus study before N finishes
+  session = applyFocusRoomToSession(session, 'study', s.human, s.car, profile);
+  const idN1 = session.cameraState.transitionId;
+  assert.equal(idN1 > idN, true);
+  assert.equal(session.cameraState.isAnimating, true);
+
+  // Stale animation N cleanup calls setAnimating(false, idN) -> MUST BE IGNORED
+  const afterStale = applySetAnimatingToSession(session, false, idN);
+  assert.equal(afterStale, session);
+  assert.equal(afterStale.cameraState.isAnimating, true);
+
+  // Active animation N+1 completes -> accepted
+  const afterCurrent = applySetAnimatingToSession(afterStale, false, idN1);
+  assert.equal(afterCurrent.cameraState.isAnimating, false);
+
+  // Leaving Home mid-animation clears isAnimating cleanly
+  const midAnim = applyFocusRoomToSession(afterCurrent, 'living', s.human, s.car, profile);
+  assert.equal(midAnim.cameraState.isAnimating, true);
+  const afterLeave = applyHomeDeactivatedToSession(midAnim);
+  assert.equal(afterLeave.cameraState.isAnimating, false);
+});
+
+runTest('CM-12', 'Manual & pendingReturnFocus viewport profile clamping (mobile 2.35x -> pc 2.20x) & reset session', () => {
+  const s = createInitialState();
+  const mobileProfile: DeviceZoomProfile = {
+    deviceProfile: 'mobile',
+    interactionMode: 'touch',
+    isLandscape: false,
+    overviewZoom: 1,
+    followHumanZoom: 1.56,
+    focusRoomZoom: 1.64,
+    minZoom: 1,
+    maxZoom: 2.4,
+    followDelayMs: 130,
+    transitionDurationMs: 640,
+  };
+  const pcProfile: DeviceZoomProfile = {
+    deviceProfile: 'pc',
+    interactionMode: 'mouse',
+    isLandscape: true,
+    overviewZoom: 1,
+    followHumanZoom: 1.22,
+    focusRoomZoom: 1.28,
+    minZoom: 1,
+    maxZoom: 2.2,
+    followDelayMs: 140,
+    transitionDurationMs: 700,
+  };
+
+  let session = createInitialCameraSession(s.human, s.car, mobileProfile);
+  session = applyLinearZoomToSession(session, 2.35, s.human, s.car, mobileProfile, { immediate: true });
+  session = applyManualPanToSession(
+    session,
+    { x: 160, y: 80, w: BASE_VIEWBOX.w / 2.35, h: BASE_VIEWBOX.h / 2.35 },
+    2.35,
+    s.human,
+    s.car,
+    mobileProfile,
+  );
+  const prevCenterX = session.cameraState.centerX;
+  const prevCenterY = session.cameraState.centerY;
+  const prevTransitionId = session.cameraState.transitionId;
+
+  // Resize mobile -> pc while Home is active: keeps Manual mode, clamps zoom to 2.20, keeps viewBox in bounds, bumps transitionId (0ms)
+  const clampedActive = applyProfileChangeToSession(session, pcProfile, s.human, true);
+  assert.equal(clampedActive.cameraState.mode, 'Manual');
+  assert.equal(clampedActive.cameraState.manualOverride, true);
+  assert.equal(clampedActive.cameraState.zoom, 2.2);
+  assert.equal(clampedActive.cameraState.userZoomOverride, 2.2);
+  assert.equal(clampedActive.cameraState.deviceProfile, 'pc');
+  assert.equal(clampedActive.cameraState.isAnimating, false);
+  assert.equal(clampedActive.cameraState.transitionDurationMs, 0);
+  assert.equal(clampedActive.cameraState.transitionId > prevTransitionId, true);
+  assert.equal(clampedActive.cameraState.viewBox.x >= BASE_VIEWBOX.x - 0.01, true);
+  assert.equal(
+    clampedActive.cameraState.viewBox.x + clampedActive.cameraState.viewBox.w <=
+      BASE_VIEWBOX.x + BASE_VIEWBOX.w + 0.01,
+    true,
+  );
+  assert.equal(Math.abs(clampedActive.cameraState.centerX - prevCenterX) < 12, true);
+  assert.equal(Math.abs(clampedActive.cameraState.centerY - prevCenterY) < 12, true);
+
+  // Off-page move at mobile 2.35x -> resize to pc -> pendingReturnFocus.preservedZoomOverride also clamps to 2.20
+  const sig0 = createCameraSignalSnapshot(s.human, s.car);
+  const humanStudy = { ...s.human, location: 'study' as const, activity: 'studying' as const };
+  let awaySession = applySignalChangeToSession(session, sig0, humanStudy, s.car, mobileProfile, {
+    isHomeActive: false,
+    isManualInteracting: false,
+  }).session;
+  assert.equal(awaySession.pendingReturnFocus?.preservedZoomOverride, 2.35);
+  awaySession = applyProfileChangeToSession(awaySession, pcProfile, humanStudy, false);
+  assert.equal(awaySession.pendingReturnFocus?.preservedZoomOverride, 2.2);
+
+  // Global reset cleanly recreates initial session even when human is in living before & after
+  const resetSession = createInitialCameraSession(s.human, s.car, pcProfile);
+  assert.equal(resetSession.cameraState.mode, 'FollowHuman');
+  assert.equal(resetSession.cameraState.zoom, pcProfile.followHumanZoom);
+  assert.equal(resetSession.cameraState.userZoomOverride, null);
+  assert.equal(resetSession.cameraState.manualOverride, false);
+  assert.equal(resetSession.pendingReturnFocus, null);
+  assert.equal(resetSession.cameraState.isAnimating, false);
+});
+
+// =========================================================================
+// Report Summary
+// =========================================================================
+
+const passedCount = records.filter((r) => r.passed).length;
+const failed = records.filter((r) => !r.passed);
+
+console.log(
+  JSON.stringify(
+    {
+      ranAt: new Date().toISOString(),
+      total: records.length,
+      passed: passedCount,
+      failed: failed.length,
+      results: records,
+    },
+    null,
+    2,
+  ),
+);
+
+if (failed.length > 0) {
+  process.exit(1);
+}
