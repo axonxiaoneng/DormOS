@@ -18,6 +18,8 @@ function outcomeBadge(outcome?: AutomationLogOutcome): {
   switch (outcome) {
     case 'blocked_loop':
       return { text: '防循环拦截', tone: 'warn' };
+    case 'blocked_queue_limit':
+      return { text: '队列上限拦截', tone: 'warn' };
     case 'skipped_cooldown':
       return { text: '冷却跳过', tone: 'off' };
     case 'info':
@@ -56,6 +58,7 @@ export function AutomationPage() {
     if (logFilter === 'guard') {
       return (
         log.outcome === 'blocked_loop' ||
+        log.outcome === 'blocked_queue_limit' ||
         log.outcome === 'skipped_cooldown' ||
         log.outcome === 'info'
       );
@@ -135,13 +138,20 @@ export function AutomationPage() {
             <span>清空运行记录</span>
           </button>
         </div>
+        <p className="section-meta" style={{ marginTop: 8, marginBottom: 0 }}>
+          护栏验证按钮仅检验引擎深度拦截与下游放行机制，不会修改人、车物理位置或设备状态。
+        </p>
       </section>
 
       {/* 2. Interactive Rules Management (Sorted by Priority) */}
       <section className="glass-panel card-padded" aria-label="人车家联动规则管理">
         <div className="section-header">
-          <h3 className="section-title">人车家联动规则（按优先级升序执行）</h3>
-          <span className="section-meta">数值越小优先级越高</span>
+          <div>
+            <h3 className="section-title">人车家联动规则（按优先级升序执行）</h3>
+            <span className="section-meta">
+              数值越小优先级越高 · 模拟触发会同步更新实时人/车/家状态，便于直观观察跨页联动
+            </span>
+          </div>
         </div>
 
         <div className="rule-list">
@@ -170,10 +180,11 @@ export function AutomationPage() {
                   <button
                     type="button"
                     className="aqua-btn aqua-btn--xs aqua-btn--neutral"
+                    title="同步更新实时人/车/家状态并执行联动规则"
                     disabled={!engineEnabled || !rule.enabled}
                     onClick={() => triggerAutomationEvent(rule.triggerEvent, false)}
                   >
-                    <span>测试触发</span>
+                    <span>模拟触发</span>
                   </button>
                   <button
                     type="button"

@@ -137,6 +137,7 @@ export type DormEventType =
   | 'Device.Changed'
   | 'Scene.Activated'
   | 'Environment.Updated'
+  | 'Automation.EngineToggled'
   | 'System.Initialized';
 
 export type EventSource = 'user' | 'human_ai' | 'automation' | 'system';
@@ -164,7 +165,12 @@ export interface AutomationRule {
   lastTriggeredAt: number | null;
 }
 
-export type AutomationLogOutcome = 'executed' | 'blocked_loop' | 'skipped_cooldown' | 'info';
+export type AutomationLogOutcome =
+  | 'executed'
+  | 'blocked_loop'
+  | 'blocked_queue_limit'
+  | 'skipped_cooldown'
+  | 'info';
 
 export interface AutomationLogEntry {
   id: string;

@@ -26,7 +26,11 @@ import {
   ROOM_CAMERA_META,
   type DeviceZoomProfile,
 } from '../src/core/cameraController';
-import { MAX_EVENT_DEPTH } from '../src/core/eventBus';
+import { DormEventBus, MAX_EVENT_DEPTH } from '../src/core/eventBus';
+import {
+  MAX_EVENTS_PER_CHAIN,
+  runEventPipeline,
+} from '../src/core/eventPipeline';
 import {
   DAILY_SCHEDULE,
   getPositionForLocation,
@@ -57,8 +61,12 @@ import {
   canApproachHomeInCar,
   canCompleteCarReturn,
   canExitCar,
+  createActionDispatcher,
+  deriveDeterministicContext,
   dormOSReducer,
+  reduceDormOSActionWithEvents,
   resolveNextStorageStatus,
+  seedSimulationStateForEvent,
 } from '../src/core/store';
 import {
   createTripDemoCoordinator,
@@ -2206,6 +2214,691 @@ runTest('VL-06', 'AUD-008: Mid-demo precondition divergence triggers automatic f
   timers.advanceBy(10000);
   assert.equal(h.getState(), tampered);
   assert.equal(h.observedEvents.length, eventsBeforeFail);
+});
+
+// =========================================================================
+// 8. AUD-001 & AUD-010 Regression Tests (Unified FIFO Pipeline, Isolation & Seeds)
+// =========================================================================
+
+runTest('EV-01', 'AUD-001: Pure determinism (2-arg & explicit ctx), car/env events, no-op silence, & idle-arrival parity', () => {
+  const base = createInitialState();
+
+  // 1. 2-arg dormOSReducer determinism: identical (state, action) produces byte-identical nextState & logs
+  const actLeave = { type: 'MANUAL_LEAVE_HOME' as const };
+  const det1 = dormOSReducer(base, actLeave);
+  const det2 = dormOSReducer(base, actLeave);
+  assert.deepEqual(det1, det2);
+  assert.equal(det1.automation.logs[0]?.id, det2.automation.logs[0]?.id);
+  assert.deepEqual(
+    deriveDeterministicContext(base, actLeave),
+    deriveDeterministicContext(base, actLeave),
+  );
+
+  // 2. Explicit ctx determinism
+  const ctx = { now: 1700000000000, correlationId: 'corr_ev01_fixed' };
+  const r1 = reduceDormOSActionWithEvents(base, actLeave, ctx);
+  const r2 = reduceDormOSActionWithEvents(base, actLeave, ctx);
+  assert.deepEqual(r1, r2);
+  assert.equal(r1.emittedEvents.every((e) => e.correlationId === ctx.correlationId), true);
+  assert.equal(r1.emittedEvents.every((e) => e.timestamp === ctx.now), true);
+
+  // 3. Car remote controls & environment settings now emit accurate events (no bypass) & silence on no-op
+  const lockRes = reduceDormOSActionWithEvents(base, { type: 'CAR_TOGGLE_LOCK' }, ctx);
+  assert.equal(lockRes.emittedEvents.length, 1);
+  assert.equal(lockRes.emittedEvents[0]?.type, 'Device.Changed');
+  assert.equal((lockRes.emittedEvents[0]?.payload as { control?: string }).control, 'lock');
+
+  const chargeRes = reduceDormOSActionWithEvents(base, { type: 'CAR_TOGGLE_CHARGING' }, ctx);
+  assert.equal(chargeRes.emittedEvents.length, 1);
+  assert.equal(chargeRes.emittedEvents[0]?.type, 'Device.Changed');
+  assert.equal((chargeRes.emittedEvents[0]?.payload as { control?: string }).control, 'charging');
+
+  const acRes = reduceDormOSActionWithEvents(
+    base,
+    { type: 'CAR_UPDATE_CABIN_AC', on: true, targetTemp: 22 },
+    ctx,
+  );
+  assert.equal(acRes.emittedEvents.length, 1);
+  assert.equal(acRes.emittedEvents[0]?.type, 'Device.Changed');
+  const acNoOp = reduceDormOSActionWithEvents(
+    acRes.nextState,
+    { type: 'CAR_UPDATE_CABIN_AC', on: true, targetTemp: 22 },
+    ctx,
+  );
+  assert.equal(acNoOp.nextState, acRes.nextState);
+  assert.equal(acNoOp.emittedEvents.length, 0);
+
+  // UPDATE_DEVICE no-op emits ZERO phantom events
+  const devNoOp = reduceDormOSActionWithEvents(
+    base,
+    { type: 'UPDATE_DEVICE', deviceId: 'light_living', patch: {} },
+    ctx,
+  );
+  assert.equal(devNoOp.nextState, base);
+  assert.equal(devNoOp.emittedEvents.length, 0);
+
+  // Environment settings emit Environment.Updated on change, 0 on duplicate
+  const scaleRes = reduceDormOSActionWithEvents(base, { type: 'SET_TIME_SCALE', timeScale: 5 }, ctx);
+  assert.equal(scaleRes.emittedEvents[0]?.type, 'Environment.Updated');
+  assert.equal(
+    reduceDormOSActionWithEvents(scaleRes.nextState, { type: 'SET_TIME_SCALE', timeScale: 5 }, ctx)
+      .emittedEvents.length,
+    0,
+  );
+  const clkRes = reduceDormOSActionWithEvents(base, { type: 'SET_CLOCK_RUNNING', running: true }, ctx);
+  assert.equal(clkRes.emittedEvents[0]?.type, 'Environment.Updated');
+  const weatherRes = reduceDormOSActionWithEvents(base, { type: 'SET_WEATHER', weather: 'rainy' }, ctx);
+  assert.equal(weatherRes.emittedEvents[0]?.type, 'Environment.Updated');
+
+  // 4. MANUAL_SET_ACTIVITY('idle') from outside emits Human.ArrivedHome on BOTH rule engine and eventBus
+  const awayState = r1.nextState;
+  const idleHome = reduceDormOSActionWithEvents(
+    awayState,
+    { type: 'MANUAL_SET_ACTIVITY', activity: 'idle' },
+    { now: 1700000005000, correlationId: 'corr_idle_home' },
+  );
+  assert.equal(idleHome.emittedEvents[0]?.type, 'Human.ArrivedHome');
+  assert.equal(idleHome.nextState.home.activeScene, 'home');
+});
+
+runTest('EV-02', 'AUD-001: Automation.EngineToggled event & persistence round-trip with blocked_queue_limit', () => {
+  const base = createInitialState();
+  const ctx = { now: Date.now() - 1000, correlationId: 'corr_eng_toggle' };
+
+  // Redundant enable (already true) -> no-op, 0 events
+  const same = reduceDormOSActionWithEvents(
+    base,
+    { type: 'AUTO_SET_ENGINE_ENABLED', enabled: true },
+    ctx,
+  );
+  assert.equal(same.nextState, base);
+  assert.equal(same.emittedEvents.length, 0);
+
+  // Toggle OFF -> emits Automation.EngineToggled (NOT System.Initialized)
+  const off = reduceDormOSActionWithEvents(
+    base,
+    { type: 'AUTO_SET_ENGINE_ENABLED', enabled: false },
+    ctx,
+  );
+  assert.equal(off.emittedEvents.length, 1);
+  assert.equal(off.emittedEvents[0]?.type, 'Automation.EngineToggled');
+  assert.equal(off.nextState.automation.logs[0]?.eventType, 'Automation.EngineToggled');
+
+  // Persist & reload both Automation.EngineToggled and blocked_queue_limit log outcomes
+  const withQueueCapLog: DormOSState = {
+    ...off.nextState,
+    automation: {
+      ...off.nextState.automation,
+      logs: [
+        {
+          id: 'log_qcap_persist',
+          timestamp: ctx.now,
+          simTimeLabel: '09:30',
+          ruleId: 'guard_queue_limit',
+          ruleName: '事件队列上限拦截',
+          eventType: 'Device.Changed',
+          outcome: 'blocked_queue_limit',
+          summary: '队列上限测试持久化',
+        },
+        ...off.nextState.automation.logs,
+      ],
+    },
+  };
+  installMockStorage({});
+  assert.equal(savePersistedState(withQueueCapLog), 'ready');
+  const loaded = loadPersistedState();
+  assert.equal(loaded.status, 'ready');
+  assert.ok(loaded.state);
+  assert.equal(loaded.state.automation.logs[0]?.outcome, 'blocked_queue_limit');
+  assert.equal(loaded.state.automation.logs[1]?.eventType, 'Automation.EngineToggled');
+});
+
+runTest('EV-03', 'AUD-001: Global FIFO dual-root order [LeftHome, EnteredCar, Scene.Activated, Device.Changed] & zero forged downstream events', () => {
+  const homeComfort = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+  const ctx = { now: 1700000100000, correlationId: 'corr_fifo_dual' };
+  const departed = reduceDormOSActionWithEvents(
+    homeComfort,
+    { type: 'MANUAL_LEAVE_HOME' },
+    ctx,
+  );
+
+  // Strict global FIFO order: both d=0 root events first, then their d=1 derived events
+  assert.deepEqual(
+    departed.emittedEvents.map((e) => ({ type: e.type, depth: e.depth, source: e.source })),
+    [
+      { type: 'Human.LeftHome', depth: 0, source: 'user' },
+      { type: 'Human.EnteredCar', depth: 0, source: 'user' },
+      { type: 'Scene.Activated', depth: 1, source: 'automation' },
+      { type: 'Device.Changed', depth: 1, source: 'automation' },
+    ],
+  );
+  assert.equal(
+    departed.emittedEvents.every((e) => e.correlationId === ctx.correlationId),
+    true,
+  );
+  assert.equal(departed.nextState.automation.logs[0]?.ruleId, 'rule_enter_car');
+  assert.equal(departed.nextState.automation.logs[1]?.ruleId, 'rule_leave_home');
+
+  // Cooldown skip or disabled rule MUST NOT forge synthetic Device.Changed downstream event
+  const firstTrigger = reduceDormOSActionWithEvents(
+    homeComfort,
+    { type: 'AUTO_DISPATCH_EVENT', eventType: 'Human.WokeUp', source: 'user', bypassCooldown: false },
+    { now: 1700000200000, correlationId: 'corr_wake_1' },
+  );
+  assert.deepEqual(
+    firstTrigger.emittedEvents.map((e) => `${e.type}@${e.depth}`),
+    ['Human.WokeUp@0', 'Scene.Activated@1'],
+  );
+
+  const cooldownHit = reduceDormOSActionWithEvents(
+    firstTrigger.nextState,
+    { type: 'AUTO_DISPATCH_EVENT', eventType: 'Human.WokeUp', source: 'user', bypassCooldown: false },
+    { now: 1700000201000, correlationId: 'corr_wake_2' },
+  );
+  assert.equal(cooldownHit.nextState.automation.logs[0]?.outcome, 'skipped_cooldown');
+  assert.deepEqual(
+    cooldownHit.emittedEvents.map((e) => `${e.type}@${e.depth}`),
+    ['Human.WokeUp@0'],
+  );
+});
+
+runTest('EV-04', 'AUD-001: Same-event rule order & cross-event downstream rules both observe fresh derived sensors', () => {
+  // Start with dark/warm room (living AC off, living light off -> indoorTemp=27.8, low lux)
+  const base = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'away',
+  });
+  const initialTemp = base.environment.sensors.indoorTemp;
+  const initialLux = base.environment.sensors.ambientLux;
+
+  // Add 2 same-event rules (P10 mutates AC+light, P20 reads sensors) + 1 cross-event downstream rule (depth=1)
+  const customState: DormOSState = {
+    ...base,
+    automation: {
+      ...base.automation,
+      rules: [
+        {
+          id: 'rule_sensor_writer',
+          name: '传感器测试写入规则',
+          enabled: true,
+          triggerEvent: 'Human.WokeUp',
+          priority: 10,
+          cooldownMs: 0,
+          triggerDescription: 'test',
+          actionSummary: 'test',
+          lastTriggeredAt: null,
+        },
+        {
+          id: 'rule_sensor_same_event_reader',
+          name: '同事件传感器读取规则',
+          enabled: true,
+          triggerEvent: 'Human.WokeUp',
+          priority: 20,
+          cooldownMs: 0,
+          triggerDescription: 'test',
+          actionSummary: 'test',
+          lastTriggeredAt: null,
+        },
+        {
+          id: 'rule_sensor_downstream_reader',
+          name: '下游事件传感器读取规则',
+          enabled: true,
+          triggerEvent: 'Device.Changed',
+          priority: 10,
+          cooldownMs: 0,
+          triggerDescription: 'test',
+          actionSummary: 'test',
+          lastTriggeredAt: null,
+        },
+      ],
+    },
+  };
+
+  let sameEventObservedTemp: number | null = null;
+  let sameEventObservedLux: number | null = null;
+  let downstreamObservedSensors: DormOSState['environment']['sensors'] | null = null;
+
+  const res = runEventPipeline(
+    customState,
+    [{ type: 'Human.WokeUp', source: 'user', depth: 0 }],
+    { now: 1700000300000, correlationId: 'corr_sensor_sync' },
+    {
+      executeRule: (st, rule) => {
+        if (rule.id === 'rule_sensor_writer') {
+          const nextDevices = {
+            ...st.home.devices,
+            ac_living: applyDevicePatch(
+              st.home.devices.ac_living,
+              { on: true, targetTemp: 20, mode: 'cool' },
+              st.environment.outdoorTemp,
+            ),
+            light_living: applyDevicePatch(
+              st.home.devices.light_living,
+              { on: true, brightness: 100, colorTemp: 5000 },
+              st.environment.outdoorTemp,
+            ),
+          };
+          return {
+            nextState: {
+              ...st,
+              human: { ...st.human, location: 'study', inCar: false },
+              home: { ...st.home, devices: nextDevices },
+            },
+            summary: 'writer updated ac & light & moved human to study',
+            downstreamEvent: 'Device.Changed',
+          };
+        }
+        if (rule.id === 'rule_sensor_same_event_reader') {
+          sameEventObservedTemp = st.environment.sensors.indoorTemp;
+          sameEventObservedLux = st.environment.sensors.ambientLux;
+          return { nextState: st, summary: 'same-event read sensors' };
+        }
+        if (rule.id === 'rule_sensor_downstream_reader') {
+          downstreamObservedSensors = { ...st.environment.sensors };
+          return { nextState: st, summary: 'downstream read sensors' };
+        }
+        return { nextState: st, summary: 'noop' };
+      },
+    },
+  );
+
+  // Both same-event P20 and cross-event depth=1 reader saw updated temperature & lux (NOT stale initial values!)
+  assert.ok(sameEventObservedTemp !== null && sameEventObservedTemp < initialTemp);
+  assert.ok(sameEventObservedLux !== null && sameEventObservedLux > initialLux);
+  assert.ok(downstreamObservedSensors !== null);
+  assert.equal(downstreamObservedSensors.indoorTemp, res.nextState.environment.sensors.indoorTemp);
+  assert.equal(downstreamObservedSensors.ambientLux, res.nextState.environment.sensors.ambientLux);
+  assert.equal(downstreamObservedSensors.presence, true);
+  assert.equal(downstreamObservedSensors.presentRoomId, 'study');
+});
+
+runTest('EV-05', 'AUD-001: Guard 1 depth block skips rules/bus/downstream & Guard 3 visitedRuleIds catches real A->B->A cycle', () => {
+  // 1. Guard 1 depth > MAX_EVENT_DEPTH in runEventPipeline: never invokes rules, never emits to bus, increments blockedLoopCount
+  const base = createInitialState();
+  let executorCalled = false;
+  const depthRes = runEventPipeline(
+    base,
+    [{ type: 'Human.WokeUp', source: 'automation', depth: MAX_EVENT_DEPTH + 1 }],
+    { now: 1700000400000, correlationId: 'corr_depth_block' },
+    {
+      executeRule: (st) => {
+        executorCalled = true;
+        return { nextState: st, summary: 'should not execute', downstreamEvent: 'Device.Changed' };
+      },
+    },
+  );
+  assert.equal(executorCalled, false);
+  assert.equal(depthRes.blockedLoop, true);
+  assert.deepEqual(depthRes.blockedDepthEvents, ['Human.WokeUp']);
+  assert.equal(depthRes.emittedEvents.length, 0);
+  assert.equal(depthRes.nextState.automation.blockedLoopCount, 1);
+  assert.equal(depthRes.nextState.automation.logs[0]?.ruleId, 'guard_loop_protection');
+  assert.equal(depthRes.nextState.automation.logs[0]?.outcome, 'blocked_loop');
+
+  // 2. Guard 3 real A -> B -> A cycle starting from empty visitedRuleIds: [] at depth=0
+  const cycleState: DormOSState = {
+    ...base,
+    automation: {
+      ...base.automation,
+      blockedLoopCount: 0,
+      rules: [
+        {
+          id: 'rule_cycle_a',
+          name: '环路规则 A',
+          enabled: true,
+          triggerEvent: 'Human.WokeUp',
+          priority: 10,
+          cooldownMs: 0,
+          triggerDescription: 'A',
+          actionSummary: 'A -> Device.Changed',
+          lastTriggeredAt: null,
+        },
+        {
+          id: 'rule_cycle_b',
+          name: '环路规则 B',
+          enabled: true,
+          triggerEvent: 'Device.Changed',
+          priority: 10,
+          cooldownMs: 0,
+          triggerDescription: 'B',
+          actionSummary: 'B -> Human.WokeUp',
+          lastTriggeredAt: null,
+        },
+      ],
+    },
+  };
+
+  const executionTrace: string[] = [];
+  const cycleRes = runEventPipeline(
+    cycleState,
+    [{ type: 'Human.WokeUp', source: 'user', depth: 0 }],
+    { now: 1700000405000, correlationId: 'corr_real_cycle' },
+    {
+      executeRule: (st, rule) => {
+        executionTrace.push(rule.id);
+        if (rule.id === 'rule_cycle_a') {
+          return { nextState: st, summary: 'A ran', downstreamEvent: 'Device.Changed' };
+        }
+        return { nextState: st, summary: 'B ran', downstreamEvent: 'Human.WokeUp' };
+      },
+    },
+  );
+
+  // A ran once (d=0), B ran once (d=1), then A was caught by Guard 3 at d=2 (before MAX_EVENT_DEPTH=4!)
+  assert.deepEqual(executionTrace, ['rule_cycle_a', 'rule_cycle_b']);
+  assert.equal(cycleRes.blockedLoop, true);
+  assert.equal(cycleRes.terminatedByQueueCap, false);
+  assert.equal(cycleRes.nextState.automation.blockedLoopCount, 1);
+  assert.equal(cycleRes.nextState.automation.logs[0]?.ruleId, 'rule_cycle_a');
+  assert.equal(cycleRes.nextState.automation.logs[0]?.outcome, 'blocked_loop');
+  assert.deepEqual(
+    cycleRes.emittedEvents.map((e) => `${e.type}@${e.depth}`),
+    ['Human.WokeUp@0', 'Device.Changed@1', 'Human.WokeUp@2'],
+  );
+});
+
+runTest('EV-06', 'AUD-001: Queue cap logs blocked_queue_limit without incrementing blockedLoopCount & takes priority over Guard 1', () => {
+  assert.equal(MAX_EVENTS_PER_CHAIN, 32);
+  const base = createInitialState();
+
+  // 1. Queue cap triggers on 4th seed when maxEventsPerChain=2 -> explicit log, blockedLoopCount stays 0
+  const capRes = runEventPipeline(
+    base,
+    [
+      { type: 'Environment.Updated', source: 'user', evaluateRules: false },
+      { type: 'Environment.Updated', source: 'user', evaluateRules: false },
+      { type: 'Human.WokeUp', source: 'automation', depth: MAX_EVENT_DEPTH + 1 }, // simultaneous Guard 1 candidate!
+      { type: 'Device.Changed', source: 'user', evaluateRules: false },
+    ],
+    { now: 1700000500000, correlationId: 'corr_qcap' },
+    { maxEventsPerChain: 2 },
+  );
+
+  assert.equal(capRes.terminatedByQueueCap, true);
+  assert.equal(capRes.droppedQueueCount, 2);
+  assert.deepEqual(capRes.droppedEventTypes, ['Human.WokeUp', 'Device.Changed']);
+  assert.equal(capRes.emittedEvents.length, 2);
+  // Queue cap MUST take priority over queued depth=5 item and MUST NOT increment blockedLoopCount
+  assert.equal(capRes.blockedLoop, false);
+  assert.equal(capRes.blockedDepthEvents.length, 0);
+  assert.equal(capRes.nextState.automation.blockedLoopCount, 0);
+  assert.equal(capRes.nextState.automation.logs[0]?.ruleId, 'guard_queue_limit');
+  assert.equal(capRes.nextState.automation.logs[0]?.outcome, 'blocked_queue_limit');
+
+  // 2. Depth-exceeded item counts toward processed budget (maxEventsPerChain=1 stops before 2nd item)
+  const depthCountsRes = runEventPipeline(
+    base,
+    [
+      { type: 'Human.WokeUp', source: 'automation', depth: MAX_EVENT_DEPTH + 1 },
+      { type: 'Environment.Updated', source: 'user', evaluateRules: false },
+    ],
+    { now: 1700000505000, correlationId: 'corr_depth_budget' },
+    { maxEventsPerChain: 1 },
+  );
+  assert.equal(depthCountsRes.blockedLoop, true);
+  assert.equal(depthCountsRes.nextState.automation.blockedLoopCount, 1);
+  assert.equal(depthCountsRes.terminatedByQueueCap, true);
+  assert.equal(depthCountsRes.droppedQueueCount, 1);
+  assert.deepEqual(depthCountsRes.droppedEventTypes, ['Environment.Updated']);
+});
+
+runTest('EV-07', 'AUD-010: Simulation trigger seeds align Human.LeftHome car park, Human.EnteredCar S1 (0 drain), & Car.ApproachingHome no repeat drain', () => {
+  const homeComfort = dormOSReducer(createInitialState(), {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+  const batteryStart = homeComfort.car.batteryPercent;
+
+  // 1. Human.EnteredCar simulation trigger aligns to AUD-002 S1 (parked at home, boarded, 0 battery drain, home untouched)
+  const simEnter = reduceDormOSActionWithEvents(
+    homeComfort,
+    { type: 'AUTO_DISPATCH_EVENT', eventType: 'Human.EnteredCar', source: 'user', bypassCooldown: true },
+    { now: 1700000600000, correlationId: 'corr_sim_enter' },
+  );
+  assert.equal(simEnter.nextState.human.location, 'garage');
+  assert.equal(simEnter.nextState.human.inCar, true);
+  assert.equal(simEnter.nextState.car.location, 'home');
+  assert.equal(simEnter.nextState.car.tripStatus, 'parked');
+  assert.equal(simEnter.nextState.car.locked, false);
+  assert.equal(simEnter.nextState.car.charging, false);
+  assert.equal(simEnter.nextState.car.cabinAcOn, true);
+  assert.equal(simEnter.nextState.car.batteryPercent, batteryStart);
+  assert.equal(simEnter.nextState.home.activeScene, 'home');
+
+  // 2. Car.ApproachingHome repeated simulation trigger only drains -3% once
+  const simApproach1 = reduceDormOSActionWithEvents(
+    homeComfort,
+    { type: 'AUTO_DISPATCH_EVENT', eventType: 'Car.ApproachingHome', source: 'user', bypassCooldown: true },
+    { now: 1700000605000, correlationId: 'corr_sim_app1' },
+  );
+  assert.equal(simApproach1.nextState.car.location, 'approaching');
+  assert.equal(simApproach1.nextState.car.batteryPercent, batteryStart - 3);
+  const simApproach2 = reduceDormOSActionWithEvents(
+    simApproach1.nextState,
+    { type: 'AUTO_DISPATCH_EVENT', eventType: 'Car.ApproachingHome', source: 'user', bypassCooldown: true },
+    { now: 1700000610000, correlationId: 'corr_sim_app2' },
+  );
+  assert.equal(simApproach2.nextState.car.batteryPercent, batteryStart - 3);
+
+  // 3. Human.LeftHome simulation trigger from away & approaching parks car cleanly (home, parked, locked=true, cabinAcOn=false)
+  const awayWithAc = dormOSReducer(homeComfort, { type: 'MANUAL_LEAVE_HOME' });
+  const approachWithAc = dormOSReducer(awayWithAc, { type: 'CAR_APPROACH_HOME' });
+  assert.equal(approachWithAc.car.cabinAcOn, true);
+  assert.equal(approachWithAc.car.locked, false);
+
+  for (const pre of [awayWithAc, approachWithAc]) {
+    const seeded = seedSimulationStateForEvent(pre, 'Human.LeftHome');
+    assert.equal(seeded.car.location, 'home');
+    assert.equal(seeded.car.locked, true);
+    assert.equal(seeded.car.cabinAcOn, false);
+    const leftRes = reduceDormOSActionWithEvents(
+      pre,
+      { type: 'AUTO_DISPATCH_EVENT', eventType: 'Human.LeftHome', source: 'user', bypassCooldown: true },
+      { now: 1700000615000, correlationId: 'corr_sim_left' },
+    );
+    assert.equal(leftRes.nextState.human.location, 'entryway');
+    assert.equal(leftRes.nextState.human.activity, 'leaving');
+    assert.equal(leftRes.nextState.human.inCar, false);
+    assert.equal(leftRes.nextState.car.location, 'home');
+    assert.equal(leftRes.nextState.car.tripStatus, 'parked');
+    assert.equal(leftRes.nextState.car.locked, true);
+    assert.equal(leftRes.nextState.car.cabinAcOn, false);
+    assert.equal(leftRes.nextState.home.activeScene, 'away');
+  }
+});
+
+runTest('EV-08', 'AUD-001: Batch-atomic FIFO dispatch (A1->A2->B1->B2), listener error isolation, pending-action error survival, & exact 4-reentrant cap', () => {
+  // 1. A1 listener re-entrantly dispatches B AND sibling listener throws -> A2 still publishes, then B runs in FIFO!
+  const bus = new DormEventBus();
+  let state = dormOSReducer(createInitialState(), { type: 'ACTIVATE_SCENE', sceneId: 'home' });
+  let seq = 0;
+  const publishedOrder: string[] = [];
+  let bObservedCarLocation: string | null = null;
+
+  const dispatcher = createActionDispatcher({
+    getState: () => state,
+    commitState: (next) => {
+      state = next;
+    },
+    eventBus: bus,
+    createContext: () => ({ now: 1700000700000 + ++seq * 1000, correlationId: `corr_ev08_${seq}` }),
+  });
+
+  // Listener 1 on A1 (Human.LeftHome): throws an exception!
+  const origConsoleError = console.error;
+  console.error = () => {};
+  try {
+    bus.subscribe('Human.LeftHome', () => {
+      throw new Error('simulated listener failure on A1');
+    });
+
+    // Listener 2 on A1 (Human.LeftHome): re-entrantly dispatches B (CAR_APPROACH_HOME)
+    bus.subscribe('Human.LeftHome', () => {
+      bObservedCarLocation = state.car.location;
+      const queued = dispatcher.dispatchAction({ type: 'CAR_APPROACH_HOME' });
+      assert.equal(queued, true);
+    });
+
+    // Wildcard observer records exact published sequence
+    bus.subscribe('*', (evt) => {
+      publishedOrder.push(`${evt.type}@${evt.depth}`);
+    });
+
+    // Dispatch Action A (MANUAL_LEAVE_HOME -> A1=LeftHome@0, A2=EnteredCar@0, A3=Scene.Activated@1, A4=Device.Changed@1)
+    dispatcher.dispatchAction({ type: 'MANUAL_LEAVE_HOME' });
+
+    // A's ENTIRE batch MUST finish BEFORE B's batch [Car.ApproachingHome@0, Device.Changed@1]!
+    assert.deepEqual(publishedOrder, [
+      'Human.LeftHome@0',
+      'Human.EnteredCar@0',
+      'Scene.Activated@1',
+      'Device.Changed@1',
+      'Car.ApproachingHome@0',
+      'Device.Changed@1',
+    ]);
+    assert.equal(bObservedCarLocation, 'away'); // stateRef committed BEFORE broadcast!
+    assert.equal(state.car.location, 'approaching'); // Action B completed cleanly
+    assert.equal(bus.getListenerErrors().length, 1);
+    assert.equal(bus.getListenerErrors()[0]?.eventType, 'Human.LeftHome');
+
+    // 2. Exact re-entrant cap: accepts 4 re-entrant actions, rejects 5th (no off-by-one)
+    const bus2 = new DormEventBus();
+    let s2 = createInitialState();
+    let seq2 = 0;
+    const reentrantResults: boolean[] = [];
+    const disp2 = createActionDispatcher({
+      getState: () => s2,
+      commitState: (next) => {
+        s2 = next;
+      },
+      eventBus: bus2,
+      createContext: () => ({ now: 1700000800000 + ++seq2 * 1000, correlationId: `corr_cap_${seq2}` }),
+    });
+    bus2.subscribe('Environment.Updated', () => {
+      // Every event tries to re-entrantly toggle timeScale (should succeed 4 times, 5th rejected)
+      const nextScale: 1 | 5 | 15 = s2.environment.timeScale === 1 ? 5 : 1;
+      reentrantResults.push(disp2.dispatchAction({ type: 'SET_TIME_SCALE', timeScale: nextScale }));
+    });
+    disp2.dispatchAction({ type: 'SET_TIME_SCALE', timeScale: 5 });
+    assert.deepEqual(reentrantResults, [true, true, true, true, false]);
+
+    // 3. Action execution error does NOT silently wipe remaining queued pendingActions
+    const bus3 = new DormEventBus();
+    let s3 = createInitialState();
+    let seq3 = 0;
+    const actionErrors: string[] = [];
+    const disp3 = createActionDispatcher({
+      getState: () => s3,
+      commitState: (next) => {
+        s3 = next;
+      },
+      eventBus: bus3,
+      createContext: () => ({ now: 1700000900000 + ++seq3 * 1000, correlationId: `corr_err_${seq3}` }),
+      reduce: (st, act, ctx) => {
+        if (act.type === 'SET_WEATHER' && act.weather === 'cloudy') {
+          throw new Error('simulated reducer failure');
+        }
+        return reduceDormOSActionWithEvents(st, act, ctx);
+      },
+      onActionError: (rec) => {
+        actionErrors.push(rec.action.type);
+      },
+    });
+    bus3.subscribe('Environment.Updated', (evt) => {
+      if ((evt.payload as { timeScale?: number }).timeScale === 5) {
+        // Queue failing action followed by valid action
+        disp3.dispatchAction({ type: 'SET_WEATHER', weather: 'cloudy' });
+        disp3.dispatchAction({ type: 'SET_WEATHER', weather: 'rainy' });
+      }
+    });
+    disp3.dispatchAction({ type: 'SET_TIME_SCALE', timeScale: 5 });
+    assert.deepEqual(actionErrors, ['SET_WEATHER']);
+    assert.equal(s3.environment.weather, 'rainy'); // Second queued action STILL executed!
+    assert.equal(disp3.getPendingCount(), 0);
+    assert.equal(disp3.isDraining(), false);
+
+    // 4. Synchronous consecutive dispatches A; B & RESET_STATE & tick silence
+    const bus4 = new DormEventBus();
+    let s4 = createInitialState();
+    const disp4 = createActionDispatcher({
+      getState: () => s4,
+      commitState: (next) => {
+        s4 = next;
+      },
+      eventBus: bus4,
+    });
+    disp4.dispatchAction({ type: 'CAR_BOARD' });
+    disp4.dispatchAction({ type: 'CAR_START_TRIP' });
+    assert.equal(s4.car.location, 'away');
+    disp4.dispatchAction({ type: 'RESET_STATE', nextState: createInitialState() });
+    assert.equal(s4.car.location, 'home');
+    const historyLenBeforeTicks = bus4.getHistory().length;
+    disp4.dispatchAction({ type: 'CAR_CHARGE_TICK' });
+    disp4.dispatchAction({ type: 'TICK_SIMULATION', deltaMinutes: 1 });
+    assert.equal(bus4.getHistory().length, historyLenBeforeTicks);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+runTest('EV-09', 'AUD-001: DormEventBus publish/emit share MAX_EVENT_DEPTH guard, FIFO subscriber order, & error isolation', () => {
+  const bus = new DormEventBus();
+  const calls: string[] = [];
+  const origConsoleError = console.error;
+  console.error = () => {};
+  try {
+    bus.subscribe('Device.Changed', () => {
+      calls.push('typed_1');
+      throw new Error('typed_1 boom');
+    });
+    bus.subscribe('Device.Changed', () => {
+      calls.push('typed_2');
+    });
+    bus.subscribe('*', () => {
+      calls.push('wildcard');
+    });
+
+    const published = bus.publish({
+      id: 'evt_ev09_1',
+      type: 'Device.Changed',
+      timestamp: 1700001000000,
+      simMinutes: 570,
+      source: 'user',
+      correlationId: 'corr_ev09',
+      depth: 0,
+      payload: {},
+    });
+    assert.ok(published);
+    assert.deepEqual(calls, ['typed_1', 'typed_2', 'wildcard']);
+    assert.equal(bus.getListenerErrors().length, 1);
+    assert.equal(bus.getHistory().length, 1);
+
+    // Both publish() and emit() reject depth > MAX_EVENT_DEPTH
+    const blockedPub = bus.publish({
+      id: 'evt_ev09_deep',
+      type: 'Device.Changed',
+      timestamp: 1700001001000,
+      simMinutes: 570,
+      source: 'automation',
+      correlationId: 'corr_ev09',
+      depth: MAX_EVENT_DEPTH + 1,
+      payload: {},
+    });
+    const blockedEmit = bus.emit({
+      type: 'Device.Changed',
+      source: 'automation',
+      simMinutes: 570,
+      depth: MAX_EVENT_DEPTH + 1,
+    });
+    assert.equal(blockedPub, null);
+    assert.equal(blockedEmit, null);
+    assert.equal(bus.getHistory().length, 1);
+  } finally {
+    console.error = origConsoleError;
+  }
 });
 
 // =========================================================================

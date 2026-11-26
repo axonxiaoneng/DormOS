@@ -6,6 +6,7 @@ import type {
   DormOSState,
   EventSource,
   HomeSceneId,
+  RoomId,
   SmartCurtainDevice,
   SmartDevice,
   SmartLightDevice,
@@ -13,9 +14,58 @@ import type {
   SmartTvDevice,
 } from '../types/dormos';
 import { MAX_EVENT_DEPTH } from './eventBus';
-import { formatSimTime } from './initialState';
+import {
+  computeAmbientLux,
+  computeIndoorTemp,
+  formatSimTime,
+} from './initialState';
 
 export const RANGE_KM_PER_PERCENT = 5.5;
+
+/**
+ * Sole owner of computing all 4 derived environment sensor readings (AUD-001):
+ * indoorTemp, ambientLux, presence, presentRoomId.
+ * Returns the exact same state reference when all 4 readings are already up to date.
+ */
+export function syncEnvironmentSensors(state: DormOSState): DormOSState {
+  const nextIndoorTemp = computeIndoorTemp(
+    state.home.devices,
+    state.environment.outdoorTemp,
+  );
+  const nextAmbientLux = computeAmbientLux(
+    state.home.devices,
+    state.environment.weather,
+    state.environment.simMinutes,
+  );
+  const isHome = state.human.location !== 'outside';
+  const nextPresentRoomId: RoomId | null = isHome
+    ? (state.human.location as RoomId)
+    : null;
+
+  const cur = state.environment.sensors;
+  if (
+    cur.indoorTemp === nextIndoorTemp &&
+    cur.ambientLux === nextAmbientLux &&
+    cur.presence === isHome &&
+    cur.presentRoomId === nextPresentRoomId
+  ) {
+    return state;
+  }
+
+  return {
+    ...state,
+    environment: {
+      ...state.environment,
+      sensors: {
+        ...cur,
+        indoorTemp: nextIndoorTemp,
+        ambientLux: nextAmbientLux,
+        presence: isHome,
+        presentRoomId: nextPresentRoomId,
+      },
+    },
+  };
+}
 
 export type DeviceUpdatePatch =
   | Partial<Omit<SmartLightDevice, 'id' | 'kind' | 'roomId'>>
@@ -200,6 +250,15 @@ export function applySceneToDevices(
   return nextDevices;
 }
 
+export type RuleExecutor = (
+  state: DormOSState,
+  rule: AutomationRule,
+) => {
+  nextState: DormOSState;
+  summary: string;
+  downstreamEvent?: DormEventType;
+};
+
 export interface AutomationTriggerInput {
   eventType: DormEventType;
   source: EventSource;
@@ -207,6 +266,12 @@ export interface AutomationTriggerInput {
   visitedRuleIds?: readonly string[];
   bypassCooldown?: boolean;
   now?: number;
+  /** Deterministic seed for log IDs (injected by event pipeline / tests) */
+  correlationId?: string;
+  /** Defaults to true for standalone guardrail verification; pipeline routine feedback passes false */
+  logNoMatchPassthrough?: boolean;
+  /** Optional pure rule executor override (defaults to built-in executeSingleRule) */
+  executeRule?: RuleExecutor;
 }
 
 export interface AutomationEvalResult {
@@ -220,12 +285,51 @@ function makeLogEntry(
   simMinutes: number,
   now: number,
   entry: Omit<AutomationLogEntry, 'id' | 'timestamp' | 'simTimeLabel'>,
+  idSeed?: string,
+  seq = 0,
 ): AutomationLogEntry {
+  const id = idSeed
+    ? `log_${idSeed}_${seq}`
+    : `log_${now.toString(36)}_${entry.ruleId}_${seq}`;
   return {
-    id: `log_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    id,
     timestamp: now,
     simTimeLabel: formatSimTime(simMinutes),
     ...entry,
+  };
+}
+
+/**
+ * Shared Guard 1 depth-limit blocker used by BOTH runEventPipeline and standalone evaluateAutomationRulesDetailed.
+ */
+export function recordDepthLimitBlock(
+  state: DormOSState,
+  eventType: DormEventType,
+  depth: number,
+  now: number,
+  idSeed?: string,
+): DormOSState {
+  const guardLog = makeLogEntry(
+    state.environment.simMinutes,
+    now,
+    {
+      ruleId: 'guard_loop_protection',
+      ruleName: '防循环保护拦截',
+      eventType,
+      outcome: 'blocked_loop',
+      summary: `拦截超限链式递归（depth=${depth} > 上限 ${MAX_EVENT_DEPTH}），避免死循环`,
+    },
+    idSeed,
+    0,
+  );
+
+  return {
+    ...state,
+    automation: {
+      ...state.automation,
+      blockedLoopCount: (state.automation.blockedLoopCount ?? 0) + 1,
+      logs: [guardLog, ...state.automation.logs].slice(0, 50),
+    },
   };
 }
 
@@ -430,29 +534,16 @@ export function evaluateAutomationRulesDetailed(
   state: DormOSState,
   input: AutomationTriggerInput,
 ): AutomationEvalResult {
-  const now = input.now ?? Date.now();
+  const now = input.now ?? 0;
   const depth = input.depth ?? 0;
+  const idSeed = input.correlationId;
   const visitedSet = new Set(input.visitedRuleIds ?? []);
+  const executor = input.executeRule ?? executeSingleRule;
 
   // Guard 1: True runaway recursion depth exceeded
   if (depth > MAX_EVENT_DEPTH) {
-    const guardLog = makeLogEntry(state.environment.simMinutes, now, {
-      ruleId: 'guard_loop_protection',
-      ruleName: '防循环保护拦截',
-      eventType: input.eventType,
-      outcome: 'blocked_loop',
-      summary: `拦截超限链式递归（depth=${depth} > 上限 ${MAX_EVENT_DEPTH}），避免死循环`,
-    });
-
     return {
-      nextState: {
-        ...state,
-        automation: {
-          ...state.automation,
-          blockedLoopCount: (state.automation.blockedLoopCount ?? 0) + 1,
-          logs: [guardLog, ...state.automation.logs].slice(0, 50),
-        },
-      },
+      nextState: recordDepthLimitBlock(state, input.eventType, depth, now, idSeed),
       executedRuleIds: [],
       downstreamEvents: [],
       blockedLoop: true,
@@ -478,14 +569,24 @@ export function evaluateAutomationRulesDetailed(
   // Legitimate downstream event (e.g. Device.Changed / Scene.Activated with source='automation', depth=1)
   // that matches no cyclic rules passes cleanly with ZERO false loop blocks!
   if (indexedRules.length === 0) {
-    if (input.source === 'automation' && depth >= 1) {
-      const passLog = makeLogEntry(state.environment.simMinutes, now, {
-        ruleId: 'downstream_passthrough',
-        ruleName: '下游派生事件放行',
-        eventType: input.eventType,
-        outcome: 'info',
-        summary: `合法下游事件 ${input.eventType}（source=automation, depth=${depth}）无环路冲突，已正常放行`,
-      });
+    if (
+      input.source === 'automation' &&
+      depth >= 1 &&
+      (input.logNoMatchPassthrough ?? true)
+    ) {
+      const passLog = makeLogEntry(
+        state.environment.simMinutes,
+        now,
+        {
+          ruleId: 'downstream_passthrough',
+          ruleName: '下游派生事件放行',
+          eventType: input.eventType,
+          outcome: 'info',
+          summary: `合法下游事件 ${input.eventType}（source=automation, depth=${depth}）无环路冲突，已正常放行`,
+        },
+        idSeed,
+        0,
+      );
       return {
         nextState: {
           ...state,
@@ -515,6 +616,7 @@ export function evaluateAutomationRulesDetailed(
   const downstreamEvents: DormEventType[] = [];
   let blockedLoop = false;
   let extraBlockedCount = 0;
+  let logSeq = 0;
 
   for (const { rule } of indexedRules) {
     // Guard 3: True A -> ... -> A cycle check
@@ -522,14 +624,20 @@ export function evaluateAutomationRulesDetailed(
       blockedLoop = true;
       extraBlockedCount += 1;
       newLogs.push(
-        makeLogEntry(workingState.environment.simMinutes, now, {
-          ruleId: rule.id,
-          ruleName: `${rule.name}（环路拦截）`,
-          eventType: input.eventType,
-          outcome: 'blocked_loop',
-          priority: rule.priority,
-          summary: `检测到同一事件链中重复触发规则 ${rule.id}（depth=${depth}），已精准拦截循环`,
-        }),
+        makeLogEntry(
+          workingState.environment.simMinutes,
+          now,
+          {
+            ruleId: rule.id,
+            ruleName: `${rule.name}（环路拦截）`,
+            eventType: input.eventType,
+            outcome: 'blocked_loop',
+            priority: rule.priority,
+            summary: `检测到同一事件链中重复触发规则 ${rule.id}（depth=${depth}），已精准拦截循环`,
+          },
+          idSeed,
+          logSeq++,
+        ),
       );
       continue;
     }
@@ -546,23 +654,27 @@ export function evaluateAutomationRulesDetailed(
 
     if (inCooldown) {
       newLogs.push(
-        makeLogEntry(workingState.environment.simMinutes, now, {
-          ruleId: rule.id,
-          ruleName: rule.name,
-          eventType: input.eventType,
-          outcome: 'skipped_cooldown',
-          priority: rule.priority,
-          summary: `规则处于 ${(rule.cooldownMs / 1000).toFixed(1)}s 冷却窗口内，跳过重复触发`,
-        }),
+        makeLogEntry(
+          workingState.environment.simMinutes,
+          now,
+          {
+            ruleId: rule.id,
+            ruleName: rule.name,
+            eventType: input.eventType,
+            outcome: 'skipped_cooldown',
+            priority: rule.priority,
+            summary: `规则处于 ${(rule.cooldownMs / 1000).toFixed(1)}s 冷却窗口内，跳过重复触发`,
+          },
+          idSeed,
+          logSeq++,
+        ),
       );
       continue;
     }
 
-    const { nextState, summary, downstreamEvent } = executeSingleRule(
-      workingState,
-      rule,
-    );
-    workingState = nextState;
+    const { nextState, summary, downstreamEvent } = executor(workingState, rule);
+    // Immediately refresh derived sensors after each executed rule so subsequent rules on the SAME event read fresh sensors
+    workingState = syncEnvironmentSensors(nextState);
     updatedLastTriggered.set(rule.id, now);
     executedRuleIds.push(rule.id);
     if (downstreamEvent) {
@@ -570,14 +682,20 @@ export function evaluateAutomationRulesDetailed(
     }
 
     newLogs.push(
-      makeLogEntry(workingState.environment.simMinutes, now, {
-        ruleId: rule.id,
-        ruleName: rule.name,
-        eventType: input.eventType,
-        outcome: 'executed',
-        priority: rule.priority,
-        summary,
-      }),
+      makeLogEntry(
+        workingState.environment.simMinutes,
+        now,
+        {
+          ruleId: rule.id,
+          ruleName: rule.name,
+          eventType: input.eventType,
+          outcome: 'executed',
+          priority: rule.priority,
+          summary,
+        },
+        idSeed,
+        logSeq++,
+      ),
     );
   }
 

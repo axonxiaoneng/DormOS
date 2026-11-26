@@ -96,12 +96,14 @@ const VALID_EVENT_TYPES = new Set<DormEventType>([
   'Device.Changed',
   'Scene.Activated',
   'Environment.Updated',
+  'Automation.EngineToggled',
   'System.Initialized',
 ]);
 
 const VALID_LOG_OUTCOMES = new Set<AutomationLogOutcome>([
   'executed',
   'blocked_loop',
+  'blocked_queue_limit',
   'skipped_cooldown',
   'info',
 ]);
