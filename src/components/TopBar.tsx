@@ -1,5 +1,5 @@
 import { APP_STAGE_LABEL, formatSimTime } from '../core/initialState';
-import { useDormOS } from '../core/store';
+import { useDormOSClock, useDormOSCore } from '../core/store';
 import { HomeIcon } from './Icons';
 
 const ROOM_NAMES: Record<string, string> = {
@@ -11,9 +11,26 @@ const ROOM_NAMES: Record<string, string> = {
   outside: '外出',
 };
 
+function TopBarClockPill() {
+  const { simMinutes } = useDormOSClock();
+  return (
+    <span className="cc-capsule" title="模拟时间">
+      <span className="status-dot" />
+      {formatSimTime(simMinutes)}
+    </span>
+  );
+}
+
+function TopBarVisibilityPill() {
+  const { isPageVisible } = useDormOSClock();
+  if (isPageVisible) {
+    return null;
+  }
+  return <span className="cc-capsule">后台暂停</span>;
+}
+
 export function TopBar() {
-  const { state, isPageVisible } = useDormOS();
-  const simTime = formatSimTime(state.environment.simMinutes);
+  const { state } = useDormOSCore();
 
   return (
     <header className="glass-panel top-bar" aria-label="生态顶栏">
@@ -31,10 +48,7 @@ export function TopBar() {
       </div>
 
       <div className="status-pills">
-        <span className="cc-capsule" title="模拟时间">
-          <span className="status-dot" />
-          {simTime}
-        </span>
+        <TopBarClockPill />
         <span className="cc-capsule" title="人物当前位置">
           {state.human.name} · {ROOM_NAMES[state.human.location] ?? '家中'}
         </span>
@@ -44,7 +58,7 @@ export function TopBar() {
         <span className="cc-capsule" title="电动汽车电量">
           EV {state.car.batteryPercent}%
         </span>
-        {!isPageVisible && <span className="cc-capsule">后台暂停</span>}
+        <TopBarVisibilityPill />
       </div>
     </header>
   );

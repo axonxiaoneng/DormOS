@@ -10,7 +10,7 @@ import { FloatingSmartControlPanel } from '../components/FloatingSmartControlPan
 import { HomeIcon } from '../components/Icons';
 import { useCamera } from '../core/cameraContext';
 import { APP_STAGE_LABEL } from '../core/initialState';
-import { useDormOS } from '../core/store';
+import { useDormOSCore } from '../core/store';
 
 export interface SheetDragMetrics {
   active: boolean;
@@ -19,7 +19,7 @@ export interface SheetDragMetrics {
 }
 
 export function HomePage() {
-  const { state, selectedDeviceId } = useDormOS();
+  const { state, selectedDeviceId } = useDormOSCore();
   // Mobile portrait (<=760px) starts collapsed so the full centered apartment is hero; PC/PAD (>760px) starts expanded
   const [panelExpanded, setPanelExpanded] = useState<boolean>(() =>
     typeof window === 'undefined' ? true : window.innerWidth > 760,

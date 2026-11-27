@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { MAX_EVENT_DEPTH } from '../core/eventBus';
-import { useDormOS } from '../core/store';
+import { useDormOSActions, useDormOSCore } from '../core/store';
 import type { AutomationLogOutcome } from '../types/dormos';
 
 type LogFilter = 'all' | 'executed' | 'guard';
@@ -30,9 +30,8 @@ function outcomeBadge(outcome?: AutomationLogOutcome): {
 }
 
 export function AutomationPage() {
+  const { state, recentEvents } = useDormOSCore();
   const {
-    state,
-    recentEvents,
     setAutomationEngineEnabled,
     toggleAutomationRule,
     setAutomationRulePriority,
@@ -40,7 +39,7 @@ export function AutomationPage() {
     testDownstreamPassthrough,
     testLoopProtection,
     clearAutomationLogs,
-  } = useDormOS();
+  } = useDormOSActions();
 
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
 

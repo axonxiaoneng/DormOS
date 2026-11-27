@@ -2,7 +2,7 @@ import { AeroBackdrop } from './components/AeroBackdrop';
 import { Navigation } from './components/Navigation';
 import { TopBar } from './components/TopBar';
 import { CameraProvider } from './core/cameraContext';
-import { DormOSProvider, useDormOS } from './core/store';
+import { DormOSProvider, useDormOSCore } from './core/store';
 import { AutomationPage } from './pages/AutomationPage';
 import { CarPage } from './pages/CarPage';
 import { ControlCenterPage } from './pages/ControlCenterPage';
@@ -10,7 +10,7 @@ import { EnvironmentPage } from './pages/EnvironmentPage';
 import { HomePage } from './pages/HomePage';
 
 function DormOSShell() {
-  const { activePage } = useDormOS();
+  const { activePage } = useDormOSCore();
 
   return (
     <>

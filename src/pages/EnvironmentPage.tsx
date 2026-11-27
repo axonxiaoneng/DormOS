@@ -1,7 +1,7 @@
 import { DAILY_SCHEDULE, resolveScheduleSlot } from '../core/humanEngine';
 import { formatSimTime } from '../core/initialState';
 import { STORAGE_KEY } from '../core/storage';
-import { useDormOS } from '../core/store';
+import { useDormOSActions, useDormOSClock, useDormOSCore } from '../core/store';
 import type { WeatherKind } from '../types/dormos';
 
 const STORAGE_LABELS: Record<string, string> = {
@@ -28,19 +28,24 @@ const WEATHER_OPTIONS: Array<{ id: WeatherKind; label: string }> = [
 ];
 
 export function EnvironmentPage() {
+  const { state, storageStatus } = useDormOSCore();
   const {
-    state,
-    storageStatus,
+    simMinutes,
+    ambientLux,
+    timeScale,
+    isClockRunning,
     isPageVisible,
+  } = useDormOSClock();
+  const {
     setSimMinutes,
     setTimeScale,
     setClockRunning,
     setWeather,
     setHumanMode,
     resetState,
-  } = useDormOS();
+  } = useDormOSActions();
   const { environment } = state;
-  const activeSlot = resolveScheduleSlot(environment.simMinutes);
+  const activeSlot = resolveScheduleSlot(simMinutes);
 
   return (
     <>
@@ -48,30 +53,30 @@ export function EnvironmentPage() {
         <div className="section-header">
           <h2 className="section-title">环境实验室 · 模拟时钟与天气</h2>
           <span className="state-tag info">
-            模拟时间 {formatSimTime(environment.simMinutes)}
+            模拟时间 {formatSimTime(simMinutes)}
           </span>
         </div>
 
         <div className="grid-3">
           <div className="metric-tile">
             <span className="metric-label">时钟运行与流速</span>
-            <span className="metric-value">{environment.timeScale}x</span>
+            <span className="metric-value">{timeScale}x</span>
             <div className="control-chip-row" style={{ marginTop: 4 }}>
               <button
                 type="button"
                 className={`aqua-chip-btn${
-                  environment.isClockRunning ? ' is-active-green' : ''
+                  isClockRunning ? ' is-active-green' : ''
                 }`}
-                onClick={() => setClockRunning(!environment.isClockRunning)}
+                onClick={() => setClockRunning(!isClockRunning)}
               >
-                {environment.isClockRunning ? '暂停时钟' : '启动时钟'}
+                {isClockRunning ? '暂停时钟' : '启动时钟'}
               </button>
               {([1, 5, 15] as const).map((scale) => (
                 <button
                   key={scale}
                   type="button"
                   className={`aqua-chip-btn${
-                    environment.timeScale === scale ? ' is-active' : ''
+                    timeScale === scale ? ' is-active' : ''
                   }`}
                   onClick={() => setTimeScale(scale)}
                 >
@@ -79,7 +84,7 @@ export function EnvironmentPage() {
                 </button>
               ))}
             </div>
-            {state.human.controlMode === 'autonomous' && !environment.isClockRunning && (
+            {state.human.controlMode === 'autonomous' && !isClockRunning && (
               <span className="metric-sub">时钟已暂停，自主日程同步暂停</span>
             )}
           </div>
@@ -106,7 +111,7 @@ export function EnvironmentPage() {
           <div className="metric-tile">
             <span className="metric-label">实时室内传感器</span>
             <span className="metric-value">
-              {environment.sensors.indoorTemp}°C · {environment.sensors.ambientLux} lux
+              {environment.sensors.indoorTemp}°C · {ambientLux} lux
             </span>
             <span className="metric-sub">
               人体存在：{environment.sensors.presence ? '有人在家' : '室内无人'}

@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react';
-import { useDormOS } from '../core/store';
+import { memo, type ReactNode } from 'react';
+import { useDormOSActions, useDormOSCore } from '../core/store';
 import type { PageId } from '../types/dormos';
 import {
   AutomationIcon,
@@ -23,8 +23,9 @@ const NAV_ITEMS: NavEntry[] = [
   { id: 'environment', label: '环境', icon: <EnvIcon /> },
 ];
 
-export function Navigation() {
-  const { activePage, setActivePage } = useDormOS();
+export const Navigation = memo(function Navigation() {
+  const { activePage } = useDormOSCore();
+  const { setActivePage } = useDormOSActions();
 
   return (
     <nav className="glass-panel nav-bar" aria-label="主导航">
@@ -54,4 +55,4 @@ export function Navigation() {
       })}
     </nav>
   );
-}
+});

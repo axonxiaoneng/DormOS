@@ -1,5 +1,5 @@
-import type { CSSProperties } from 'react';
-import { useDormOS } from '../core/store';
+import { memo, type CSSProperties } from 'react';
+import { useDormOSActions } from '../core/store';
 import type {
   AirConditionerDevice,
   RoomId,
@@ -49,14 +49,14 @@ interface DeviceControlCardProps {
   onCardFocusRoom?: (roomId: RoomId) => void;
 }
 
-export function DeviceControlCard({
+export const DeviceControlCard = memo(function DeviceControlCard({
   device,
   flashNonce = null,
   showRoomBadge = false,
   compact = false,
   onCardFocusRoom,
 }: DeviceControlCardProps) {
-  const { updateDevice } = useDormOS();
+  const { updateDevice } = useDormOSActions();
   const isFlashing = flashNonce !== null;
   const cardClass = `device-card${isFlashing ? ' is-double-blink' : ''}${
     compact ? ' device-card--compact' : ''
@@ -372,4 +372,4 @@ export function DeviceControlCard({
       );
     }
   }
-}
+});

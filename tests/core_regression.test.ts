@@ -68,6 +68,7 @@ import {
   reduceDormOSActionWithEvents,
   resolveNextStorageStatus,
   seedSimulationStateForEvent,
+  selectStableCoreState,
 } from '../src/core/store';
 import {
   createTripDemoCoordinator,
@@ -2934,6 +2935,131 @@ runTest('EV-09', 'AUD-001: DormEventBus publish/emit share MAX_EVENT_DEPTH guard
   } finally {
     console.error = origConsoleError;
   }
+});
+
+// =========================================================================
+// 9. Performance & Stable Core Projection (PF-01 ~ PF-03 — AUD-011)
+// =========================================================================
+
+runTest('PF-01', 'AUD-011: selectStableCoreState preserves exact reference across 60 pure 1Hz TICK_SIMULATION updates', () => {
+  let state = dormOSReducer(createInitialState(), {
+    type: 'SET_CLOCK_RUNNING',
+    running: true,
+  });
+  const initialCore = selectStableCoreState(null, state);
+  let core = initialCore;
+
+  // Verify core environment excludes 1Hz volatile fields (simMinutes / ambientLux)
+  assert.equal('simMinutes' in core.environment, false);
+  assert.equal('ambientLux' in core.environment.sensors, false);
+
+  // Run 60 consecutive 1-minute ticks in manual mode -> simMinutes & ambientLux advance,
+  // reconcileHumanCarState still clones human (ST-08), yet core reference stays identical!
+  const startMinutes = state.environment.simMinutes;
+  let luxChangedAtLeastOnce = false;
+  const startLux = state.environment.sensors.ambientLux;
+
+  for (let i = 0; i < 60; i += 1) {
+    const prevState = state;
+    state = dormOSReducer(state, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+    assert.notEqual(state, prevState);
+    assert.notEqual(state.human, prevState.human); // Confirms ST-08 cloning semantics intact
+    if (state.environment.sensors.ambientLux !== startLux) {
+      luxChangedAtLeastOnce = true;
+    }
+    const nextCore = selectStableCoreState(core, state);
+    assert.equal(
+      nextCore,
+      core,
+      `Tick #${i + 1} mutated core reference unexpectedly`,
+    );
+    core = nextCore;
+  }
+
+  assert.equal(state.environment.simMinutes, (startMinutes + 60) % 1440);
+  assert.equal(luxChangedAtLeastOnce, true);
+  assert.equal(core, initialCore);
+});
+
+runTest('PF-02', 'AUD-011: selectStableCoreState updates immediately on every low-frequency domain change', () => {
+  const base = createInitialState();
+  const baseCore = selectStableCoreState(null, base);
+
+  // 1. Device update
+  const devNext = dormOSReducer(base, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'light_living',
+    patch: { on: false },
+  });
+  const devCore = selectStableCoreState(baseCore, devNext);
+  assert.notEqual(devCore, baseCore);
+  assert.equal(devCore.home, devNext.home);
+  assert.equal(devCore.human, baseCore.human); // Unchanged human keeps stable ref
+
+  // 2. Scene activation
+  const sceneNext = dormOSReducer(base, { type: 'ACTIVATE_SCENE', sceneId: 'sleep' });
+  assert.notEqual(selectStableCoreState(baseCore, sceneNext), baseCore);
+
+  // 3. Human move
+  const humanNext = dormOSReducer(base, { type: 'MANUAL_MOVE_HUMAN', roomId: 'study' });
+  const humanCore = selectStableCoreState(baseCore, humanNext);
+  assert.notEqual(humanCore, baseCore);
+  assert.equal(humanCore.human.location, 'study');
+
+  // 4. Car charge tick (batteryPercent +1)
+  const carNext = dormOSReducer(base, { type: 'CAR_CHARGE_TICK' });
+  const carCore = selectStableCoreState(baseCore, carNext);
+  assert.notEqual(carCore, baseCore);
+  assert.equal(carCore.car.batteryPercent, base.car.batteryPercent + 1);
+
+  // 5. Weather / outdoorTemp / indoorTemp change
+  const weatherNext = dormOSReducer(base, { type: 'SET_WEATHER', weather: 'rainy' });
+  const weatherCore = selectStableCoreState(baseCore, weatherNext);
+  assert.notEqual(weatherCore, baseCore);
+  assert.equal(weatherCore.environment.weather, 'rainy');
+
+  // 6. Clock control toggles (timeScale / isClockRunning)
+  const scaleNext = dormOSReducer(base, { type: 'SET_TIME_SCALE', timeScale: 5 });
+  assert.notEqual(selectStableCoreState(baseCore, scaleNext), baseCore);
+  const runNext = dormOSReducer(base, { type: 'SET_CLOCK_RUNNING', running: true });
+  assert.notEqual(selectStableCoreState(baseCore, runNext), baseCore);
+
+  // 7. Automation state change
+  const autoNext = dormOSReducer(base, {
+    type: 'AUTO_SET_ENGINE_ENABLED',
+    enabled: false,
+  });
+  assert.notEqual(selectStableCoreState(baseCore, autoNext), baseCore);
+});
+
+runTest('PF-03', 'AUD-011: Autonomous schedule slot crossing via TICK_SIMULATION updates core state while intra-slot ticks stay stable', () => {
+  // Place autonomous mode at 07:58 (2 minutes before 08:00 morning_study slot)
+  let state = dormOSReducer(createInitialState(), {
+    type: 'SET_HUMAN_MODE',
+    mode: 'autonomous',
+  });
+  state = dormOSReducer(state, { type: 'SET_SIM_MINUTES', simMinutes: 7 * 60 + 58 });
+  state = dormOSReducer(state, { type: 'SET_CLOCK_RUNNING', running: true });
+  assert.equal(state.human.location, 'living');
+
+  const coreBefore = selectStableCoreState(null, state);
+
+  // 07:58 -> 07:59 (intra-slot tick in morning_wakeup): core stays identical
+  const tick1 = dormOSReducer(state, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+  const coreAfter1 = selectStableCoreState(coreBefore, tick1);
+  assert.equal(coreAfter1, coreBefore);
+
+  // 07:59 -> 08:00 (crosses into 08:00 morning_study slot): human moves to study & automation triggers -> core MUST update!
+  const tick2 = dormOSReducer(tick1, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+  const coreAfter2 = selectStableCoreState(coreAfter1, tick2);
+  assert.notEqual(coreAfter2, coreAfter1);
+  assert.equal(coreAfter2.human.location, 'study');
+  assert.equal(coreAfter2.human.activity, 'studying');
+
+  // 08:00 -> 08:01 (intra-slot tick in morning_study): core stabilizes again!
+  const tick3 = dormOSReducer(tick2, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+  const coreAfter3 = selectStableCoreState(coreAfter2, tick3);
+  assert.equal(coreAfter3, coreAfter2);
 });
 
 // =========================================================================

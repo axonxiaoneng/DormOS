@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -19,7 +20,7 @@ import {
   type CameraViewBox,
 } from '../core/cameraController';
 import { ACTIVITY_META, getPositionForLocation } from '../core/humanEngine';
-import { useDormOS } from '../core/store';
+import { useDormOSActions, useDormOSCore } from '../core/store';
 import type {
   AirConditionerDevice,
   RoomId,
@@ -189,7 +190,7 @@ function acAccentHex(ac: AirConditionerDevice): string {
   return '#0ea5e9';
 }
 
-export function ApartmentIsoSvg({
+export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
   cameraState,
   minZoom,
   maxZoom,
@@ -203,10 +204,12 @@ export function ApartmentIsoSvg({
   const {
     state,
     selectedRoomId,
-    setSelectedRoomId,
     selectedDeviceId,
+  } = useDormOSCore();
+  const {
+    setSelectedRoomId,
     focusDevice,
-  } = useDormOS();
+  } = useDormOSActions();
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [renderedCam, setRenderedCam] = useState<RenderedCamera>(() =>
@@ -1704,4 +1707,4 @@ export function ApartmentIsoSvg({
       </g>
     </svg>
   );
-}
+});

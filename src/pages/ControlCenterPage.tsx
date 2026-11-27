@@ -7,8 +7,30 @@ import {
   resolveScheduleSlot,
 } from '../core/humanEngine';
 import { formatSimTime } from '../core/initialState';
-import { useDormOS } from '../core/store';
+import { useDormOSActions, useDormOSClock, useDormOSCore } from '../core/store';
 import type { HomeSceneId, HumanActivity, RoomId } from '../types/dormos';
+
+function ControlCenterNextSlot({ isAuto }: { isAuto: boolean }) {
+  const { simMinutes, timeScale } = useDormOSClock();
+  const currentSlot = resolveScheduleSlot(simMinutes);
+  const nextSlot = getNextScheduleSlot(currentSlot.id);
+  return (
+    <span className="metric-sub">
+      下一日程：{nextSlot.label}
+      {isAuto ? `（流速 ${timeScale}x）` : ''}
+    </span>
+  );
+}
+
+function ControlCenterAmbientLux() {
+  const { ambientLux } = useDormOSClock();
+  return <>{ambientLux} lux</>;
+}
+
+function ControlCenterSimTime() {
+  const { simMinutes } = useDormOSClock();
+  return <>{formatSimTime(simMinutes)}</>;
+}
 
 const SCENE_OPTIONS: Array<{
   id: Exclude<HomeSceneId, 'none'>;
@@ -47,8 +69,8 @@ const WEATHER_LABELS: Record<string, string> = {
 };
 
 export function ControlCenterPage() {
+  const { state } = useDormOSCore();
   const {
-    state,
     activateScene,
     setActivePage,
     setHumanMode,
@@ -58,7 +80,7 @@ export function ControlCenterPage() {
     sendHumanOut,
     bringHumanHome,
     setTimeScale,
-  } = useDormOS();
+  } = useDormOSActions();
   const [roomFilter, setRoomFilter] = useState<'all' | RoomId>('all');
 
   const deviceList = Object.values(state.home.devices);
@@ -78,9 +100,6 @@ export function ControlCenterPage() {
       ? deviceList
       : deviceList.filter((d) => d.roomId === roomFilter);
 
-  const simTime = formatSimTime(state.environment.simMinutes);
-  const currentSlot = resolveScheduleSlot(state.environment.simMinutes);
-  const nextSlot = getNextScheduleSlot(currentSlot.id);
   const isAuto = state.human.controlMode === 'autonomous';
   const isOnTrip =
     state.human.location === 'outside' || state.car.location !== 'home';
@@ -147,10 +166,7 @@ export function ControlCenterPage() {
             <span className="metric-sub">
               日程：{state.human.scheduleLabel} · 精力 {state.human.energy}%
             </span>
-            <span className="metric-sub">
-              下一日程：{nextSlot.label}
-              {isAuto ? `（流速 ${state.environment.timeScale}x）` : ''}
-            </span>
+            <ControlCenterNextSlot isAuto={isAuto} />
           </div>
 
           <div className="metric-tile">
@@ -308,10 +324,10 @@ export function ControlCenterPage() {
             <span className="metric-label">家与环境传感器</span>
             <span className="metric-value">
               {state.environment.sensors.indoorTemp}°C ·{' '}
-              {state.environment.sensors.ambientLux} lux
+              <ControlCenterAmbientLux />
             </span>
             <span className="metric-sub">
-              {simTime} · {WEATHER_LABELS[state.environment.weather]}（室外{' '}
+              <ControlCenterSimTime /> · {WEATHER_LABELS[state.environment.weather]}（室外{' '}
               {state.environment.outdoorTemp}°C） ·{' '}
               {state.environment.sensors.presence ? '室内有人' : '室内无人'}
             </span>

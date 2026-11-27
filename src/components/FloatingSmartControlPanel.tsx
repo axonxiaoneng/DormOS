@@ -8,10 +8,21 @@ import {
 } from 'react';
 import { ACTIVITY_META } from '../core/humanEngine';
 import { formatSimTime } from '../core/initialState';
-import { useDormOS } from '../core/store';
+import { useDormOSActions, useDormOSClock, useDormOSCore } from '../core/store';
 import type { SheetDragMetrics } from '../pages/HomePage';
 import type { RoomId } from '../types/dormos';
 import { DeviceControlCard } from './DeviceControlCard';
+
+/** AUD-011: Isolated 1Hz clock/lux leaf subscribers so the parent panel & device cards stay at 0 renders/sec. */
+function PanelClockText() {
+  const { simMinutes } = useDormOSClock();
+  return <>{formatSimTime(simMinutes)}</>;
+}
+
+function PanelAmbientLuxChip() {
+  const { ambientLux } = useDormOSClock();
+  return <span className="fcp-chip">{ambientLux} lux</span>;
+}
 
 const MOBILE_BREAKPOINT = 760;
 const SHEET_COLLAPSED_H = 60;
@@ -72,8 +83,10 @@ export function FloatingSmartControlPanel({
   const {
     state,
     selectedRoomId,
-    setSelectedRoomId,
     deviceFlash,
+  } = useDormOSCore();
+  const {
+    setSelectedRoomId,
     setActivePage,
     setHumanMode,
     setHumanPaused,
@@ -86,7 +99,7 @@ export function FloatingSmartControlPanel({
     boardCar,
     approachHomeInCar,
     completeCarReturn,
-  } = useDormOS();
+  } = useDormOSActions();
 
   const [humanDrawerOpen, setHumanDrawerOpen] = useState(false);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -304,7 +317,6 @@ export function FloatingSmartControlPanel({
         (d.kind === 'curtain' ? d.openPercent > 0 : d.on),
     ).length;
 
-  const simTime = formatSimTime(state.environment.simMinutes);
   const humanRoom = ROOM_NAMES[state.human.location] ?? '家中';
   const humanActivity = ACTIVITY_META[state.human.activity]?.shortLabel ?? '居家';
   const isAuto = state.human.controlMode === 'autonomous';
@@ -346,7 +358,7 @@ export function FloatingSmartControlPanel({
             <span className="status-dot" />
             <span className="fcp-title">智能控制</span>
             <span className="fcp-inline-meta">
-              {simTime} · {state.environment.sensors.indoorTemp}°C · EV{' '}
+              <PanelClockText /> · {state.environment.sensors.indoorTemp}°C · EV{' '}
               {state.car.batteryPercent}%
             </span>
           </div>
@@ -407,9 +419,7 @@ export function FloatingSmartControlPanel({
 
           <div className="fcp-status-strip">
             <span className="fcp-chip">{state.human.scheduleLabel}</span>
-            <span className="fcp-chip">
-              {state.environment.sensors.ambientLux} lux
-            </span>
+            <PanelAmbientLuxChip />
             <span className="fcp-chip">
               活跃 {activeTotal}/{allDevices.length}
             </span>

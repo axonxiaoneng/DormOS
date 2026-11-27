@@ -1,4 +1,6 @@
-export function AeroBackdrop() {
+import { memo } from 'react';
+
+export const AeroBackdrop = memo(function AeroBackdrop() {
   return (
     <div className="aero-backdrop" aria-hidden="true">
       <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
@@ -80,4 +82,4 @@ export function AeroBackdrop() {
       </svg>
     </div>
   );
-}
+});

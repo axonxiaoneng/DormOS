@@ -3,12 +3,12 @@ import {
   useSmartCamera,
   type SmartCameraController,
 } from './cameraController';
-import { useDormOS } from './store';
+import { useDormOSCore } from './store';
 
 const CameraContext = createContext<SmartCameraController | null>(null);
 
 export function CameraProvider({ children }: { children: React.ReactNode }) {
-  const { state, activePage, stateResetVersion } = useDormOS();
+  const { state, activePage, stateResetVersion } = useDormOSCore();
   const camera = useSmartCamera(state.human, state.car, {
     isHomeActive: activePage === 'home',
     resetVersion: stateResetVersion,

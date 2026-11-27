@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import type {
   AutomationLogOutcome,
+  AutomationState,
   CarState,
   ControlMode,
   DormEvent,
@@ -16,6 +17,7 @@ import type {
   DormOSState,
   EventSource,
   HomeSceneId,
+  HomeState,
   HumanActivity,
   HumanLocationId,
   HumanState,
@@ -1715,16 +1717,166 @@ export interface DeviceFlashSignal {
   nonce: number;
 }
 
-export interface DormOSContextValue {
-  state: DormOSState;
+/** AUD-011: Low-frequency core environment slice (excludes 1Hz simMinutes & ambientLux). */
+export interface DormOSCoreSensors {
+  indoorTemp: number;
+  presence: boolean;
+  presentRoomId: RoomId | null;
+}
+
+export interface DormOSCoreEnvironment {
+  timeScale: 1 | 5 | 15;
+  isClockRunning: boolean;
+  weather: WeatherKind;
+  outdoorTemp: number;
+  sensors: DormOSCoreSensors;
+}
+
+export interface DormOSCoreState {
+  schemaVersion: 1;
+  human: HumanState;
+  home: HomeState;
+  car: CarState;
+  environment: DormOSCoreEnvironment;
+  automation: AutomationState;
+}
+
+function isSameHumanState(a: HumanState, b: HumanState): boolean {
+  if (a === b) {
+    return true;
+  }
+  return (
+    a.name === b.name &&
+    a.location === b.location &&
+    a.position.x === b.position.x &&
+    a.position.y === b.position.y &&
+    a.activity === b.activity &&
+    a.controlMode === b.controlMode &&
+    a.isPaused === b.isPaused &&
+    a.inCar === b.inCar &&
+    a.scheduleLabel === b.scheduleLabel &&
+    a.energy === b.energy
+  );
+}
+
+function isSameCarState(a: CarState, b: CarState): boolean {
+  if (a === b) {
+    return true;
+  }
+  return (
+    a.modelName === b.modelName &&
+    a.location === b.location &&
+    a.batteryPercent === b.batteryPercent &&
+    a.estimatedRangeKm === b.estimatedRangeKm &&
+    a.charging === b.charging &&
+    a.locked === b.locked &&
+    a.cabinAcOn === b.cabinAcOn &&
+    a.cabinTargetTemp === b.cabinTargetTemp &&
+    a.tripStatus === b.tripStatus
+  );
+}
+
+function isSameHomeState(a: HomeState, b: HomeState): boolean {
+  if (a === b) {
+    return true;
+  }
+  return (
+    a.apartmentName === b.apartmentName &&
+    a.activeScene === b.activeScene &&
+    a.rooms === b.rooms &&
+    a.devices === b.devices
+  );
+}
+
+function isSameCoreEnvironment(
+  a: DormOSCoreEnvironment,
+  b: DormOSState['environment'],
+): boolean {
+  return (
+    a.timeScale === b.timeScale &&
+    a.isClockRunning === b.isClockRunning &&
+    a.weather === b.weather &&
+    a.outdoorTemp === b.outdoorTemp &&
+    a.sensors.indoorTemp === b.sensors.indoorTemp &&
+    a.sensors.presence === b.sensors.presence &&
+    a.sensors.presentRoomId === b.sensors.presentRoomId
+  );
+}
+
+/**
+ * AUD-011: Pure stable core-state projection.
+ * Preserves reference identity across pure 1Hz TICK_SIMULATION updates (where only
+ * simMinutes / ambientLux change and reconcileHumanCarState/withRecomputedSensors
+ * shallow-clone human/car/home), without altering reconcileHumanCarState or breaking ST-08.
+ */
+export function selectStableCoreState(
+  prevCore: DormOSCoreState | null,
+  nextState: DormOSState,
+): DormOSCoreState {
+  const sameHuman = prevCore !== null && isSameHumanState(prevCore.human, nextState.human);
+  const sameCar = prevCore !== null && isSameCarState(prevCore.car, nextState.car);
+  const sameHome = prevCore !== null && isSameHomeState(prevCore.home, nextState.home);
+  const sameEnv =
+    prevCore !== null && isSameCoreEnvironment(prevCore.environment, nextState.environment);
+
+  if (
+    prevCore !== null &&
+    sameHuman &&
+    sameCar &&
+    sameHome &&
+    sameEnv &&
+    prevCore.automation === nextState.automation
+  ) {
+    return prevCore;
+  }
+
+  return {
+    schemaVersion: nextState.schemaVersion,
+    human: sameHuman ? prevCore.human : nextState.human,
+    home: sameHome ? prevCore.home : nextState.home,
+    car: sameCar ? prevCore.car : nextState.car,
+    environment: sameEnv
+      ? prevCore.environment
+      : {
+          timeScale: nextState.environment.timeScale,
+          isClockRunning: nextState.environment.isClockRunning,
+          weather: nextState.environment.weather,
+          outdoorTemp: nextState.environment.outdoorTemp,
+          sensors: {
+            indoorTemp: nextState.environment.sensors.indoorTemp,
+            presence: nextState.environment.sensors.presence,
+            presentRoomId: nextState.environment.sensors.presentRoomId,
+          },
+        },
+    automation: nextState.automation,
+  };
+}
+
+export interface DormOSCoreContextValue {
+  state: DormOSCoreState;
   activePage: PageId;
-  setActivePage: (page: PageId) => void;
   selectedRoomId: RoomId;
-  setSelectedRoomId: (roomId: RoomId) => void;
   selectedDeviceId: string | null;
+  deviceFlash: DeviceFlashSignal | null;
+  tripDemoRunning: boolean;
+  storageStatus: StorageStatus;
+  recentEvents: readonly DormEvent[];
+  stateResetVersion: number;
+}
+
+export interface DormOSClockContextValue {
+  simMinutes: number;
+  ambientLux: number;
+  timeScale: 1 | 5 | 15;
+  isClockRunning: boolean;
+  isPageVisible: boolean;
+}
+
+export interface DormOSActionsContextValue {
+  setActivePage: (page: PageId) => void;
+  setSelectedRoomId: (roomId: RoomId) => void;
   setSelectedDeviceId: (deviceId: string | null) => void;
   focusDevice: (deviceId: string) => void;
-  deviceFlash: DeviceFlashSignal | null;
   updateDevice: (deviceId: string, patch: DeviceUpdatePatch) => void;
   activateScene: (sceneId: Exclude<HomeSceneId, 'none'>) => void;
   setHumanMode: (mode: ControlMode) => void;
@@ -1741,7 +1893,6 @@ export interface DormOSContextValue {
   startCarTrip: () => void;
   approachHomeInCar: () => void;
   completeCarReturn: () => void;
-  tripDemoRunning: boolean;
   startTripDemo: () => void;
   stopTripDemo: () => void;
   setAutomationEngineEnabled: (enabled: boolean) => void;
@@ -1755,15 +1906,20 @@ export interface DormOSContextValue {
   setTimeScale: (scale: 1 | 5 | 15) => void;
   setClockRunning: (running: boolean) => void;
   setWeather: (weather: WeatherKind) => void;
-  isPageVisible: boolean;
-  storageStatus: StorageStatus;
-  recentEvents: readonly DormEvent[];
   eventBus: DormEventBus;
-  stateResetVersion: number;
   resetState: () => void;
 }
 
-const DormOSContext = createContext<DormOSContextValue | null>(null);
+export interface DormOSContextValue
+  extends Omit<DormOSCoreContextValue, 'state'>,
+    DormOSActionsContextValue {
+  state: DormOSState;
+  isPageVisible: boolean;
+}
+
+const DormOSCoreContext = createContext<DormOSCoreContextValue | null>(null);
+const DormOSClockContext = createContext<DormOSClockContextValue | null>(null);
+const DormOSActionsContext = createContext<DormOSActionsContextValue | null>(null);
 
 export function DormOSProvider({ children }: { children: React.ReactNode }) {
   const eventBusRef = useRef<DormEventBus | null>(null);
@@ -2362,17 +2518,61 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
     setStateResetVersion((prev) => prev + 1);
   }, [dispatchAction, clearDeviceFlash, stopTripDemo]);
 
-  const value = useMemo<DormOSContextValue>(
+  const coreStateRef = useRef<DormOSCoreState | null>(null);
+  const coreState = useMemo(() => {
+    const nextCore = selectStableCoreState(coreStateRef.current, state);
+    coreStateRef.current = nextCore;
+    return nextCore;
+  }, [state]);
+
+  const coreValue = useMemo<DormOSCoreContextValue>(
     () => ({
-      state,
+      state: coreState,
       activePage,
-      setActivePage,
       selectedRoomId,
-      setSelectedRoomId,
       selectedDeviceId,
+      deviceFlash,
+      tripDemoRunning,
+      storageStatus,
+      recentEvents,
+      stateResetVersion,
+    }),
+    [
+      coreState,
+      activePage,
+      selectedRoomId,
+      selectedDeviceId,
+      deviceFlash,
+      tripDemoRunning,
+      storageStatus,
+      recentEvents,
+      stateResetVersion,
+    ],
+  );
+
+  const clockValue = useMemo<DormOSClockContextValue>(
+    () => ({
+      simMinutes: state.environment.simMinutes,
+      ambientLux: state.environment.sensors.ambientLux,
+      timeScale: state.environment.timeScale,
+      isClockRunning: state.environment.isClockRunning,
+      isPageVisible,
+    }),
+    [
+      state.environment.simMinutes,
+      state.environment.sensors.ambientLux,
+      state.environment.timeScale,
+      state.environment.isClockRunning,
+      isPageVisible,
+    ],
+  );
+
+  const actionsValue = useMemo<DormOSActionsContextValue>(
+    () => ({
+      setActivePage,
+      setSelectedRoomId,
       setSelectedDeviceId,
       focusDevice,
-      deviceFlash,
       updateDevice,
       activateScene,
       setHumanMode,
@@ -2389,7 +2589,6 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       startCarTrip,
       approachHomeInCar,
       completeCarReturn,
-      tripDemoRunning,
       startTripDemo,
       stopTripDemo,
       setAutomationEngineEnabled,
@@ -2403,21 +2602,12 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       setTimeScale,
       setClockRunning,
       setWeather,
-      isPageVisible,
-      storageStatus,
-      recentEvents,
       eventBus,
-      stateResetVersion,
       resetState,
     }),
     [
-      state,
-      activePage,
-      selectedRoomId,
       setSelectedRoomId,
-      selectedDeviceId,
       focusDevice,
-      deviceFlash,
       updateDevice,
       activateScene,
       setHumanMode,
@@ -2434,7 +2624,6 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       startCarTrip,
       approachHomeInCar,
       completeCarReturn,
-      tripDemoRunning,
       startTripDemo,
       stopTripDemo,
       setAutomationEngineEnabled,
@@ -2448,24 +2637,85 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       setTimeScale,
       setClockRunning,
       setWeather,
-      isPageVisible,
-      storageStatus,
-      recentEvents,
       eventBus,
-      stateResetVersion,
       resetState,
     ],
   );
 
   return (
-    <DormOSContext.Provider value={value}>{children}</DormOSContext.Provider>
+    <DormOSActionsContext.Provider value={actionsValue}>
+      <DormOSCoreContext.Provider value={coreValue}>
+        <DormOSClockContext.Provider value={clockValue}>
+          {children}
+        </DormOSClockContext.Provider>
+      </DormOSCoreContext.Provider>
+    </DormOSActionsContext.Provider>
   );
 }
 
-export function useDormOS(): DormOSContextValue {
-  const ctx = useContext(DormOSContext);
+export function useDormOSCore(): DormOSCoreContextValue {
+  const ctx = useContext(DormOSCoreContext);
   if (!ctx) {
-    throw new Error('useDormOS must be used within DormOSProvider');
+    throw new Error('useDormOSCore must be used within DormOSProvider');
   }
   return ctx;
+}
+
+export function useDormOSClock(): DormOSClockContextValue {
+  const ctx = useContext(DormOSClockContext);
+  if (!ctx) {
+    throw new Error('useDormOSClock must be used within DormOSProvider');
+  }
+  return ctx;
+}
+
+export function useDormOSActions(): DormOSActionsContextValue {
+  const ctx = useContext(DormOSActionsContext);
+  if (!ctx) {
+    throw new Error('useDormOSActions must be used within DormOSProvider');
+  }
+  return ctx;
+}
+
+export function useDormOS(): DormOSContextValue {
+  const core = useDormOSCore();
+  const clock = useDormOSClock();
+  const actions = useDormOSActions();
+
+  const state = useMemo<DormOSState>(
+    () => ({
+      schemaVersion: core.state.schemaVersion,
+      human: core.state.human,
+      home: core.state.home,
+      car: core.state.car,
+      automation: core.state.automation,
+      environment: {
+        ...core.state.environment,
+        simMinutes: clock.simMinutes,
+        timeScale: clock.timeScale,
+        isClockRunning: clock.isClockRunning,
+        sensors: {
+          ...core.state.environment.sensors,
+          ambientLux: clock.ambientLux,
+        },
+      },
+    }),
+    [
+      core.state,
+      clock.simMinutes,
+      clock.ambientLux,
+      clock.timeScale,
+      clock.isClockRunning,
+    ],
+  );
+
+  return useMemo<DormOSContextValue>(
+    () => ({
+      ...core,
+      ...actions,
+      state,
+      isPageVisible: clock.isPageVisible,
+    }),
+    [core, actions, state, clock.isPageVisible],
+  );
 }

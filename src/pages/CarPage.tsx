@@ -1,5 +1,5 @@
 import { ACTIVITY_META } from '../core/humanEngine';
-import { useDormOS } from '../core/store';
+import { useDormOSActions, useDormOSCore } from '../core/store';
 
 const LOCATION_LABELS = {
   home: '家中车位停放',
@@ -16,8 +16,8 @@ const SCENE_LABELS: Record<string, string> = {
 };
 
 export function CarPage() {
+  const { state, tripDemoRunning } = useDormOSCore();
   const {
-    state,
     toggleCarLock,
     toggleCarCharging,
     updateCarCabinAc,
@@ -26,11 +26,10 @@ export function CarPage() {
     startCarTrip,
     approachHomeInCar,
     completeCarReturn,
-    tripDemoRunning,
     startTripDemo,
     stopTripDemo,
     setActivePage,
-  } = useDormOS();
+  } = useDormOSActions();
 
   const { car, human, home, environment } = state;
 
