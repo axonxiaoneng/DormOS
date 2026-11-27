@@ -53,6 +53,7 @@ import {
   isTickOnlyStateChange,
   loadPersistedState,
   PERSIST_TICK_THROTTLE_MS,
+  readPersistedState,
   reconcileHumanCarState,
   savePersistedState,
   STORAGE_KEY,
@@ -450,6 +451,40 @@ runTest('ST-10', 'recovered storageStatus transitions: self-heal preserves recov
   // 4. Subsequent normal write fails -> surfaces failure
   assert.equal(resolveNextStorageStatus('recovered', 'quota_exceeded', false), 'quota_exceeded');
   assert.equal(resolveNextStorageStatus('ready', 'unavailable', false), 'unavailable');
+});
+
+runTest('ST-11', 'AUD-005 StrictMode: readPersistedState is pure/idempotent across double render & mount cleanup self-heals cleanly', () => {
+  const store = installMockStorage({ [STORAGE_KEY]: '{broken_json_strictmode' });
+
+  // Simulate React <StrictMode> double-invocation during render: MUST NOT delete key & MUST return 'recovered' both times
+  const render1 = readPersistedState();
+  const render2 = readPersistedState();
+  assert.deepEqual(render1, { state: null, status: 'recovered' });
+  assert.deepEqual(render2, { state: null, status: 'recovered' });
+  assert.equal(store.get(STORAGE_KEY), '{broken_json_strictmode');
+
+  // Simulate mount effect cleanup + immediate self-heal writeback
+  assert.equal(clearPersistedState(), 'ready');
+  assert.equal(store.has(STORAGE_KEY), false);
+
+  const healed = createInitialState();
+  const saveStatus = savePersistedState(healed);
+  assert.equal(saveStatus, 'ready');
+  assert.equal(resolveNextStorageStatus(render2.status, saveStatus, true), 'recovered');
+
+  // Passive background charge tick preserves 'recovered' until an actual user/business edit persists
+  const chargeTickState = dormOSReducer(healed, { type: 'CAR_CHARGE_TICK' });
+  assert.equal(isTickOnlyStateChange(healed, chargeTickState), true);
+  assert.equal(resolveNextStorageStatus('recovered', savePersistedState(chargeTickState), true), 'recovered');
+
+  // Persisted value is now valid JSON and subsequent read is 'ready'
+  const afterReload = readPersistedState();
+  assert.equal(afterReload.status, 'ready');
+  assert.ok(afterReload.state);
+  assert.equal(afterReload.state.schemaVersion, 1);
+
+  // Subsequent normal user write transitions 'recovered' -> 'ready'
+  assert.equal(resolveNextStorageStatus('recovered', 'ready', false), 'ready');
 });
 
 // =========================================================================

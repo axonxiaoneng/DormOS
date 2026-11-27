@@ -61,8 +61,8 @@ import {
 import {
   clearPersistedState,
   isTickOnlyStateChange,
-  loadPersistedState,
   PERSIST_TICK_THROTTLE_MS,
+  readPersistedState,
   reconcileHumanCarState,
   savePersistedState,
   type StorageStatus,
@@ -1772,7 +1772,8 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
   }
   const eventBus = eventBusRef.current;
 
-  const initialLoad = useMemo(() => loadPersistedState(), []);
+  // Pure, side-effect-free initial read so React <StrictMode> double-render preserves 'recovered' status (AUD-005)
+  const initialLoad = useMemo(() => readPersistedState(), []);
   const initialHydrated = useMemo(
     () => initialLoad.state ?? createInitialState(),
     [initialLoad],
@@ -2015,8 +2016,11 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
     }
     prevPersistedStateRef.current = state;
 
-    // Initial mount: heal/write immediately (preserving 'recovered' badge on first load)
+    // Initial mount: clean corrupted key outside render, then heal/write immediately (preserving 'recovered' badge)
     if (prev === null) {
+      if (initialLoad.status === 'recovered') {
+        clearPersistedState();
+      }
       commitPersistNow(state, {
         preserveRecovered: initialLoad.status === 'recovered',
       });
@@ -2031,10 +2035,11 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
     }
 
     // Periodic clock/charge tick: coalesce writes to <= 1 per PERSIST_TICK_THROTTLE_MS (5s)
+    // Preserve 'recovered' badge across passive background ticks until a real user/business change writes
     persistDirtyRef.current = true;
     const elapsed = Date.now() - lastSavedAtRef.current;
     if (elapsed >= PERSIST_TICK_THROTTLE_MS) {
-      commitPersistNow(state);
+      commitPersistNow(state, { preserveRecovered: true });
       return;
     }
 
@@ -2042,7 +2047,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       persistTimerRef.current = window.setTimeout(() => {
         persistTimerRef.current = null;
         if (persistDirtyRef.current) {
-          commitPersistNow(stateRef.current);
+          commitPersistNow(stateRef.current, { preserveRecovered: true });
         }
       }, PERSIST_TICK_THROTTLE_MS - elapsed);
     }
@@ -2059,7 +2064,10 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
         persistTimerRef.current = null;
       }
       if (persistDirtyRef.current) {
-        commitPersistNow(stateRef.current, { skipStateUpdate });
+        commitPersistNow(stateRef.current, {
+          preserveRecovered: true,
+          skipStateUpdate,
+        });
       }
     };
     const handleWindowFlush = () => flushIfDirty(false);

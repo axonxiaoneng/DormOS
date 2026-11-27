@@ -734,7 +734,12 @@ function safeRemoveCorruptedKey(storage: Storage): void {
   }
 }
 
-export function loadPersistedState(): LoadStateResult {
+/**
+ * Pure, side-effect-free persistence reader (AUD-005 StrictMode fix):
+ * - Safe to invoke repeatedly during React <StrictMode> render/useMemo without deleting keys.
+ * - Corrupted-key cleanup & self-heal writeback happen strictly inside mount effects.
+ */
+export function readPersistedState(): LoadStateResult {
   // Phase 1: Access storage & read raw string (SecurityError / disabled storage -> 'unavailable')
   const storage = getSafeLocalStorage();
   if (!storage) {
@@ -752,18 +757,27 @@ export function loadPersistedState(): LoadStateResult {
     return { state: null, status: 'ready' };
   }
 
-  // Phase 2: Parse, validate schema/enums, and hydrate (corruption -> remove key & 'recovered')
+  // Phase 2: Parse, validate schema/enums, and hydrate without mutating localStorage during render
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isValidDormOSState(parsed)) {
-      safeRemoveCorruptedKey(storage);
       return { state: null, status: 'recovered' };
     }
     return { state: hydrateWithDefaults(parsed), status: 'ready' };
   } catch {
-    safeRemoveCorruptedKey(storage);
     return { state: null, status: 'recovered' };
   }
+}
+
+export function loadPersistedState(): LoadStateResult {
+  const result = readPersistedState();
+  if (result.status === 'recovered') {
+    const storage = getSafeLocalStorage();
+    if (storage) {
+      safeRemoveCorruptedKey(storage);
+    }
+  }
+  return result;
 }
 
 export function savePersistedState(state: DormOSState): StorageStatus {
