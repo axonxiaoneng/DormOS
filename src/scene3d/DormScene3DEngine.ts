@@ -1,5 +1,6 @@
 import {
   BufferGeometry,
+  InstancedMesh,
   Light,
   Material,
   Mesh,
@@ -25,7 +26,13 @@ import {
   registerWebGLContextRelease,
   subscribeWebGLContextCount,
 } from '../core/renderModeContext';
-import type { RoomId, SmartDevice, WeatherKind } from '../types/dormos';
+import type {
+  CarState,
+  HumanState,
+  RoomId,
+  SmartDevice,
+  WeatherKind,
+} from '../types/dormos';
 import {
   buildProceduralApartment,
   type ProceduralApartmentRig,
@@ -34,6 +41,10 @@ import {
   buildProceduralDevices,
   type ProceduralDevicesRig,
 } from './builders/devicesBuilder';
+import {
+  buildProceduralEntities,
+  type ProceduralEntitiesRig,
+} from './builders/entitiesBuilder';
 import {
   Scene3DInputController,
   type PickedTarget,
@@ -51,6 +62,8 @@ export interface ClockBridgeSnapshot {
 
 export interface CoreVisualSnapshot {
   devices: Record<string, SmartDevice>;
+  human: HumanState;
+  car: CarState;
   weather: WeatherKind;
   presence: boolean;
   selectedRoomId: RoomId;
@@ -126,6 +139,9 @@ export function disposeObjectTree(
       obj.dispose();
       lights += 1;
     }
+    if (obj instanceof InstancedMesh) {
+      obj.dispose();
+    }
 
     const mesh = obj as Mesh;
     const geo = mesh.geometry as BufferGeometry | undefined;
@@ -167,9 +183,9 @@ function prefersReducedMotion(): boolean {
  * - Explicit WebGLRenderer lifecycle, ResizeObserver, DPR capping (<= 2), rAF governance
  * - Cross-page keep-alive (`setActive`) & unified page visibility pause (`DormOSClockContext.isPageVisible` -> 0 rAF/s)
  * - `webglcontextlost` / `webglcontextrestored` & StrictMode-safe idempotent `dispose()`
- * - M6.2 procedural 12x13 Frutiger Aero apartment, 10 interactive devices, day/night +
- *   3-weather dynamic lighting, and priority Raycasting (`device > vehicle > room`,
- *   with `vehicle` layer intentionally reserved as `[]` for M6.3 `entitiesBuilder.ts`)
+ * - M6.2/M6.3 procedural 12x13 Frutiger Aero apartment, 10 interactive devices,
+ *   3D virtual human & DormEV with AUD-007 visibility closure, day/night + 3-weather
+ *   dynamic lighting, and priority Raycasting (`device > vehicle > room`)
  */
 export class DormScene3DEngine {
   private readonly container: HTMLElement;
@@ -182,6 +198,7 @@ export class DormScene3DEngine {
   private camera: PerspectiveCamera | null = null;
   private apartmentRig: ProceduralApartmentRig | null = null;
   private devicesRig: ProceduralDevicesRig | null = null;
+  private entitiesRig: ProceduralEntitiesRig | null = null;
   private inputController: Scene3DInputController | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
@@ -202,6 +219,7 @@ export class DormScene3DEngine {
   private coreVisuals: CoreVisualSnapshot;
   private hoveredRoomId: RoomId | null = null;
   private hoveredDeviceId: string | null = null;
+  private hoveredVehicle = false;
 
   // Camera pose interpolation state
   private currentTarget = new Vector3(6, 0.6, 6.5);
@@ -286,13 +304,15 @@ export class DormScene3DEngine {
         180,
       );
 
-      // Build M6.2 procedural apartment & 10 interactive smart devices
+      // Build M6.2/M6.3 procedural apartment, 10 interactive smart devices, and 3D human/EV entities
       this.apartmentRig = buildProceduralApartment();
       this.devicesRig = buildProceduralDevices();
+      this.entitiesRig = buildProceduralEntities();
       this.scene.add(this.apartmentRig.root);
       this.scene.add(this.devicesRig.root);
+      this.scene.add(this.entitiesRig.root);
 
-      this.applyVisualState();
+      this.applyVisualState(true);
       this.snapCameraToState(initialCameraState);
       this.lastTransitionId = initialCameraState.transitionId;
       this.resize();
@@ -329,7 +349,7 @@ export class DormScene3DEngine {
       getCamera: () => this.camera,
       getPickLayers: () => ({
         devices: this.devicesRig?.devicePickMeshes ?? [],
-        vehicles: [],
+        vehicles: this.entitiesRig?.getVehiclePickMeshes() ?? [],
         rooms: this.apartmentRig?.roomPickMeshes ?? [],
       }),
       getZoomState: () => {
@@ -402,21 +422,31 @@ export class DormScene3DEngine {
 
   private handleHoverChange(target: PickedTarget): void {
     const nextDevice = target?.kind === 'device' ? target.deviceId : null;
-    const nextRoom = target?.kind === 'room' ? target.roomId : null;
+    const nextVehicle = target?.kind === 'vehicle';
+    const nextRoom =
+      target?.kind === 'room'
+        ? target.roomId
+        : nextVehicle
+          ? 'garage'
+          : null;
     if (
       nextDevice === this.hoveredDeviceId &&
+      nextVehicle === this.hoveredVehicle &&
       nextRoom === this.hoveredRoomId
     ) {
       return;
     }
     this.hoveredDeviceId = nextDevice;
+    this.hoveredVehicle = nextVehicle;
     this.hoveredRoomId = nextRoom;
     if (this.canvas) {
       this.canvas.dataset.hoveredTarget = nextDevice
         ? `device:${nextDevice}`
-        : nextRoom
-          ? `room:${nextRoom}`
-          : 'none';
+        : nextVehicle
+          ? 'vehicle:garage'
+          : nextRoom
+            ? `room:${nextRoom}`
+            : 'none';
     }
     this.applyVisualState();
   }
@@ -480,7 +510,7 @@ export class DormScene3DEngine {
     this.applyVisualState();
   }
 
-  private applyVisualState(): void {
+  private applyVisualState(immediateEntities = false): void {
     this.apartmentRig?.updateSelection(
       this.coreVisuals.selectedRoomId,
       this.hoveredRoomId,
@@ -491,9 +521,23 @@ export class DormScene3DEngine {
       this.coreVisuals.selectedDeviceId,
       this.hoveredDeviceId,
     );
+    this.entitiesRig?.setVehicleHovered(this.hoveredVehicle);
+    this.entitiesRig?.syncEntities(
+      this.coreVisuals.human,
+      this.coreVisuals.car,
+      {
+        immediate:
+          immediateEntities || !this.isHomeActive || prefersReducedMotion(),
+      },
+    );
     if (this.canvas && this.devicesRig) {
       this.canvas.dataset.deviceVisuals = JSON.stringify(
         this.devicesRig.getVisualTelemetry(),
+      );
+    }
+    if (this.canvas && this.entitiesRig) {
+      this.canvas.dataset.entityState = JSON.stringify(
+        this.entitiesRig.getEntityTelemetry(),
       );
     }
   }
@@ -699,6 +743,7 @@ export class DormScene3DEngine {
         weather,
       );
     }
+    this.entitiesRig?.updateFrame(dtSeconds, this.elapsedSeconds);
 
     this.renderer.render(this.scene, this.camera);
 
@@ -717,6 +762,11 @@ export class DormScene3DEngine {
         this.canvas.dataset.sunElevation = String(envState.sunElevationDeg);
         this.canvas.dataset.skyTint = envState.skyTintHex;
         this.canvas.dataset.weather = envState.weather;
+      }
+      if (this.entitiesRig) {
+        this.canvas.dataset.entityState = JSON.stringify(
+          this.entitiesRig.getEntityTelemetry(),
+        );
       }
     }
   }
@@ -789,6 +839,10 @@ export class DormScene3DEngine {
     if (this.devicesRig) {
       this.devicesRig.disposeResources(seenMaterials, seenTextures);
       this.devicesRig = null;
+    }
+    if (this.entitiesRig) {
+      this.entitiesRig.disposeResources(seenMaterials, seenTextures);
+      this.entitiesRig = null;
     }
     this.apartmentRig = null;
     this.camera = null;

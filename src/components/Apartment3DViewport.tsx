@@ -96,6 +96,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
 
   const currentCoreVisuals: CoreVisualSnapshot = {
     devices: state.home.devices,
+    human: state.human,
+    car: state.car,
     weather: state.environment.weather,
     presence: state.environment.sensors.presence,
     selectedRoomId,
@@ -124,6 +126,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     latestCameraRef.current = cameraState;
     latestCoreVisualsRef.current = {
       devices: state.home.devices,
+      human: state.human,
+      car: state.car,
       weather: state.environment.weather,
       presence: state.environment.sensors.presence,
       selectedRoomId,
@@ -146,6 +150,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   }, [
     cameraState,
     state.home.devices,
+    state.human,
+    state.car,
     state.environment.weather,
     state.environment.sensors.presence,
     selectedRoomId,
@@ -231,6 +237,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   useEffect(() => {
     engineRef.current?.syncCoreVisuals({
       devices: state.home.devices,
+      human: state.human,
+      car: state.car,
       weather: state.environment.weather,
       presence: state.environment.sensors.presence,
       selectedRoomId,
@@ -238,6 +246,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     });
   }, [
     state.home.devices,
+    state.human,
+    state.car,
     state.environment.weather,
     state.environment.sensors.presence,
     selectedRoomId,

@@ -104,6 +104,11 @@ import {
   buildProceduralDevices,
 } from '../src/scene3d/builders/devicesBuilder';
 import {
+  buildProceduralEntities,
+  planHumanWaypoints,
+  resolveHumanPoseTarget,
+} from '../src/scene3d/builders/entitiesBuilder';
+import {
   boxPart,
   mergeColoredGeometries,
 } from '../src/scene3d/builders/geometryUtils';
@@ -3435,6 +3440,45 @@ runTest('S6-05', 'M6.1 (AUD-007 2D & shared contract): Human/Car visibility stay
   assert.equal(vReturned.showHumanInCar, false);
   assert.equal(vReturned.showCarAtBay, true);
   assert.equal(vReturned.showAwayStatusBadge, false);
+
+  // 6. M6.3 3D Entity Rig AUD-007 end-to-end mapping parity across all 5 states
+  const rig3d = buildProceduralEntities();
+  rig3d.syncEntities(sHome.human, sHome.car, { immediate: true });
+  let tel3d = rig3d.getEntityTelemetry();
+  assert.equal(tel3d.human.standingVisible, true);
+  assert.equal(tel3d.human.inCarVisible, false);
+  assert.equal(tel3d.car.visible, true);
+  assert.equal(tel3d.car.pickable, true);
+
+  rig3d.syncEntities(sBoarded.human, sBoarded.car, { immediate: true });
+  tel3d = rig3d.getEntityTelemetry();
+  assert.equal(tel3d.human.standingVisible, false);
+  assert.equal(tel3d.human.inCarVisible, true);
+  assert.equal(tel3d.car.visible, true);
+  assert.equal(tel3d.car.pickable, true);
+
+  rig3d.syncEntities(sAway.human, sAway.car, { immediate: true });
+  tel3d = rig3d.getEntityTelemetry();
+  assert.equal(tel3d.human.standingVisible, false);
+  assert.equal(tel3d.human.inCarVisible, false);
+  assert.equal(tel3d.car.visible, false);
+  assert.equal(tel3d.car.pickable, false);
+
+  rig3d.syncEntities(sApproaching.human, sApproaching.car, { immediate: true });
+  tel3d = rig3d.getEntityTelemetry();
+  assert.equal(tel3d.human.standingVisible, false);
+  assert.equal(tel3d.human.inCarVisible, true);
+  assert.equal(tel3d.car.visible, true);
+  assert.equal(tel3d.car.animPhase, 'approaching');
+  assert.equal(tel3d.car.pickable, true);
+
+  rig3d.syncEntities(sReturned.human, sReturned.car, { immediate: true });
+  tel3d = rig3d.getEntityTelemetry();
+  assert.equal(tel3d.human.standingVisible, true);
+  assert.equal(tel3d.human.inCarVisible, false);
+  assert.equal(tel3d.car.visible, true);
+  assert.equal(tel3d.car.animPhase, 'parked');
+  assert.equal(tel3d.car.pickable, true);
 });
 
 // =========================================================================
@@ -4275,6 +4319,8 @@ runTest('M62-07', 'A-03 & R-05: DormScene3DEngine init-failure cleanup leaves 0 
     initialCameraState: overviewCam,
     initialCoreVisuals: {
       devices: initial.home.devices,
+      human: initial.human,
+      car: initial.car,
       weather: initial.environment.weather,
       presence: initial.environment.sensors.presence,
       selectedRoomId: 'living',
@@ -4306,6 +4352,230 @@ runTest('M62-07', 'A-03 & R-05: DormScene3DEngine init-failure cleanup leaves 0 
   assert.equal(engine.getCanvas(), null);
   assert.equal(appended.length, 0);
   assert.equal(getActiveWebGLContextCount(), ctxCountBefore);
+});
+
+// =========================================================================
+// 12. M6.3 Procedural 3D Human, DormEV, Waypoint Routing & AUD-007 Tests
+// =========================================================================
+
+runTest('M63-01', 'M6.3: 25-pair doorway waypoint planner routes through real openings with zero interior wall crossings & 7 activity poses', () => {
+  const rooms: RoomId[] = ['living', 'bedroom', 'study', 'entryway', 'garage'];
+  // Helper: segment-segment intersection test against interior walls:
+  // Wall 1 (bedroom/entryway partition): z=5.0, x in [0, 3.6]
+  // Wall 2 (living AC wall): z=5.0, x in [5.5, 9.2]
+  // Wall 3 (bedroom/study frosted glass): x=6.0, z in [0.15, 4.85]
+  const segIntersectsHorizontalWall = (
+    ax: number, az: number, bx: number, bz: number,
+    wallZ: number, wallX0: number, wallX1: number,
+  ): boolean => {
+    if ((az < wallZ && bz < wallZ) || (az > wallZ && bz > wallZ)) return false;
+    if (Math.abs(bz - az) < 1e-6) return false;
+    const t = (wallZ - az) / (bz - az);
+    if (t < 0 || t > 1) return false;
+    const ix = ax + (bx - ax) * t;
+    return ix > wallX0 + 0.05 && ix < wallX1 - 0.05;
+  };
+  const segIntersectsVerticalWall = (
+    ax: number, az: number, bx: number, bz: number,
+    wallX: number, wallZ0: number, wallZ1: number,
+  ): boolean => {
+    if ((ax < wallX && bx < wallX) || (ax > wallX && bx > wallX)) return false;
+    if (Math.abs(bx - ax) < 1e-6) return false;
+    const t = (wallX - ax) / (bx - ax);
+    if (t < 0 || t > 1) return false;
+    const iz = az + (bz - az) * t;
+    return iz > wallZ0 + 0.05 && iz < wallZ1 - 0.05;
+  };
+
+  const roomPoints: Record<RoomId, { x: number; z: number }> = {
+    living: { x: 6.75, z: 8.35 },
+    bedroom: { x: 3.1, z: 4.15 },
+    study: { x: 9.1, z: 3.95 },
+    entryway: { x: 2.05, z: 7.25 },
+    garage: { x: 5.55, z: 11.05 },
+  };
+
+  for (const from of rooms) {
+    for (const to of rooms) {
+      const wps = planHumanWaypoints(from, to, roomPoints[to]);
+      assert.ok(wps.length >= 1);
+      let prev = roomPoints[from];
+      for (const wp of wps) {
+        assert.equal(
+          segIntersectsHorizontalWall(prev.x, prev.z, wp.x, wp.z, 5.0, 0, 3.6),
+          false,
+          `Path ${from}->${to} clipped bedroom partition`,
+        );
+        assert.equal(
+          segIntersectsHorizontalWall(prev.x, prev.z, wp.x, wp.z, 5.0, 5.5, 9.2),
+          false,
+          `Path ${from}->${to} clipped living AC wall`,
+        );
+        assert.equal(
+          segIntersectsVerticalWall(prev.x, prev.z, wp.x, wp.z, 6.0, 0.15, 4.85),
+          false,
+          `Path ${from}->${to} clipped bedroom/study glass wall`,
+        );
+        prev = wp;
+      }
+    }
+  }
+
+  // Verify all 7 activity poses resolve cleanly
+  const visHome = resolveEntityVisibility(
+    { location: 'living', inCar: false, activity: 'idle' },
+    { location: 'home', tripStatus: 'parked' },
+  );
+  assert.equal(resolveHumanPoseTarget({ location: 'living', activity: 'idle', inCar: false }, visHome).poseKind, 'standing');
+  assert.equal(resolveHumanPoseTarget({ location: 'living', activity: 'walking', inCar: false }, visHome).poseKind, 'standing');
+  assert.equal(resolveHumanPoseTarget({ location: 'study', activity: 'studying', inCar: false }, visHome).poseKind, 'sitting_study');
+  assert.equal(resolveHumanPoseTarget({ location: 'bedroom', activity: 'resting', inCar: false }, visHome).poseKind, 'lying_bed');
+  assert.equal(resolveHumanPoseTarget({ location: 'entryway', activity: 'leaving', inCar: false }, visHome).poseKind, 'standing');
+
+  const visInCar = resolveEntityVisibility(
+    { location: 'garage', inCar: true, activity: 'returning' },
+    { location: 'approaching', tripStatus: 'returning' },
+  );
+  assert.equal(resolveHumanPoseTarget({ location: 'garage', activity: 'returning', inCar: true }, visInCar).poseKind, 'in_car');
+
+  const visAway = resolveEntityVisibility(
+    { location: 'outside', inCar: true, activity: 'driving' },
+    { location: 'away', tripStatus: 'driving_out' },
+  );
+  assert.equal(resolveHumanPoseTarget({ location: 'outside', activity: 'driving', inCar: true }, visAway).poseKind, 'hidden');
+});
+
+runTest('M63-02', 'M6.3: DormEV drive-out animation settles to AUD-007 away_hidden, approach docks cleanly, & charging/cabinAC/lock states sync', () => {
+  const rig = buildProceduralEntities();
+  let state = createInitialState();
+
+  // 1. Initial parked state at home
+  rig.syncEntities(state.human, state.car, { immediate: true });
+  let tel = rig.getEntityTelemetry();
+  assert.equal(tel.car.visible, true);
+  assert.equal(tel.car.animPhase, 'parked');
+  assert.equal(tel.car.pickable, true);
+  assert.equal(tel.car.chargingFlowVisible, state.car.charging);
+
+  // Toggle charging ON & cabin AC ON & unlock -> verify 3D indicators
+  state = dormOSReducer(state, { type: 'CAR_SET_CHARGING', charging: true });
+  state = dormOSReducer(state, { type: 'CAR_TOGGLE_CABIN_AC' });
+  state = dormOSReducer(state, { type: 'CAR_TOGGLE_LOCK' });
+  rig.syncEntities(state.human, state.car);
+  rig.updateFrame(0.05, 0.5);
+  tel = rig.getEntityTelemetry();
+  assert.equal(tel.car.chargingFlowVisible, true);
+  assert.equal(tel.car.cabinAirflowVisible, state.car.cabinAcOn);
+  assert.equal(tel.car.headlightEmissiveHex, '#fef08a');
+
+  // 2. Smooth animated departure (home -> away): starts 'departing', hides cleanly after driving out
+  const departed = dormOSReducer(state, { type: 'MANUAL_LEAVE_HOME' });
+  rig.syncEntities(departed.human, departed.car);
+  tel = rig.getEntityTelemetry();
+  assert.equal(tel.human.standingVisible, false);
+  assert.equal(tel.car.animPhase, 'departing');
+  assert.equal(tel.car.chargingFlowVisible, false);
+  assert.equal(tel.car.pickable, false, 'Departing/away vehicle must not remain pickable once contract says away');
+
+  // Step 1.0s of frames -> must complete drive-out and set evRoot.visible = false
+  for (let i = 0; i < 20; i += 1) {
+    rig.updateFrame(0.05, 1 + i * 0.05);
+  }
+  tel = rig.getEntityTelemetry();
+  assert.equal(tel.car.animPhase, 'away_hidden');
+  assert.equal(tel.car.visible, false);
+  assert.equal(tel.car.pickable, false);
+
+  // 3. Approach home -> car glides in with seated occupant visible
+  const approaching = dormOSReducer(departed, { type: 'CAR_APPROACH_HOME' });
+  rig.syncEntities(approaching.human, approaching.car);
+  for (let i = 0; i < 25; i += 1) {
+    rig.updateFrame(0.05, 2 + i * 0.05);
+  }
+  tel = rig.getEntityTelemetry();
+  assert.equal(tel.car.visible, true);
+  assert.equal(tel.car.animPhase, 'approaching');
+  assert.equal(tel.human.inCarVisible, true);
+  assert.equal(tel.human.standingVisible, false);
+  assert.equal(tel.car.pickable, true);
+
+  // 4. Complete return -> car docks at bay, human spawns beside driver door (x<=6.0, S6-LOG-15 no hood clip) & walks to living room
+  const returned = dormOSReducer(approaching, { type: 'CAR_COMPLETE_RETURN' });
+  rig.syncEntities(returned.human, returned.car);
+  const rightAfterStepOut = rig.getEntityTelemetry();
+  assert.equal(rightAfterStepOut.human.standingVisible, true);
+  assert.ok(
+    rightAfterStepOut.human.worldX <= 6.0,
+    `Step-out X must clear EV body (<=6.0), got ${rightAfterStepOut.human.worldX}`,
+  );
+  for (let i = 0; i < 60; i += 1) {
+    rig.updateFrame(0.05, 4 + i * 0.05);
+  }
+  tel = rig.getEntityTelemetry();
+  assert.equal(tel.car.animPhase, 'parked');
+  assert.equal(tel.car.worldX, 8.1);
+  assert.equal(tel.human.standingVisible, true);
+  assert.equal(tel.human.inCarVisible, false);
+  assert.equal(tel.human.remainingWaypoints, 0);
+  // S6-LOG-16: setVehicleHovered toggles cleanly without throwing
+  rig.setVehicleHovered(true);
+  rig.setVehicleHovered(false);
+});
+
+runTest('M63-03', 'M6.3: entitiesBuilder resource disposal deduplicates shared geometries/materials strictly once with zero warnings', () => {
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(' '));
+  let entRig: ReturnType<typeof buildProceduralEntities>;
+  try {
+    entRig = buildProceduralEntities();
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.deepEqual(
+    warnings.filter((w) => w.includes('value of undefined')),
+    [],
+  );
+
+  const scene = new Scene();
+  scene.add(entRig.root);
+  const geoCounts = new Map<BufferGeometry, number>();
+  const matCounts = new Map<Material, number>();
+  scene.traverse((obj) => {
+    const mesh = obj as Mesh;
+    const geo = mesh.geometry as BufferGeometry | undefined;
+    if (geo && !geoCounts.has(geo)) {
+      geoCounts.set(geo, 0);
+      const orig = geo.dispose.bind(geo);
+      geo.dispose = () => {
+        geoCounts.set(geo, (geoCounts.get(geo) ?? 0) + 1);
+        orig();
+      };
+    }
+    const matRaw = (mesh as { material?: Material | Material[] }).material;
+    const mats = Array.isArray(matRaw) ? matRaw : matRaw ? [matRaw] : [];
+    for (const m of mats) {
+      if (!matCounts.has(m)) {
+        matCounts.set(m, 0);
+        const orig = m.dispose.bind(m);
+        m.dispose = () => {
+          matCounts.set(m, (matCounts.get(m) ?? 0) + 1);
+          orig();
+        };
+      }
+    }
+  });
+
+  const seenGeos = new Set<BufferGeometry>();
+  const seenMats = new Set<Material>();
+  const seenTexs = new Set<Texture>();
+  disposeObjectTree(scene, seenGeos, seenMats, seenTexs);
+  entRig.disposeResources(seenMats, seenTexs);
+
+  assert.ok(geoCounts.size >= 10);
+  assert.ok(matCounts.size >= 10);
+  for (const [, c] of geoCounts) assert.equal(c, 1);
+  for (const [, c] of matCounts) assert.equal(c, 1);
 });
 
 // =========================================================================
