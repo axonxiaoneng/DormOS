@@ -4,6 +4,7 @@ import {
   CylinderGeometry,
   DoubleSide,
   Group,
+  Material,
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
@@ -13,6 +14,7 @@ import {
   RingGeometry,
   SRGBColorSpace,
   SphereGeometry,
+  Texture,
   Vector3,
 } from 'three';
 import type {
@@ -36,6 +38,65 @@ export interface DevicePickMeta {
   worldCenter: Vector3;
 }
 
+export interface DeviceVisualTelemetry {
+  lights: Record<
+    string,
+    {
+      on: boolean;
+      bulbEmissiveHex: string;
+      bulbEmissiveIntensity: number;
+      pointLightIntensity: number;
+      poolVisible: boolean;
+      poolScale: number;
+    }
+  >;
+  acs: Record<
+    string,
+    {
+      on: boolean;
+      mode: AirConditionerDevice['mode'];
+      airflowVisible: boolean;
+      ledColorHex: string;
+      bodyEmissiveHex: string;
+    }
+  >;
+  curtains: Record<
+    string,
+    {
+      openRatio: number;
+      panelAScale: number;
+      panelBScale: number;
+    }
+  >;
+  tv_living: {
+    on: boolean;
+    playing: boolean;
+    channelKey: 'sky' | 'ocean' | 'city' | 'off';
+    hasMap: boolean;
+    emissiveIntensity: number;
+    materialVersion: number;
+  };
+  plug_study: {
+    on: boolean;
+    powerWatts: number;
+    emissiveHex: string;
+    emissiveIntensity: number;
+    monitorHasMap: boolean;
+    monitorEmissiveIntensity: number;
+    monitorMaterialVersion: number;
+  };
+  presence: {
+    active: boolean;
+    ringVisible: boolean;
+    coreColorHex: string;
+  };
+  highlight: {
+    deviceId: string | null;
+    visible: boolean;
+    selected: boolean;
+  };
+}
+
 export interface ProceduralDevicesRig {
   root: Group;
   devicePickMeshes: Object3D[];
@@ -51,7 +112,11 @@ export interface ProceduralDevicesRig {
     daylightFactor: number,
     weather: WeatherKind,
   ) => void;
-  disposeTextures: () => void;
+  getVisualTelemetry: () => DeviceVisualTelemetry;
+  disposeResources: (
+    seenMaterials?: Set<Material>,
+    seenTextures?: Set<Texture>,
+  ) => void;
 }
 
 interface LightRig {
@@ -443,7 +508,7 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
 
     const poolMat = new MeshBasicMaterial({
       color: 0xfff6d6,
-      map: glowTexture ?? undefined,
+      map: glowTexture,
       transparent: true,
       opacity: 0.45,
       depthWrite: false,
@@ -717,9 +782,9 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
 
   const tvScreenMat = new MeshStandardMaterial({
     color: 0xffffff,
-    map: tvTextures.sky ?? undefined,
+    map: tvTextures.sky,
     emissive: 0xffffff,
-    emissiveMap: tvTextures.sky ?? undefined,
+    emissiveMap: tvTextures.sky,
     emissiveIntensity: 0.85,
     roughness: 0.14,
     metalness: 0.05,
@@ -761,9 +826,9 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
 
   const studyMonitorMat = new MeshStandardMaterial({
     color: 0xffffff,
-    map: tvTextures.sky ?? undefined,
+    map: tvTextures.sky,
     emissive: 0x7dd3fc,
-    emissiveMap: tvTextures.sky ?? undefined,
+    emissiveMap: tvTextures.sky,
     emissiveIntensity: 0.65,
     roughness: 0.16,
     metalness: 0.08,
@@ -822,10 +887,15 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
   highlightRing.name = 'device_highlight_ring';
   root.add(highlightRing);
 
-  // Cached runtime state for frame animation
+  // Cached runtime state for frame animation & A-05a map-define change tracking
   let presenceActive = true;
   let plugPowerWatts = 42;
   let plugOn = true;
+  let currentTvOn = true;
+  let currentTvPlaying = true;
+  let currentTvChannelKey: 'sky' | 'ocean' | 'city' | 'off' = 'sky';
+  let tvHadMap = tvScreenMat.map !== null;
+  let monitorHadMap = studyMonitorMat.map !== null;
   let activeHighlightId: string | null = null;
   let activeHighlightIsSelected = false;
 
@@ -938,21 +1008,29 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
     // 4. Sync Smart TV (3 procedural CanvasTexture channels + play/pause/off)
     const tv = devices.tv_living as SmartTvDevice | undefined;
     if (tv && tv.kind === 'tv') {
+      currentTvOn = tv.on;
+      currentTvPlaying = tv.on && tv.playing;
       if (!tv.on) {
+        currentTvChannelKey = 'off';
         tvScreenMat.map = null;
         tvScreenMat.emissiveMap = null;
         tvScreenMat.color.setHex(0x1e293b);
         tvScreenMat.emissive.setHex(0x000000);
         tvScreenMat.emissiveIntensity = 0;
-        tvScreenMat.needsUpdate = true;
       } else {
         const chKey = resolveTvChannelKey(tv.channel);
+        currentTvChannelKey = chKey;
         const tex = tvTextures[chKey];
         tvScreenMat.map = tex;
         tvScreenMat.emissiveMap = tex;
         tvScreenMat.color.setHex(tv.playing ? 0xffffff : 0x94a3b8);
         tvScreenMat.emissive.setHex(tv.playing ? 0xffffff : 0x38bdf8);
         tvScreenMat.emissiveIntensity = tv.playing ? 0.92 : 0.35;
+      }
+      // Only flag needsUpdate when map presence (null <-> Texture) transitions so hover/selection never bumps material.version
+      const nextTvHasMap = tvScreenMat.map !== null;
+      if (nextTvHasMap !== tvHadMap) {
+        tvHadMap = nextTvHasMap;
         tvScreenMat.needsUpdate = true;
       }
     }
@@ -988,7 +1066,11 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
         studyMonitorMat.emissive.setHex(0x000000);
         studyMonitorMat.emissiveIntensity = 0;
       }
-      studyMonitorMat.needsUpdate = true;
+      const nextMonitorHasMap = studyMonitorMat.map !== null;
+      if (nextMonitorHasMap !== monitorHadMap) {
+        monitorHadMap = nextMonitorHasMap;
+        studyMonitorMat.needsUpdate = true;
+      }
     }
 
     // 6. Sync Hover / Selection Highlight Ring
@@ -1066,12 +1148,99 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
     }
   };
 
-  const disposeTextures = () => {
-    glowTexture?.dispose();
-    tvTextures.sky?.dispose();
-    tvTextures.ocean?.dispose();
-    tvTextures.city?.dispose();
-    sharedHitboxMat.dispose();
+  const getVisualTelemetry = (): DeviceVisualTelemetry => {
+    const lights: DeviceVisualTelemetry['lights'] = {};
+    for (const [id, rig] of Object.entries(lightRigs)) {
+      lights[id] = {
+        on: rig.currentOn,
+        bulbEmissiveHex: `#${rig.bulbMat.emissive.getHexString()}`,
+        bulbEmissiveIntensity: Number(rig.bulbMat.emissiveIntensity.toFixed(3)),
+        pointLightIntensity: Number(rig.pointLight.intensity.toFixed(3)),
+        poolVisible: rig.poolMesh.visible,
+        poolScale: Number(rig.poolMesh.scale.x.toFixed(3)),
+      };
+    }
+
+    const acs: DeviceVisualTelemetry['acs'] = {};
+    for (const [id, rig] of Object.entries(acRigs)) {
+      acs[id] = {
+        on: rig.on,
+        mode: rig.mode,
+        airflowVisible: rig.airflowMesh.visible,
+        ledColorHex: `#${rig.ledMat.color.getHexString()}`,
+        bodyEmissiveHex: `#${rig.bodyMat.emissive.getHexString()}`,
+      };
+    }
+
+    const curtains: DeviceVisualTelemetry['curtains'] = {};
+    for (const [id, rig] of Object.entries(curtainRigs)) {
+      curtains[id] = {
+        openRatio: Number(rig.currentOpenRatio.toFixed(3)),
+        panelAScale: Number(
+          (rig.axis === 'x' ? rig.panelA.scale.x : rig.panelA.scale.z).toFixed(3),
+        ),
+        panelBScale: Number(
+          (rig.axis === 'x' ? rig.panelB.scale.x : rig.panelB.scale.z).toFixed(3),
+        ),
+      };
+    }
+
+    return {
+      lights,
+      acs,
+      curtains,
+      tv_living: {
+        on: currentTvOn,
+        playing: currentTvPlaying,
+        channelKey: currentTvChannelKey,
+        hasMap: tvScreenMat.map !== null,
+        emissiveIntensity: Number(tvScreenMat.emissiveIntensity.toFixed(3)),
+        materialVersion: tvScreenMat.version,
+      },
+      plug_study: {
+        on: plugOn,
+        powerWatts: plugPowerWatts,
+        emissiveHex: `#${plugBodyMat.emissive.getHexString()}`,
+        emissiveIntensity: Number(plugBodyMat.emissiveIntensity.toFixed(3)),
+        monitorHasMap: studyMonitorMat.map !== null,
+        monitorEmissiveIntensity: Number(
+          studyMonitorMat.emissiveIntensity.toFixed(3),
+        ),
+        monitorMaterialVersion: studyMonitorMat.version,
+      },
+      presence: {
+        active: presenceActive,
+        ringVisible: presenceRing.visible,
+        coreColorHex: `#${presenceCoreMat.color.getHexString()}`,
+      },
+      highlight: {
+        deviceId: activeHighlightId,
+        visible: highlightRing.visible,
+        selected: activeHighlightIsSelected,
+      },
+    };
+  };
+
+  const disposeResources = (
+    seenMaterials?: Set<Material>,
+    seenTextures?: Set<Texture>,
+  ) => {
+    const ownedTextures = [
+      glowTexture,
+      tvTextures.sky,
+      tvTextures.ocean,
+      tvTextures.city,
+    ];
+    for (const tex of ownedTextures) {
+      if (tex && !seenTextures?.has(tex)) {
+        seenTextures?.add(tex);
+        tex.dispose();
+      }
+    }
+    if (!seenMaterials?.has(sharedHitboxMat)) {
+      seenMaterials?.add(sharedHitboxMat);
+      sharedHitboxMat.dispose();
+    }
   };
 
   return {
@@ -1080,6 +1249,7 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
     deviceMetas,
     syncDevices,
     updateFrame,
-    disposeTextures,
+    getVisualTelemetry,
+    disposeResources,
   };
 }

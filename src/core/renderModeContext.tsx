@@ -336,6 +336,121 @@ export function applyResetRenderMode(
 }
 
 // =========================================================================
+// Deterministic Watchdog Controller (Production + Injectable Timer Testing / R-04)
+// =========================================================================
+
+export interface RenderModeControllerOptions<TTimer = number> {
+  initialState: RenderModeMachineState;
+  setTimer: (callback: () => void, delayMs: number) => TTimer;
+  clearTimer: (timerId: TTimer) => void;
+  timeoutMs?: number;
+}
+
+export interface RenderModeController {
+  getState: () => RenderModeMachineState;
+  subscribe: (listener: (state: RenderModeMachineState) => void) => () => void;
+  setRenderPreference: (nextPref: RenderPreference) => RenderModeMachineState;
+  reportWebGLInitFailed: () => RenderModeMachineState;
+  reportWebGLContextLost: () => RenderModeMachineState;
+  reportWebGLContextRestored: () => RenderModeMachineState;
+  retryWebGL: () => RenderModeMachineState;
+  reset: () => RenderModeMachineState;
+  cancelWatchdog: () => void;
+  hasActiveWatchdog: () => boolean;
+  dispose: () => void;
+}
+
+export function createRenderModeController<TTimer = number>(
+  options: RenderModeControllerOptions<TTimer>,
+): RenderModeController {
+  const timeoutMs = options.timeoutMs ?? CONTEXT_LOST_RECOVERY_TIMEOUT_MS;
+  let state = options.initialState;
+  let activeTimerId: TTimer | null = null;
+  let activeWatchdogToken = 0;
+  const listeners = new Set<(next: RenderModeMachineState) => void>();
+
+  const emit = () => {
+    for (const listener of listeners) {
+      listener(state);
+    }
+  };
+
+  const cancelWatchdog = () => {
+    activeWatchdogToken += 1;
+    if (activeTimerId !== null) {
+      const id = activeTimerId;
+      activeTimerId = null;
+      options.clearTimer(id);
+    }
+  };
+
+  const armWatchdog = () => {
+    cancelWatchdog();
+    const token = activeWatchdogToken;
+    activeTimerId = options.setTimer(() => {
+      // Generation token guard: stale or cancelled timer callbacks can never mutate a newer round
+      if (token !== activeWatchdogToken) {
+        return;
+      }
+      activeTimerId = null;
+      const next = applyWebGLContextLostTimeout(state);
+      if (next !== state) {
+        state = next;
+        emit();
+      }
+    }, timeoutMs);
+  };
+
+  const commit = (
+    next: RenderModeMachineState,
+    behavior: 'cancel' | 'sync_watchdog',
+  ): RenderModeMachineState => {
+    if (behavior === 'cancel') {
+      cancelWatchdog();
+    }
+    const changed = next !== state;
+    state = next;
+    if (behavior === 'sync_watchdog') {
+      if (state.runtimeRenderMode === 'webgl_recovering') {
+        armWatchdog();
+      } else {
+        cancelWatchdog();
+      }
+    }
+    if (changed) {
+      emit();
+    }
+    return state;
+  };
+
+  return {
+    getState: () => state,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    setRenderPreference: (nextPref) =>
+      commit(applyRenderPreferenceChange(state, nextPref), 'cancel'),
+    reportWebGLInitFailed: () =>
+      commit(applyWebGLInitFailed(state), 'cancel'),
+    reportWebGLContextLost: () =>
+      commit(applyWebGLContextLost(state), 'sync_watchdog'),
+    reportWebGLContextRestored: () =>
+      commit(applyWebGLContextRestored(state), 'cancel'),
+    retryWebGL: () => commit(applyRetryWebGL(state), 'cancel'),
+    reset: () => commit(applyResetRenderMode(state), 'cancel'),
+    cancelWatchdog,
+    hasActiveWatchdog: () => activeTimerId !== null,
+    dispose: () => {
+      cancelWatchdog();
+      listeners.clear();
+    },
+  };
+}
+
+// =========================================================================
 // Shared Active WebGL Context Registry (Zero-dependency, StrictMode-safe)
 // =========================================================================
 
@@ -395,12 +510,31 @@ const RenderModeContext = createContext<RenderModeContextValue | null>(null);
 
 export function RenderModeProvider({ children }: { children: React.ReactNode }) {
   const { stateResetVersion } = useDormOSCore();
+  const [controller] = useState<RenderModeController>(() =>
+    createRenderModeController({
+      initialState: createInitialRenderModeState(
+        loadRenderPreference(),
+        probeWebGLSupport(),
+      ),
+      setTimer: (cb, ms) => window.setTimeout(cb, ms),
+      clearTimer: (id) => window.clearTimeout(id),
+    }),
+  );
   const [machine, setMachine] = useState<RenderModeMachineState>(() =>
-    createInitialRenderModeState(loadRenderPreference(), probeWebGLSupport()),
+    controller.getState(),
   );
   const [activeWebGLContexts, setActiveWebGLContexts] = useState<number>(() =>
     getActiveWebGLContextCount(),
   );
+
+  useEffect(() => {
+    setMachine(controller.getState());
+    const unsubscribe = controller.subscribe(setMachine);
+    return () => {
+      unsubscribe();
+      controller.cancelWatchdog();
+    };
+  }, [controller]);
 
   useEffect(() => {
     return subscribeWebGLContextCount((count) => {
@@ -409,14 +543,6 @@ export function RenderModeProvider({ children }: { children: React.ReactNode }) 
   }, []);
 
   const prevResetVersionRef = useRef<number>(stateResetVersion);
-  const recoveryTimerRef = useRef<number | null>(null);
-
-  const clearRecoveryTimer = useCallback(() => {
-    if (recoveryTimerRef.current !== null) {
-      window.clearTimeout(recoveryTimerRef.current);
-      recoveryTimerRef.current = null;
-    }
-  }, []);
 
   // Q-1 reset linkage: resetting DormOS state resets dormos:v1:render_pref to default 'auto_3d'
   useEffect(() => {
@@ -424,55 +550,34 @@ export function RenderModeProvider({ children }: { children: React.ReactNode }) 
       return;
     }
     prevResetVersionRef.current = stateResetVersion;
-    clearRecoveryTimer();
     clearRenderPreference();
-    setMachine((prev) => applyResetRenderMode(prev));
-  }, [stateResetVersion, clearRecoveryTimer]);
-
-  // 2s timeout watchdog while in 'webgl_recovering'
-  useEffect(() => {
-    clearRecoveryTimer();
-    if (machine.runtimeRenderMode !== 'webgl_recovering') {
-      return;
-    }
-    recoveryTimerRef.current = window.setTimeout(() => {
-      recoveryTimerRef.current = null;
-      setMachine((prev) => applyWebGLContextLostTimeout(prev));
-    }, CONTEXT_LOST_RECOVERY_TIMEOUT_MS);
-
-    return () => {
-      clearRecoveryTimer();
-    };
-  }, [machine.runtimeRenderMode, machine.contextLostCount, clearRecoveryTimer]);
+    controller.reset();
+  }, [stateResetVersion, controller]);
 
   const setRenderPreference = useCallback(
     (nextPref: RenderPreference) => {
-      clearRecoveryTimer();
       saveRenderPreference(nextPref);
-      setMachine((prev) => applyRenderPreferenceChange(prev, nextPref));
+      controller.setRenderPreference(nextPref);
     },
-    [clearRecoveryTimer],
+    [controller],
   );
 
   const reportWebGLInitFailed = useCallback(() => {
-    clearRecoveryTimer();
-    setMachine((prev) => applyWebGLInitFailed(prev));
-  }, [clearRecoveryTimer]);
+    controller.reportWebGLInitFailed();
+  }, [controller]);
 
   const reportWebGLContextLost = useCallback(() => {
-    setMachine((prev) => applyWebGLContextLost(prev));
-  }, []);
+    controller.reportWebGLContextLost();
+  }, [controller]);
 
   const reportWebGLContextRestored = useCallback(() => {
-    clearRecoveryTimer();
-    setMachine((prev) => applyWebGLContextRestored(prev));
-  }, [clearRecoveryTimer]);
+    controller.reportWebGLContextRestored();
+  }, [controller]);
 
   const retryWebGL = useCallback(() => {
-    clearRecoveryTimer();
     saveRenderPreference('auto_3d');
-    setMachine((prev) => applyRetryWebGL(prev));
-  }, [clearRecoveryTimer]);
+    controller.retryWebGL();
+  }, [controller]);
 
   const value = useMemo<RenderModeContextValue>(
     () => ({

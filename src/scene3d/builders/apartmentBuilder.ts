@@ -226,6 +226,7 @@ export function buildProceduralApartment(): ProceduralApartmentRig {
 
   const sunLight = new DirectionalLight(0xfffbeb, 1.35);
   sunLight.position.set(16, 20, 10);
+  sunLight.target.position.set(6.0, 0.0, 6.5);
   sunLight.castShadow = true;
   sunLight.shadow.mapSize.width = 1024;
   sunLight.shadow.mapSize.height = 1024;
@@ -238,6 +239,7 @@ export function buildProceduralApartment(): ProceduralApartmentRig {
   sunLight.shadow.camera.top = shadowExtent;
   sunLight.shadow.camera.bottom = -shadowExtent;
   root.add(sunLight);
+  root.add(sunLight.target);
 
   const fillLight = new DirectionalLight(0xbae6fd, 0.35);
   fillLight.position.set(-10, 10, -8);
@@ -308,10 +310,12 @@ export function buildProceduralApartment(): ProceduralApartmentRig {
   root.add(archMesh);
 
   // Subtle architectural edge accent on plinth
+  const plinthEdgeSourceGeo = new BoxGeometry(12.52, 0.58, 13.52);
   const plinthFrame = new LineSegments(
-    new EdgesGeometry(new BoxGeometry(12.52, 0.58, 13.52)),
+    new EdgesGeometry(plinthEdgeSourceGeo),
     new LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.65 }),
   );
+  plinthEdgeSourceGeo.dispose();
   plinthFrame.position.set(6.0, -0.32, 6.5);
   root.add(plinthFrame);
 
@@ -488,6 +492,27 @@ export function buildProceduralApartment(): ProceduralApartmentRig {
   const skyColor = new Color();
   const groundColor = new Color();
   const sunColor = new Color();
+  const nightSunColor = new Color(0x93c5fd);
+  const twilightSunColor = new Color();
+  const daySunColor = new Color();
+  const nightSkyColor = new Color();
+  const twilightSkyColor = new Color();
+  const daySkyColor = new Color();
+  const nightGroundColor = new Color(0x0f2942);
+  const dayGroundColor = new Color();
+
+  const DAWN_HOUR = 5.5; // 05:30
+  const DUSK_HOUR = 19.0; // 19:00
+  const DAY_SPAN_HOURS = DUSK_HOUR - DAWN_HOUR; // 13.5h
+  const NIGHT_SPAN_HOURS = 24 - DAY_SPAN_HOURS; // 10.5h
+  const RAIN_MIN_Y = 0.2;
+  const RAIN_SPAN_Y = 7.8;
+  const RAIN_STREAK_LEN = 0.52;
+
+  const smoothstep = (edge0: number, edge1: number, x: number): number => {
+    const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  };
 
   const updateSelection = (
     selectedRoomId: RoomId,
@@ -519,104 +544,119 @@ export function buildProceduralApartment(): ProceduralApartmentRig {
     weather: WeatherKind,
     dtSeconds: number,
   ): ApartmentEnvironmentState => {
-    const normMin = ((simMinutes % 1440) + 1440) % 1440;
+    const safeMinutes = Number.isFinite(simMinutes) ? simMinutes : 570;
+    const normMin = ((safeMinutes % 1440) + 1440) % 1440;
     const hour = normMin / 60;
 
-    // Smooth solar arc from 06:00 (east) to 18:00 (west)
-    const isDay = hour >= 5.5 && hour <= 19.0;
-    const dayProgress = Math.max(0, Math.min(1, (hour - 6) / 12));
-    const solarSin = isDay ? Math.max(0, Math.sin(dayProgress * Math.PI)) : 0;
-    const isTwilight =
-      (hour >= 5.5 && hour < 7.5) || (hour > 17.0 && hour <= 19.2);
-    const daylightFactor = Math.max(0.08, solarSin);
+    // Unified 05:30..19:00 solar arc so 07:05 sunrise & 18:10 sunset both fall in golden twilight
+    const isDayArc = hour >= DAWN_HOUR && hour <= DUSK_HOUR;
+    const dayProgress = isDayArc
+      ? (hour - DAWN_HOUR) / DAY_SPAN_HOURS
+      : 0;
+    const solarSin = isDayArc
+      ? Math.max(0, Math.sin(dayProgress * Math.PI))
+      : 0;
+    const daylightFactor = 0.08 + 0.92 * solarSin;
 
-    const weatherLightMult =
-      weather === 'sunny' ? 1.0 : weather === 'cloudy' ? 0.68 : 0.46;
-
-    // Position sun/moon light along realistic east-to-west sky arc
-    if (solarSin > 0.02) {
+    // Continuous 24h directional light orbit (05:30 east -> 12:15 zenith -> 19:00 west -> 00:15 moon -> 05:30 east)
+    if (isDayArc) {
       const arcAngle = dayProgress * Math.PI;
       const sx = 6 + Math.cos(arcAngle) * 18;
       const sy = 5 + solarSin * 18;
       const sz = 11 - solarSin * 4;
       sunLight.position.set(sx, sy, sz);
     } else {
-      // Soft moonlight angle at night
-      sunLight.position.set(-10, 15, 14);
+      const nightHoursElapsed =
+        hour > DUSK_HOUR ? hour - DUSK_HOUR : hour + (24 - DUSK_HOUR);
+      const nightProgress = Math.max(
+        0,
+        Math.min(1, nightHoursElapsed / NIGHT_SPAN_HOURS),
+      );
+      const nightAngle = nightProgress * Math.PI;
+      const nightSin = Math.sin(nightAngle);
+      const sx = 6 - Math.cos(nightAngle) * 18;
+      const sy = 5 + nightSin * 11;
+      const sz = 11 + nightSin * 3;
+      sunLight.position.set(sx, sy, sz);
     }
 
-    // Dynamic color temperature across morning (07:05), afternoon (15:05), and night (22:40)
-    if (solarSin <= 0.04) {
-      // Night: cool serene sapphire moonlight so indoor smart lights stand out dramatically
-      sunColor.setHex(0x93c5fd);
-      skyColor.setHex(weather === 'rainy' ? 0x1e293b : 0x1e3a5f);
-      groundColor.setHex(0x0f2942);
-      sunLight.intensity = 0.28 * weatherLightMult;
-      hemiLight.intensity = 0.36 * weatherLightMult;
-      ambientLight.intensity = 0.18;
-      fillLight.intensity = 0.14;
-    } else if (isTwilight) {
-      // Warm golden sunrise / sunset glow (07:05 / 18:10)
-      sunColor.setHex(weather === 'sunny' ? 0xfed7aa : 0xdbeafe);
-      skyColor.setHex(
-        weather === 'sunny'
-          ? 0xfef3c7
-          : weather === 'cloudy'
-            ? 0xcbd5e1
-            : 0x94a3b8,
-      );
-      groundColor.setHex(0xa7f3d0);
-      sunLight.intensity = (0.72 + 0.65 * solarSin) * weatherLightMult;
-      hemiLight.intensity = (0.68 + 0.42 * solarSin) * weatherLightMult;
-      ambientLight.intensity = 0.28 * weatherLightMult + 0.1;
-      fillLight.intensity = 0.26 * weatherLightMult;
-    } else {
-      // Bright daytime (15:05 sunny vs cloudy vs rainy)
-      sunColor.setHex(
-        weather === 'sunny'
-          ? 0xfffdf2
-          : weather === 'cloudy'
-            ? 0xe2e8f0
-            : 0xbfd7ed,
-      );
-      skyColor.setHex(
-        weather === 'sunny'
-          ? 0xbae6fd
-          : weather === 'cloudy'
-            ? 0xcbd5e1
-            : 0x7c97b3,
-      );
-      groundColor.setHex(weather === 'rainy' ? 0x64748b : 0xa7f3d0);
-      sunLight.intensity = (0.85 + 0.65 * solarSin) * weatherLightMult;
-      hemiLight.intensity = (0.75 + 0.48 * solarSin) * weatherLightMult;
-      ambientLight.intensity = 0.32 * weatherLightMult + 0.1;
-      fillLight.intensity = 0.32 * weatherLightMult;
-    }
+    const weatherLightMult =
+      weather === 'sunny' ? 1.0 : weather === 'cloudy' ? 0.68 : 0.46;
+
+    // C1-continuous blending across Night <-> Golden Twilight (07:05 & 18:10) <-> Daytime
+    const dayWeight = smoothstep(0.0, 0.56, solarSin);
+    const twilightBell = 4 * dayWeight * (1 - dayWeight);
+    const twilightTintStrength =
+      weather === 'sunny' ? 0.92 : weather === 'cloudy' ? 0.5 : 0.3;
+
+    twilightSunColor.setHex(weather === 'sunny' ? 0xfed7aa : 0xdbeafe);
+    daySunColor.setHex(
+      weather === 'sunny'
+        ? 0xfffdf2
+        : weather === 'cloudy'
+          ? 0xe2e8f0
+          : 0xbfd7ed,
+    );
+    sunColor
+      .copy(nightSunColor)
+      .lerp(daySunColor, dayWeight)
+      .lerp(twilightSunColor, twilightBell * twilightTintStrength);
+
+    nightSkyColor.setHex(weather === 'rainy' ? 0x1e293b : 0x1e3a5f);
+    twilightSkyColor.setHex(
+      weather === 'sunny'
+        ? 0xfef3c7
+        : weather === 'cloudy'
+          ? 0xcbd5e1
+          : 0x94a3b8,
+    );
+    daySkyColor.setHex(
+      weather === 'sunny'
+        ? 0xbae6fd
+        : weather === 'cloudy'
+          ? 0xcbd5e1
+          : 0x7c97b3,
+    );
+    skyColor
+      .copy(nightSkyColor)
+      .lerp(daySkyColor, dayWeight)
+      .lerp(twilightSkyColor, twilightBell * twilightTintStrength);
+
+    dayGroundColor.setHex(weather === 'rainy' ? 0x64748b : 0xa7f3d0);
+    groundColor.copy(nightGroundColor).lerp(dayGroundColor, dayWeight);
+
+    const baseSunIntensity = 0.28 + 0.57 * dayWeight + 0.65 * solarSin;
+    const baseHemiIntensity = 0.36 + 0.39 * dayWeight + 0.48 * solarSin;
+    sunLight.intensity = baseSunIntensity * weatherLightMult;
+    hemiLight.intensity = baseHemiIntensity * weatherLightMult;
+    ambientLight.intensity =
+      0.18 + (0.1 + 0.14 * weatherLightMult) * dayWeight;
+    fillLight.intensity = (0.14 + 0.18 * dayWeight) * weatherLightMult;
 
     sunLight.color.copy(sunColor);
     hemiLight.color.copy(skyColor);
     hemiLight.groundColor.copy(groundColor);
 
+    const safeDt =
+      Number.isFinite(dtSeconds) && dtSeconds > 0 ? dtSeconds : 0;
+
     // Subtle animated shimmer on eco reflection pond
-    pondClock += dtSeconds;
+    pondClock += Math.min(safeDt, 0.25);
     pondMat.emissiveIntensity =
       (weather === 'rainy' ? 0.08 : 0.14) +
       Math.sin(pondClock * 2.1) * 0.04 * daylightFactor;
 
-    // Animate falling rain streaks ONLY when weather === 'rainy'
+    // Animate falling rain streaks with modulo wrap so arbitrarily large dt stays bounded in [0.2, 8.0)
     rain.lines.visible = weather === 'rainy';
-    if (weather === 'rainy' && dtSeconds > 0) {
+    if (weather === 'rainy' && safeDt > 0) {
       const posAttr = rain.lines.geometry.getAttribute('position') as BufferAttribute;
       for (let i = 0; i < rain.count; i += 1) {
-        const drop = rain.speeds[i] * dtSeconds;
-        let y0 = rain.positions[i * 6 + 1] - drop;
-        let y1 = rain.positions[i * 6 + 4] - drop;
-        if (y0 < 0.2) {
-          y0 += 7.8;
-          y1 += 7.8;
-        }
+        const drop = rain.speeds[i] * safeDt;
+        const offset = rain.positions[i * 6 + 1] - RAIN_MIN_Y - drop;
+        const wrapped = ((offset % RAIN_SPAN_Y) + RAIN_SPAN_Y) % RAIN_SPAN_Y;
+        const y0 = RAIN_MIN_Y + wrapped;
         rain.positions[i * 6 + 1] = y0;
-        rain.positions[i * 6 + 4] = y1;
+        rain.positions[i * 6 + 4] = y0 - RAIN_STREAK_LEN;
       }
       posAttr.needsUpdate = true;
     }

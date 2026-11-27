@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CameraState, CameraViewBox } from '../core/cameraController';
 import { useRenderMode } from '../core/renderModeContext';
 import {
@@ -30,9 +30,11 @@ export interface Apartment3DViewportProps {
 }
 
 /**
- * Isolated 1Hz clock bridge (AUD-011 / D-1):
- * Only this leaf subscribes to `useDormOSClock()` and writes volatile fields
- * directly to a shared Ref so `Apartment3DViewport` stays at 0 renders/sec
+ * Isolated 1Hz clock bridge (AUD-011 / D-1 / R-05):
+ * Only this leaf subscribes to `useDormOSClock()`. All ref mutations happen inside
+ * `useLayoutEffect` (zero render-body writes), which commits BEFORE the parent's
+ * `useEffect` mounts `DormScene3DEngine`, guaranteeing accurate initial `clockRef`
+ * and `isPageVisible` sync while keeping `Apartment3DViewport` at 0 renders/sec
  * during pure simulation clock ticks.
  */
 const ClockRefBridge = memo(function ClockRefBridge({
@@ -43,11 +45,11 @@ const ClockRefBridge = memo(function ClockRefBridge({
   engineRef: { current: DormScene3DEngine | null };
 }) {
   const clock = useDormOSClock();
-  clockRef.current = clock;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    clockRef.current = clock;
     engineRef.current?.setPageVisible(clock.isPageVisible);
-  }, [clock.isPageVisible, engineRef]);
+  }, [clock, clockRef, engineRef]);
 
   return null;
 });
@@ -118,11 +120,40 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     reportWebGLContextRestored,
   });
 
-  latestCameraRef.current = cameraState;
-  latestCoreVisualsRef.current = currentCoreVisuals;
-  latestBoundsRef.current = { minZoom, maxZoom, zoomEnabled };
-  latestHomeActiveRef.current = isHomeActive;
-  callbacksRef.current = {
+  useLayoutEffect(() => {
+    latestCameraRef.current = cameraState;
+    latestCoreVisualsRef.current = {
+      devices: state.home.devices,
+      weather: state.environment.weather,
+      presence: state.environment.sensors.presence,
+      selectedRoomId,
+      selectedDeviceId,
+    };
+    latestBoundsRef.current = { minZoom, maxZoom, zoomEnabled };
+    latestHomeActiveRef.current = isHomeActive;
+    callbacksRef.current = {
+      onLinearZoomChange,
+      onManualPanChange,
+      onManualInteractingChange,
+      onAnimatingChange,
+      onFocusDeviceRoom,
+      setSelectedRoomId,
+      focusDevice,
+      reportWebGLInitFailed,
+      reportWebGLContextLost,
+      reportWebGLContextRestored,
+    };
+  }, [
+    cameraState,
+    state.home.devices,
+    state.environment.weather,
+    state.environment.sensors.presence,
+    selectedRoomId,
+    selectedDeviceId,
+    minZoom,
+    maxZoom,
+    zoomEnabled,
+    isHomeActive,
     onLinearZoomChange,
     onManualPanChange,
     onManualInteractingChange,
@@ -133,7 +164,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     reportWebGLInitFailed,
     reportWebGLContextLost,
     reportWebGLContextRestored,
-  };
+  ]);
 
   // Mount / dispose native Three.js engine once per viewport host lifetime (StrictMode safe)
   useEffect(() => {

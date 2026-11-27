@@ -1,4 +1,6 @@
 import {
+  BufferGeometry,
+  Light,
   Material,
   Mesh,
   Object3D,
@@ -83,7 +85,16 @@ export interface DormScene3DEngineOptions {
   callbacks?: DormScene3DEngineCallbacks;
 }
 
-function disposeMaterial(mat: Material): void {
+function disposeMaterialOnce(
+  mat: Material,
+  seenMaterials: Set<Material>,
+  seenTextures: Set<Texture>,
+): void {
+  if (seenMaterials.has(mat)) {
+    return;
+  }
+  seenMaterials.add(mat);
+
   const anyMat = mat as unknown as Record<string, unknown>;
   for (const key of [
     'map',
@@ -95,28 +106,50 @@ function disposeMaterial(mat: Material): void {
     'envMap',
   ]) {
     const tex = anyMat[key];
-    if (tex instanceof Texture) {
+    if (tex instanceof Texture && !seenTextures.has(tex)) {
+      seenTextures.add(tex);
       tex.dispose();
     }
   }
   mat.dispose();
 }
 
-function disposeObjectTree(root: Object3D): void {
+export function disposeObjectTree(
+  root: Object3D,
+  seenGeometries = new Set<BufferGeometry>(),
+  seenMaterials = new Set<Material>(),
+  seenTextures = new Set<Texture>(),
+): { geometries: number; materials: number; textures: number; lights: number } {
+  let lights = 0;
   root.traverse((obj) => {
-    const mesh = obj as Mesh;
-    if (mesh.geometry && typeof mesh.geometry.dispose === 'function') {
-      mesh.geometry.dispose();
+    if (obj instanceof Light && typeof obj.dispose === 'function') {
+      obj.dispose();
+      lights += 1;
     }
+
+    const mesh = obj as Mesh;
+    const geo = mesh.geometry as BufferGeometry | undefined;
+    if (geo && typeof geo.dispose === 'function' && !seenGeometries.has(geo)) {
+      seenGeometries.add(geo);
+      geo.dispose();
+    }
+
     const mat = (mesh as { material?: Material | Material[] }).material;
     if (Array.isArray(mat)) {
       for (const m of mat) {
-        disposeMaterial(m);
+        disposeMaterialOnce(m, seenMaterials, seenTextures);
       }
     } else if (mat) {
-      disposeMaterial(mat);
+      disposeMaterialOnce(mat, seenMaterials, seenTextures);
     }
   });
+
+  return {
+    geometries: seenGeometries.size,
+    materials: seenMaterials.size,
+    textures: seenTextures.size,
+    lights,
+  };
 }
 
 function prefersReducedMotion(): boolean {
@@ -132,10 +165,11 @@ function prefersReducedMotion(): boolean {
  *
  * Manages:
  * - Explicit WebGLRenderer lifecycle, ResizeObserver, DPR capping (<= 2), rAF governance
- * - Cross-page keep-alive (`setActive`) & visibility pause (`document.hidden` -> 0 rAF/s)
+ * - Cross-page keep-alive (`setActive`) & unified page visibility pause (`DormOSClockContext.isPageVisible` -> 0 rAF/s)
  * - `webglcontextlost` / `webglcontextrestored` & StrictMode-safe idempotent `dispose()`
  * - M6.2 procedural 12x13 Frutiger Aero apartment, 10 interactive devices, day/night +
- *   3-weather dynamic lighting, and priority Raycasting (`device > vehicle > room`)
+ *   3-weather dynamic lighting, and priority Raycasting (`device > vehicle > room`,
+ *   with `vehicle` layer intentionally reserved as `[]` for M6.3 `entitiesBuilder.ts`)
  */
 export class DormScene3DEngine {
   private readonly container: HTMLElement;
@@ -185,7 +219,6 @@ export class DormScene3DEngine {
 
   private readonly handleContextLostBound: (e: Event) => void;
   private readonly handleContextRestoredBound: () => void;
-  private readonly handleVisibilityChangeBound: () => void;
 
   constructor(options: DormScene3DEngineOptions) {
     this.container = options.container;
@@ -196,16 +229,11 @@ export class DormScene3DEngine {
     this.zoomEnabled = options.zoomEnabled;
     this.isHomeActive = options.isHomeActive;
     this.coreVisuals = options.initialCoreVisuals;
-    this.isPageVisible =
-      typeof document === 'undefined' ? true : !document.hidden;
+    // Single source of truth for visibility (R-05): synced from DormOSClockContext via ClockRefBridge
+    this.isPageVisible = options.clockRef.current.isPageVisible;
 
     this.handleContextLostBound = (e: Event) => this.onContextLost(e);
     this.handleContextRestoredBound = () => this.onContextRestored();
-    this.handleVisibilityChangeBound = () => {
-      this.setPageVisible(
-        typeof document === 'undefined' ? true : !document.hidden,
-      );
-    };
 
     this.init(options.initialCameraState);
   }
@@ -362,13 +390,6 @@ export class DormScene3DEngine {
     });
     this.inputController.setState(this.isHomeActive, this.zoomEnabled);
 
-    if (typeof document !== 'undefined') {
-      document.addEventListener(
-        'visibilitychange',
-        this.handleVisibilityChangeBound,
-      );
-    }
-
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
         if (!this.disposed && this.isHomeActive) {
@@ -470,6 +491,11 @@ export class DormScene3DEngine {
       this.coreVisuals.selectedDeviceId,
       this.hoveredDeviceId,
     );
+    if (this.canvas && this.devicesRig) {
+      this.canvas.dataset.deviceVisuals = JSON.stringify(
+        this.devicesRig.getVisualTelemetry(),
+      );
+    }
   }
 
   public syncCameraState(cameraState: CameraState): void {
@@ -745,24 +771,26 @@ export class DormScene3DEngine {
       );
     }
 
-    if (typeof document !== 'undefined') {
-      document.removeEventListener(
-        'visibilitychange',
-        this.handleVisibilityChangeBound,
-      );
-    }
-
-    if (this.devicesRig) {
-      this.devicesRig.disposeTextures();
-      this.devicesRig = null;
-    }
-    this.apartmentRig = null;
+    const seenGeometries = new Set<BufferGeometry>();
+    const seenMaterials = new Set<Material>();
+    const seenTextures = new Set<Texture>();
 
     if (this.scene) {
-      disposeObjectTree(this.scene);
+      disposeObjectTree(
+        this.scene,
+        seenGeometries,
+        seenMaterials,
+        seenTextures,
+      );
       this.scene.clear();
       this.scene = null;
     }
+
+    if (this.devicesRig) {
+      this.devicesRig.disposeResources(seenMaterials, seenTextures);
+      this.devicesRig = null;
+    }
+    this.apartmentRig = null;
     this.camera = null;
 
     if (this.renderer) {

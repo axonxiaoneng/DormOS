@@ -61,6 +61,25 @@ import {
   isSimulationClockActive,
 } from '../src/core/initialState';
 import {
+  AmbientLight,
+  BoxGeometry,
+  BufferAttribute,
+  BufferGeometry,
+  Color,
+  DirectionalLight,
+  HemisphereLight,
+  Light,
+  LineSegments,
+  Material,
+  Mesh,
+  MeshBasicMaterial,
+  PerspectiveCamera,
+  Scene,
+  SphereGeometry,
+  Texture,
+  Vector3,
+} from 'three';
+import {
   applyRenderPreferenceChange,
   applyResetRenderMode,
   applyRetryWebGL,
@@ -71,11 +90,31 @@ import {
   clearRenderPreference,
   CONTEXT_LOST_RECOVERY_TIMEOUT_MS,
   createInitialRenderModeState,
+  createRenderModeController,
+  getActiveWebGLContextCount,
   loadRenderPreference,
   MAX_CONTEXT_LOST_FAILURES,
   RENDER_PREF_STORAGE_KEY,
   saveRenderPreference,
 } from '../src/core/renderModeContext';
+import {
+  buildProceduralApartment,
+} from '../src/scene3d/builders/apartmentBuilder';
+import {
+  buildProceduralDevices,
+} from '../src/scene3d/builders/devicesBuilder';
+import {
+  boxPart,
+  mergeColoredGeometries,
+} from '../src/scene3d/builders/geometryUtils';
+import {
+  disposeObjectTree,
+  DormScene3DEngine,
+} from '../src/scene3d/DormScene3DEngine';
+import {
+  Scene3DInputController,
+  type PickedTarget,
+} from '../src/scene3d/input/scene3DInputController';
 import {
   clearPersistedState,
   isTickOnlyStateChange,
@@ -3396,6 +3435,877 @@ runTest('S6-05', 'M6.1 (AUD-007 2D & shared contract): Human/Car visibility stay
   assert.equal(vReturned.showHumanInCar, false);
   assert.equal(vReturned.showCarAtBay, true);
   assert.equal(vReturned.showAwayStatusBadge, false);
+});
+
+// =========================================================================
+// 11. M6.2 Procedural 3D Scene, Lighting, Rain, Devices, Input & Watchdog Tests
+// =========================================================================
+
+runTest('M62-01', 'R-07 & A-08: 24h continuous day/night/twilight lighting, 18:10 warm dusk, zero sun teleports, & full shadow frustum coverage', () => {
+  const rig = buildProceduralApartment();
+  let sunLight: DirectionalLight | null = null;
+  let hemiLight: HemisphereLight | null = null;
+  let ambientLight: AmbientLight | null = null;
+  rig.root.traverse((obj) => {
+    if (obj instanceof DirectionalLight && obj.castShadow) sunLight = obj;
+    else if (obj instanceof HemisphereLight) hemiLight = obj;
+    else if (obj instanceof AmbientLight) ambientLight = obj;
+  });
+  assert.ok(sunLight !== null, 'Expected shadow-casting sunLight in apartmentRig');
+  assert.ok(hemiLight !== null, 'Expected hemiLight in apartmentRig');
+  assert.ok(ambientLight !== null, 'Expected ambientLight in apartmentRig');
+  const sun = sunLight as DirectionalLight;
+  const hemi = hemiLight as HemisphereLight;
+  const ambient = ambientLight as AmbientLight;
+
+  const weathers: Array<'sunny' | 'cloudy' | 'rainy'> = ['sunny', 'cloudy', 'rainy'];
+  const cPrev = new Color();
+  const cCurr = new Color();
+  const sunColorPrev = new Color();
+  const sunColorCurr = new Color();
+  const posPrev = new Vector3();
+  const posCurr = new Vector3();
+
+  for (const weather of weathers) {
+    let maxSkyRgbStep = 0;
+    let maxSunRgbStep = 0;
+    let maxSunIntensityStep = 0;
+    let maxHemiIntensityStep = 0;
+    let maxAmbientIntensityStep = 0;
+    let maxDaylightStep = 0;
+    let maxElevStep = 0;
+    let maxPosStep = 0;
+    let prevSunI = 0;
+    let prevHemiI = 0;
+    let prevAmbI = 0;
+    let prevDaylight = 0;
+    let prevElev = 0;
+
+    // Sample all 1,440 minutes plus wraparound 1439 -> 0
+    for (let m = 0; m <= 1440; m += 1) {
+      const env = rig.updateEnvironment(m % 1440, weather, 0);
+      cCurr.set(env.skyTintHex);
+      sunColorCurr.copy(sun.color);
+      posCurr.copy(sun.position);
+      const sunI = sun.intensity;
+      const hemiI = hemi.intensity;
+      const ambI = ambient.intensity;
+
+      if (m > 0) {
+        maxSkyRgbStep = Math.max(
+          maxSkyRgbStep,
+          Math.abs(cCurr.r - cPrev.r),
+          Math.abs(cCurr.g - cPrev.g),
+          Math.abs(cCurr.b - cPrev.b),
+        );
+        maxSunRgbStep = Math.max(
+          maxSunRgbStep,
+          Math.abs(sunColorCurr.r - sunColorPrev.r),
+          Math.abs(sunColorCurr.g - sunColorPrev.g),
+          Math.abs(sunColorCurr.b - sunColorPrev.b),
+        );
+        maxPosStep = Math.max(maxPosStep, posCurr.distanceTo(posPrev));
+        maxSunIntensityStep = Math.max(maxSunIntensityStep, Math.abs(sunI - prevSunI));
+        maxHemiIntensityStep = Math.max(maxHemiIntensityStep, Math.abs(hemiI - prevHemiI));
+        maxAmbientIntensityStep = Math.max(maxAmbientIntensityStep, Math.abs(ambI - prevAmbI));
+        maxDaylightStep = Math.max(maxDaylightStep, Math.abs(env.daylightFactor - prevDaylight));
+        maxElevStep = Math.max(maxElevStep, Math.abs(env.sunElevationDeg - prevElev));
+      }
+
+      cPrev.copy(cCurr);
+      sunColorPrev.copy(sunColorCurr);
+      posPrev.copy(posCurr);
+      prevSunI = sunI;
+      prevHemiI = hemiI;
+      prevAmbI = ambI;
+      prevDaylight = env.daylightFactor;
+      prevElev = env.sunElevationDeg;
+    }
+
+    assert.ok(maxSkyRgbStep < 0.03, `${weather} sky RGB jump too large: ${maxSkyRgbStep}`);
+    assert.ok(maxSunRgbStep < 0.03, `${weather} sun RGB jump too large: ${maxSunRgbStep}`);
+    assert.ok(maxSunIntensityStep < 0.04, `${weather} sun intensity jump too large: ${maxSunIntensityStep}`);
+    assert.ok(maxHemiIntensityStep < 0.03, `${weather} hemi intensity jump too large: ${maxHemiIntensityStep}`);
+    assert.ok(maxAmbientIntensityStep < 0.02, `${weather} ambient intensity jump too large: ${maxAmbientIntensityStep}`);
+    assert.ok(maxDaylightStep < 0.02, `${weather} daylight jump too large: ${maxDaylightStep}`);
+    assert.ok(maxElevStep < 1.0, `${weather} elevation jump too large: ${maxElevStep}`);
+    assert.ok(maxPosStep < 0.25, `${weather} sun position teleport detected: ${maxPosStep}`);
+  }
+
+  // Verify key presets on sunny weather:
+  // 18:10 (1090m) MUST be warm twilight (sun above horizon, NOT night!)
+  const dusk1810 = rig.updateEnvironment(18 * 60 + 10, 'sunny', 0);
+  assert.ok(dusk1810.sunElevationDeg > 5, `18:10 sun should be above horizon, got ${dusk1810.sunElevationDeg}`);
+  assert.ok(dusk1810.daylightFactor >= 0.2 && dusk1810.daylightFactor <= 0.85, `18:10 daylight should be golden dusk, got ${dusk1810.daylightFactor}`);
+  assert.ok(sun.color.r > sun.color.b + 0.15, '18:10 sun light should have warm sunset tint');
+
+  // 07:05 (425m) morning warm glow
+  const morn0705 = rig.updateEnvironment(7 * 60 + 5, 'sunny', 0);
+  assert.ok(morn0705.sunElevationDeg > 10);
+  assert.ok(morn0705.daylightFactor > 0.35);
+
+  // 12:00 (720m) peak bright daylight
+  const noon1200 = rig.updateEnvironment(12 * 60, 'sunny', 0);
+  assert.ok(noon1200.daylightFactor >= 0.99);
+  assert.ok(noon1200.sunElevationDeg > 60);
+
+  // 22:40 (1360m) & 00:00 (0m) deep night
+  const night2240 = rig.updateEnvironment(22 * 60 + 40, 'sunny', 0);
+  assert.equal(night2240.daylightFactor, 0.08);
+  assert.equal(night2240.sunElevationDeg, 0);
+  const night0000 = rig.updateEnvironment(0, 'sunny', 0);
+  assert.equal(night0000.daylightFactor, 0.08);
+  assert.equal(night0000.sunElevationDeg, 0);
+
+  // A-08: Verify sunLight.target is centered on apartment (6.0, 0, 6.5) and ALL 8 corners of [0..12, 0..3.2, 0..13]
+  // project strictly within orthographic shadow camera NDC [-1, 1] across the entire 24h orbit!
+  assert.equal(sun.target.position.x, 6.0);
+  assert.equal(sun.target.position.y, 0.0);
+  assert.equal(sun.target.position.z, 6.5);
+  assert.equal(rig.root.children.includes(sun.target), true);
+
+  const corners: Vector3[] = [];
+  for (const x of [0, 12]) {
+    for (const y of [0, 3.2]) {
+      for (const z of [0, 13]) {
+        corners.push(new Vector3(x, y, z));
+      }
+    }
+  }
+  const shadowCam = sun.shadow.camera;
+  for (let m = 0; m < 1440; m += 30) {
+    rig.updateEnvironment(m, 'sunny', 0);
+    rig.root.updateMatrixWorld(true);
+    shadowCam.position.copy(sun.position);
+    shadowCam.lookAt(sun.target.position);
+    shadowCam.updateMatrixWorld(true);
+    shadowCam.updateProjectionMatrix();
+    for (const corner of corners) {
+      const ndc = corner.clone().project(shadowCam);
+      assert.ok(
+        Math.abs(ndc.x) <= 1.0 && Math.abs(ndc.y) <= 1.0 && ndc.z >= -1.0 && ndc.z <= 1.0,
+        `Shadow frustum clipped corner (${corner.x},${corner.y},${corner.z}) at min=${m}: ndc=(${ndc.x.toFixed(3)},${ndc.y.toFixed(3)},${ndc.z.toFixed(3)})`,
+      );
+    }
+  }
+});
+
+runTest('M62-02', 'R-06: Raindrop wrapping in apartmentBuilder stays bounded and finite for dt=0, normal, large, extreme, and invalid dt', () => {
+  const rig = buildProceduralApartment();
+  let rainLines: LineSegments | null = null;
+  rig.root.traverse((obj) => {
+    if (obj instanceof LineSegments) {
+      const attr = obj.geometry.getAttribute('position');
+      if (attr && attr.count === 180) {
+        rainLines = obj;
+      }
+    }
+  });
+  assert.ok(rainLines !== null, 'Expected 90-streak (180-vertex) rain LineSegments in apartmentRig');
+  const rainObj = rainLines as LineSegments;
+  const posAttr = rainObj.geometry.getAttribute('position') as BufferAttribute;
+  const streakCount = posAttr.count / 2;
+  assert.equal(streakCount, 90);
+
+  // Sunny/cloudy hide rain
+  rig.updateEnvironment(720, 'sunny', 0.016);
+  assert.equal(rainObj.visible, false);
+  rig.updateEnvironment(720, 'cloudy', 0.016);
+  assert.equal(rainObj.visible, false);
+
+  // Capture initial positions before dt=0 / invalid inputs
+  rig.updateEnvironment(720, 'rainy', 0);
+  assert.equal(rainObj.visible, true);
+  const snapshotBeforeInvalid = Array.from(posAttr.array as Float32Array);
+
+  for (const invalidDt of [0, -0.5, -100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    rig.updateEnvironment(720, 'rainy', invalidDt);
+    const current = Array.from(posAttr.array as Float32Array);
+    assert.deepEqual(current, snapshotBeforeInvalid, `Invalid/zero dt=${invalidDt} must not corrupt rain positions`);
+  }
+
+  // Test normal, large, and extreme positive dt steps directly without Engine clamp
+  const testDts = [0.016, 0.05, 0.5, 5.0, 120.0, 9999.0];
+  for (const dt of testDts) {
+    const prevY0 = posAttr.getY(0);
+    rig.updateEnvironment(720, 'rainy', dt);
+    assert.equal(rainObj.visible, true);
+
+    for (let i = 0; i < streakCount; i += 1) {
+      const x0 = posAttr.getX(i * 2);
+      const y0 = posAttr.getY(i * 2);
+      const z0 = posAttr.getZ(i * 2);
+      const y1 = posAttr.getY(i * 2 + 1);
+      assert.ok(Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(z0), `Non-finite coord at dt=${dt}`);
+      assert.ok(y0 >= 0.2 - 1e-5 && y0 <= 8.0 + 1e-5, `y0=${y0} out of [0.2, 8.0] at dt=${dt}, streak=${i}`);
+      assert.ok(Math.abs((y0 - y1) - 0.52) < 1e-4, `Streak length drift at dt=${dt}: ${y0 - y1}`);
+    }
+    assert.notEqual(posAttr.getY(0), prevY0, `Rain should advance at dt=${dt}`);
+  }
+});
+
+runTest('M62-03', 'A-01 & A-09: geometryUtils transforms/disposes sources, zero Material undefined warnings in Node, & single-dispose ownership', () => {
+  // 1. mergeColoredGeometries with indexed + non-indexed (missing normal) + transforms
+  let disposedSources = 0;
+  const srcA = new BoxGeometry(1, 2, 3);
+  const origDisposeA = srcA.dispose.bind(srcA);
+  srcA.dispose = () => {
+    disposedSources += 1;
+    origDisposeA();
+  };
+
+  // Non-indexed triangle with NO normal attribute
+  const srcB = new BufferGeometry();
+  srcB.setAttribute(
+    'position',
+    new BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), 3),
+  );
+  const origDisposeB = srcB.dispose.bind(srcB);
+  srcB.dispose = () => {
+    disposedSources += 1;
+    origDisposeB();
+  };
+
+  const srcC = new SphereGeometry(0.5, 8, 6);
+  const origDisposeC = srcC.dispose.bind(srcC);
+  srcC.dispose = () => {
+    disposedSources += 1;
+    origDisposeC();
+  };
+
+  const merged = mergeColoredGeometries([
+    { geometry: srcA, color: 0xff0000, position: [2, 3, 4], rotation: [0, Math.PI / 2, 0], scale: [1, 1, 1] },
+    { geometry: srcB, color: 0x00ff00, position: [0, 0, 0] },
+    { geometry: srcC, color: 0x0000ff, scale: [2, 2, 2] },
+  ]);
+  assert.equal(disposedSources, 3, 'All source geometries must be disposed after merge');
+  assert.ok(merged.getAttribute('position').count > 36);
+  assert.ok(merged.getAttribute('normal').count === merged.getAttribute('position').count);
+  assert.ok(merged.getAttribute('color').count === merged.getAttribute('position').count);
+  assert.ok(merged.boundingBox !== null && merged.boundingSphere !== null);
+  merged.dispose();
+
+  // Verify boxPart helper
+  const bp = boxPart(1, 1, 1, 1, 2, 3, 0x38bdf8);
+  assert.deepEqual(bp.position, [1, 2, 3]);
+  bp.geometry.dispose();
+
+  // 2. Zero "THREE.Material: parameter '...' has value of undefined." warnings when building devices under Node
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  let aptRig: ReturnType<typeof buildProceduralApartment>;
+  let devRig: ReturnType<typeof buildProceduralDevices>;
+  try {
+    aptRig = buildProceduralApartment();
+    devRig = buildProceduralDevices();
+  } finally {
+    console.warn = origWarn;
+  }
+  const undefinedParamWarnings = warnings.filter((w) => w.includes('value of undefined'));
+  assert.deepEqual(undefinedParamWarnings, [], `Unexpected Three.js undefined-param warnings: ${undefinedParamWarnings.join('; ')}`);
+
+  // 3. Ownership deduplication: every unique Geometry, Material, Texture, and Light is disposed STRICTLY ONCE
+  const scene = new Scene();
+  scene.add(aptRig.root);
+  scene.add(devRig.root);
+
+  const geoDisposeCounts = new Map<BufferGeometry, number>();
+  const matDisposeCounts = new Map<Material, number>();
+  const texDisposeCounts = new Map<Texture, number>();
+  const lightDisposeCounts = new Map<Light, number>();
+
+  scene.traverse((obj) => {
+    if (obj instanceof Light && typeof obj.dispose === 'function') {
+      if (!lightDisposeCounts.has(obj)) {
+        lightDisposeCounts.set(obj, 0);
+        const orig = obj.dispose.bind(obj);
+        obj.dispose = () => {
+          lightDisposeCounts.set(obj, (lightDisposeCounts.get(obj) ?? 0) + 1);
+          orig();
+        };
+      }
+    }
+    const mesh = obj as Mesh;
+    const geo = mesh.geometry as BufferGeometry | undefined;
+    if (geo && !geoDisposeCounts.has(geo)) {
+      geoDisposeCounts.set(geo, 0);
+      const orig = geo.dispose.bind(geo);
+      geo.dispose = () => {
+        geoDisposeCounts.set(geo, (geoDisposeCounts.get(geo) ?? 0) + 1);
+        orig();
+      };
+    }
+    const matRaw = (mesh as { material?: Material | Material[] }).material;
+    const mats = Array.isArray(matRaw) ? matRaw : matRaw ? [matRaw] : [];
+    for (const m of mats) {
+      if (!matDisposeCounts.has(m)) {
+        matDisposeCounts.set(m, 0);
+        const orig = m.dispose.bind(m);
+        m.dispose = () => {
+          matDisposeCounts.set(m, (matDisposeCounts.get(m) ?? 0) + 1);
+          orig();
+        };
+      }
+      const anyMat = m as unknown as Record<string, unknown>;
+      for (const k of ['map', 'emissiveMap']) {
+        const tex = anyMat[k];
+        if (tex instanceof Texture && !texDisposeCounts.has(tex)) {
+          texDisposeCounts.set(tex, 0);
+          const origT = tex.dispose.bind(tex);
+          tex.dispose = () => {
+            texDisposeCounts.set(tex, (texDisposeCounts.get(tex) ?? 0) + 1);
+            origT();
+          };
+        }
+      }
+    }
+  });
+
+  const seenGeos = new Set<BufferGeometry>();
+  const seenMats = new Set<Material>();
+  const seenTexs = new Set<Texture>();
+  const stats = disposeObjectTree(scene, seenGeos, seenMats, seenTexs);
+  devRig.disposeResources(seenMats, seenTexs);
+
+  assert.ok(stats.lights >= 7, `Expected >= 7 lights (sun+hemi+ambient+4 pointLights), got ${stats.lights}`);
+  for (const [, count] of geoDisposeCounts) assert.equal(count, 1, 'Each unique geometry must dispose exactly once');
+  for (const [, count] of matDisposeCounts) assert.equal(count, 1, 'Each unique material must dispose exactly once');
+  for (const [, count] of texDisposeCounts) assert.equal(count, 1, 'Each unique texture must dispose exactly once');
+  for (const [, count] of lightDisposeCounts) assert.equal(count, 1, 'Each light (including sunLight shadow map) must dispose exactly once');
+});
+
+runTest('M62-04', 'A-05a & A-09: All 10 devices + presence sensor map accurately to 3D visual rig & hover never bumps material.version', () => {
+  const rig = buildProceduralDevices();
+  assert.equal(rig.devicePickMeshes.length, 10, 'All 10 devices must register pick hitboxes');
+
+  let state = createInitialState();
+  rig.syncDevices(state.home.devices, state.environment.sensors.presence, null, null);
+  const initialTel = rig.getVisualTelemetry();
+
+  // Verify all 10 device keys exist in telemetry
+  assert.deepEqual(
+    Object.keys(initialTel.lights).sort(),
+    ['light_bedroom', 'light_entryway', 'light_living', 'light_study'],
+  );
+  assert.deepEqual(Object.keys(initialTel.acs).sort(), ['ac_bedroom', 'ac_living']);
+  assert.deepEqual(Object.keys(initialTel.curtains).sort(), ['curtain_bedroom', 'curtain_living']);
+
+  // 1. Test all 4 lights: toggle OFF vs ON + warm 2800K vs cool 6000K + brightness 20 vs 100
+  for (const lightId of ['light_living', 'light_bedroom', 'light_study', 'light_entryway']) {
+    state = dormOSReducer(state, {
+      type: 'UPDATE_DEVICE',
+      deviceId: lightId,
+      patch: { on: false },
+    });
+    rig.syncDevices(state.home.devices, true, null, null);
+    let t = rig.getVisualTelemetry().lights[lightId];
+    assert.equal(t.on, false);
+    assert.equal(t.pointLightIntensity, 0);
+    assert.equal(t.poolVisible, false);
+
+    state = dormOSReducer(state, {
+      type: 'UPDATE_DEVICE',
+      deviceId: lightId,
+      patch: { on: true, brightness: 100, colorTemp: 2800 },
+    });
+    rig.syncDevices(state.home.devices, true, null, null);
+    t = rig.getVisualTelemetry().lights[lightId];
+    assert.equal(t.on, true);
+    assert.equal(t.bulbEmissiveHex, '#ffc864');
+    assert.ok(t.pointLightIntensity > 3);
+    assert.equal(t.poolVisible, true);
+
+    state = dormOSReducer(state, {
+      type: 'UPDATE_DEVICE',
+      deviceId: lightId,
+      patch: { on: true, brightness: 30, colorTemp: 6000 },
+    });
+    rig.syncDevices(state.home.devices, true, null, null);
+    const tCool = rig.getVisualTelemetry().lights[lightId];
+    assert.equal(tCool.bulbEmissiveHex, '#d6f1ff');
+    assert.ok(tCool.pointLightIntensity < t.pointLightIntensity);
+  }
+
+  // 2. Test both ACs: ON/OFF + 4 modes (cool/heat/eco/fan)
+  const expectedAcHex: Record<'cool' | 'heat' | 'eco' | 'fan', string> = {
+    cool: '#0ea5e9',
+    heat: '#f59e0b',
+    eco: '#22c55e',
+    fan: '#22c3c9',
+  };
+  for (const acId of ['ac_living', 'ac_bedroom']) {
+    for (const mode of ['cool', 'heat', 'eco', 'fan'] as const) {
+      state = dormOSReducer(state, {
+        type: 'UPDATE_DEVICE',
+        deviceId: acId,
+        patch: { on: true, mode },
+      });
+      rig.syncDevices(state.home.devices, true, null, null);
+      const t = rig.getVisualTelemetry().acs[acId];
+      assert.equal(t.on, true);
+      assert.equal(t.airflowVisible, true);
+      assert.equal(t.ledColorHex, expectedAcHex[mode]);
+    }
+    state = dormOSReducer(state, {
+      type: 'UPDATE_DEVICE',
+      deviceId: acId,
+      patch: { on: false },
+    });
+    rig.syncDevices(state.home.devices, true, null, null);
+    assert.equal(rig.getVisualTelemetry().acs[acId].airflowVisible, false);
+  }
+
+  // 3. Test both Curtains: 0% -> 50% -> 100% panel scale shrinks monotonically
+  for (const curtainId of ['curtain_living', 'curtain_bedroom']) {
+    state = dormOSReducer(state, {
+      type: 'UPDATE_DEVICE',
+      deviceId: curtainId,
+      patch: { openPercent: 0 },
+    });
+    rig.syncDevices(state.home.devices, true, null, null);
+    const closedScale = rig.getVisualTelemetry().curtains[curtainId].panelAScale;
+
+    state = dormOSReducer(state, {
+      type: 'UPDATE_DEVICE',
+      deviceId: curtainId,
+      patch: { openPercent: 100 },
+    });
+    rig.syncDevices(state.home.devices, true, null, null);
+    const openScale = rig.getVisualTelemetry().curtains[curtainId].panelAScale;
+    assert.ok(openScale < closedScale * 0.3, `${curtainId} openScale=${openScale} should be much narrower than closedScale=${closedScale}`);
+  }
+
+  // 4. Test Smart TV: 3 channels + pause + off
+  for (const [channel, key] of [
+    ['晴空自然景观', 'sky'],
+    ['海洋珊瑚水景', 'ocean'],
+    ['未来生态都市', 'city'],
+  ] as const) {
+    state = dormOSReducer(state, {
+      type: 'UPDATE_DEVICE',
+      deviceId: 'tv_living',
+      patch: { on: true, playing: true, channel },
+    });
+    rig.syncDevices(state.home.devices, true, null, null);
+    const tvT = rig.getVisualTelemetry().tv_living;
+    assert.equal(tvT.on, true);
+    assert.equal(tvT.playing, true);
+    assert.equal(tvT.channelKey, key);
+    assert.equal(tvT.emissiveIntensity, 0.92);
+  }
+  state = dormOSReducer(state, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'tv_living',
+    patch: { on: true, playing: false },
+  });
+  rig.syncDevices(state.home.devices, true, null, null);
+  assert.equal(rig.getVisualTelemetry().tv_living.emissiveIntensity, 0.35);
+
+  state = dormOSReducer(state, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'tv_living',
+    patch: { on: false },
+  });
+  rig.syncDevices(state.home.devices, true, null, null);
+  assert.equal(rig.getVisualTelemetry().tv_living.channelKey, 'off');
+  assert.equal(rig.getVisualTelemetry().tv_living.emissiveIntensity, 0);
+
+  // 5. Test Smart Plug + Study Monitor + Presence Sensor
+  state = dormOSReducer(state, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'plug_study',
+    patch: { on: false },
+  });
+  rig.syncDevices(state.home.devices, false, null, null);
+  let plugT = rig.getVisualTelemetry().plug_study;
+  assert.equal(plugT.on, false);
+  assert.equal(plugT.monitorEmissiveIntensity, 0);
+  assert.equal(rig.getVisualTelemetry().presence.ringVisible, false);
+
+  state = dormOSReducer(state, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'plug_study',
+    patch: { on: true, powerWatts: 115 },
+  });
+  rig.syncDevices(state.home.devices, true, null, null);
+  plugT = rig.getVisualTelemetry().plug_study;
+  assert.equal(plugT.on, true);
+  assert.equal(plugT.emissiveHex, '#f59e0b');
+  assert.equal(plugT.monitorEmissiveIntensity, 0.68);
+  assert.equal(rig.getVisualTelemetry().presence.ringVisible, true);
+
+  // 6. A-05a Material version stability under repeated hover/selection changes
+  const tvVerBefore = rig.getVisualTelemetry().tv_living.materialVersion;
+  const monVerBefore = rig.getVisualTelemetry().plug_study.monitorMaterialVersion;
+  const hoverSequence = [
+    'light_living',
+    'ac_living',
+    'tv_living',
+    'curtain_living',
+    'plug_study',
+    null,
+    'light_bedroom',
+    null,
+  ];
+  for (const h of hoverSequence) {
+    rig.syncDevices(state.home.devices, true, 'light_living', h);
+  }
+  assert.equal(
+    rig.getVisualTelemetry().tv_living.materialVersion,
+    tvVerBefore,
+    'Hover/selection changes must NOT increment tvScreenMat.version',
+  );
+  assert.equal(
+    rig.getVisualTelemetry().plug_study.monitorMaterialVersion,
+    monVerBefore,
+    'Hover/selection changes must NOT increment studyMonitorMat.version',
+  );
+});
+
+runTest('M62-05', 'A-09: scene3DInputController enforces device > vehicle > room priority, 6px click/drag, 180ms suppress, & clean dispose', () => {
+  type Listener = (e: unknown) => void;
+  const makeTarget = () => {
+    const map = new Map<string, Set<Listener>>();
+    return {
+      map,
+      style: { cursor: 'default' },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      addEventListener(type: string, fn: Listener) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: Listener) {
+        map.get(type)?.delete(fn);
+      },
+      dispatch(type: string, event: Record<string, unknown>) {
+        for (const fn of map.get(type) ?? []) fn(event);
+      },
+      listenerCount() {
+        let total = 0;
+        for (const s of map.values()) total += s.size;
+        return total;
+      },
+    };
+  };
+
+  const mockCanvas = makeTarget();
+  const mockWin = makeTarget();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const origPerfNow = performance.now.bind(performance);
+  let fakeNow = 1000;
+
+  // Build real Three.js camera looking down -Z at z=0 with 3 overlapping boxes at (0,0,0)
+  const cam = new PerspectiveCamera(45, 800 / 600, 0.1, 100);
+  cam.position.set(0, 0, 10);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+  cam.updateProjectionMatrix();
+
+  const mat = new MeshBasicMaterial();
+  const deviceMesh = new Mesh(new BoxGeometry(2, 2, 0.2), mat);
+  deviceMesh.position.set(0, 0, 0);
+  deviceMesh.userData = { pickKind: 'device', deviceId: 'light_living', roomId: 'living' };
+  deviceMesh.updateMatrixWorld(true);
+
+  const vehicleMesh = new Mesh(new BoxGeometry(2, 2, 0.2), mat);
+  vehicleMesh.position.set(0, 0, 1); // Closer to camera than deviceMesh to prove strict LAYER priority!
+  vehicleMesh.userData = { pickKind: 'vehicle', roomId: 'garage' };
+  vehicleMesh.updateMatrixWorld(true);
+
+  const roomMesh = new Mesh(new BoxGeometry(4, 4, 0.2), mat);
+  roomMesh.position.set(0, 0, 2); // Closest to camera, lowest layer priority!
+  roomMesh.userData = { pickKind: 'room', roomId: 'living' };
+  roomMesh.updateMatrixWorld(true);
+
+  let devicesLayer = [deviceMesh];
+  let vehiclesLayer = [vehicleMesh];
+  let roomsLayer = [roomMesh];
+  let currentZoom = 1.5;
+
+  const selectedDevices: string[] = [];
+  const selectedRooms: string[] = [];
+  const panDeltas: Array<[number, number]> = [];
+  const interactingHistory: boolean[] = [];
+  const hoverHistory: PickedTarget[] = [];
+
+  (globalThis as { window?: unknown }).window = mockWin;
+  performance.now = () => fakeNow;
+
+  try {
+    const controller = new Scene3DInputController({
+      canvas: mockCanvas as unknown as HTMLCanvasElement,
+      getCamera: () => cam,
+      getPickLayers: () => ({
+        devices: devicesLayer,
+        vehicles: vehiclesLayer,
+        rooms: roomsLayer,
+      }),
+      getZoomState: () => ({ zoom: currentZoom, minZoom: 1.0, maxZoom: 2.2 }),
+      getPanStartTarget: () => new Vector3(6, 0.6, 6.5),
+      getPanScale: () => 0.02,
+      onWheelZoom: () => {},
+      onPanDelta: (_start, dx, dy) => panDeltas.push([dx, dy]),
+      onManualInteractingChange: (v) => interactingHistory.push(v),
+      onHoverChange: (t) => hoverHistory.push(t),
+      onSelectDevice: (id) => selectedDevices.push(id),
+      onSelectRoom: (r) => selectedRooms.push(r),
+    });
+
+    assert.equal(mockCanvas.listenerCount(), 3);
+    assert.equal(mockWin.listenerCount(), 4);
+
+    // 1. Strict layer priority even when lower-priority meshes sit closer to camera
+    assert.deepEqual(controller.pickAtClientPoint(400, 300), {
+      kind: 'device',
+      deviceId: 'light_living',
+      roomId: 'living',
+    });
+    devicesLayer = [];
+    assert.deepEqual(controller.pickAtClientPoint(400, 300), {
+      kind: 'vehicle',
+      roomId: 'garage',
+    });
+    vehiclesLayer = [];
+    assert.deepEqual(controller.pickAtClientPoint(400, 300), {
+      kind: 'room',
+      roomId: 'living',
+    });
+    devicesLayer = [deviceMesh];
+
+    // 2. Click (< 6px: dx=3, dy=4 => 5px) selects device without panning
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 1, clientX: 400, clientY: 300, target: mockCanvas });
+    mockWin.dispatch('pointermove', { pointerId: 1, clientX: 403, clientY: 304, target: mockCanvas, pointerType: 'mouse' });
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 1, clientX: 403, clientY: 304, target: mockCanvas });
+    assert.deepEqual(selectedDevices, ['light_living']);
+    assert.equal(panDeltas.length, 0);
+
+    // 3. Drag (>= 6px: dx=10, dy=0) triggers pan + interacting=true/false, NO device selection
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 2, clientX: 400, clientY: 300, target: mockCanvas });
+    mockWin.dispatch('pointermove', { pointerId: 2, clientX: 410, clientY: 300, target: mockCanvas, pointerType: 'mouse' });
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 2, clientX: 410, clientY: 300, target: mockCanvas });
+    assert.deepEqual(panDeltas, [[10, 0]]);
+    assert.deepEqual(interactingHistory, [true, false]);
+    assert.equal(selectedDevices.length, 1);
+
+    // 4. 180ms post-drag click suppression: click at +100ms is suppressed; click at +180ms succeeds
+    fakeNow += 100;
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 3, clientX: 400, clientY: 300, target: mockCanvas });
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 3, clientX: 400, clientY: 300, target: mockCanvas });
+    assert.equal(selectedDevices.length, 1, 'Click inside 180ms suppress window must be ignored');
+
+    fakeNow += 80; // exact +180ms
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 4, clientX: 400, clientY: 300, target: mockCanvas });
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 4, clientX: 400, clientY: 300, target: mockCanvas });
+    assert.equal(selectedDevices.length, 2, 'Click at >= 180ms after drag should succeed');
+
+    // 5. setState(false, true) mid-drag cancels active session and blocks picking
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 5, clientX: 400, clientY: 300, target: mockCanvas });
+    mockWin.dispatch('pointermove', { pointerId: 5, clientX: 420, clientY: 300, target: mockCanvas, pointerType: 'mouse' });
+    assert.equal(interactingHistory[interactingHistory.length - 1], true);
+    controller.setState(false, true);
+    assert.equal(interactingHistory[interactingHistory.length - 1], false);
+    assert.equal(controller.pickAtClientPoint(400, 300), null);
+
+    // 6. dispose() removes ALL canvas + window listeners cleanly
+    controller.dispose();
+    assert.equal(mockCanvas.listenerCount(), 0);
+    assert.equal(mockWin.listenerCount(), 0);
+    assert.ok(hoverHistory.length >= 0);
+  } finally {
+    performance.now = origPerfNow;
+    (globalThis as { window?: unknown }).window = prevWindow;
+    deviceMesh.geometry.dispose();
+    vehicleMesh.geometry.dispose();
+    roomMesh.geometry.dispose();
+    mat.dispose();
+  }
+});
+
+runTest('M62-06', 'R-04 & R-02: renderModeContext watchdog fake-timer 1999ms/2000ms exact race, stale callback guard, & multi-round isolation', () => {
+  interface ScheduledTimer {
+    id: number;
+    fireAt: number;
+    callback: () => void;
+    cancelled: boolean;
+  }
+
+  const createFakeTimerHarness = () => {
+    let now = 0;
+    let nextId = 1;
+    const timers = new Map<number, ScheduledTimer>();
+    const allCreated: ScheduledTimer[] = [];
+
+    return {
+      setTimer: (callback: () => void, delayMs: number): number => {
+        const id = nextId++;
+        const entry: ScheduledTimer = { id, fireAt: now + delayMs, callback, cancelled: false };
+        timers.set(id, entry);
+        allCreated.push(entry);
+        return id;
+      },
+      clearTimer: (id: number) => {
+        const entry = timers.get(id);
+        if (entry) {
+          entry.cancelled = true;
+          timers.delete(id);
+        }
+      },
+      advanceBy: (ms: number) => {
+        now += ms;
+        const due = [...timers.values()]
+          .filter((t) => !t.cancelled && t.fireAt <= now)
+          .sort((a, b) => a.fireAt - b.fireAt || a.id - b.id);
+        for (const t of due) {
+          if (!t.cancelled && timers.has(t.id)) {
+            timers.delete(t.id);
+            t.callback();
+          }
+        }
+      },
+      pendingCount: () => timers.size,
+      allCreated,
+    };
+  };
+
+  // Case A: Restore at t=1999ms cancels watchdog; advancing past 2000ms stays webgl_active
+  const hA = createFakeTimerHarness();
+  const cA = createRenderModeController({
+    initialState: createInitialRenderModeState('auto_3d', true),
+    setTimer: hA.setTimer,
+    clearTimer: hA.clearTimer,
+  });
+  cA.reportWebGLContextLost();
+  assert.equal(cA.getState().runtimeRenderMode, 'webgl_recovering');
+  assert.equal(hA.pendingCount(), 1);
+  hA.advanceBy(1999);
+  assert.equal(cA.getState().runtimeRenderMode, 'webgl_recovering');
+  cA.reportWebGLContextRestored();
+  assert.equal(cA.getState().runtimeRenderMode, 'webgl_active');
+  assert.equal(cA.getState().contextLostCount, 1); // R-02: cumulative session counter preserved
+  assert.equal(hA.pendingCount(), 0);
+  hA.advanceBy(5000);
+  assert.equal(cA.getState().runtimeRenderMode, 'webgl_active');
+  cA.dispose();
+
+  // Case B: Exact 2000ms timeout fires context_lost_timeout; late restore at t=2000ms is ignored
+  const hB = createFakeTimerHarness();
+  const cB = createRenderModeController({
+    initialState: createInitialRenderModeState('auto_3d', true),
+    setTimer: hB.setTimer,
+    clearTimer: hB.clearTimer,
+  });
+  cB.reportWebGLContextLost();
+  hB.advanceBy(1999);
+  assert.equal(cB.getState().runtimeRenderMode, 'webgl_recovering');
+  hB.advanceBy(1); // exact 2000ms
+  assert.equal(cB.getState().runtimeRenderMode, 'svg_fallback');
+  assert.equal(cB.getState().fallbackReason, 'context_lost_timeout');
+  assert.equal(cB.getState().disposeRenderer, true);
+  assert.equal(hB.pendingCount(), 0);
+  cB.reportWebGLContextRestored();
+  assert.equal(cB.getState().runtimeRenderMode, 'svg_fallback');
+  assert.equal(cB.getState().fallbackReason, 'context_lost_timeout');
+  cB.dispose();
+
+  // Case C: Forced stale callback from Round 1 cannot corrupt Round 2 recovery (generation token guard)
+  const hC = createFakeTimerHarness();
+  const cC = createRenderModeController({
+    initialState: createInitialRenderModeState('auto_3d', true),
+    setTimer: hC.setTimer,
+    clearTimer: hC.clearTimer,
+  });
+  cC.reportWebGLContextLost(); // creates timer #1
+  const round1Timer = hC.allCreated[0];
+  cC.reportWebGLContextRestored();
+  cC.retryWebGL();
+  cC.reportWebGLContextLost(); // starts Round 2 with timer #2
+  assert.equal(cC.getState().runtimeRenderMode, 'webgl_recovering');
+  // Simulate host event-loop delivering stale timer #1 callback despite clearTimer
+  round1Timer.callback();
+  assert.equal(cC.getState().runtimeRenderMode, 'webgl_recovering', 'Stale Round-1 callback must be ignored by token guard');
+  hC.advanceBy(1999);
+  assert.equal(cC.getState().runtimeRenderMode, 'webgl_recovering');
+  hC.advanceBy(1);
+  assert.equal(cC.getState().runtimeRenderMode, 'svg_fallback');
+  assert.equal(cC.getState().fallbackReason, 'context_lost_timeout');
+  cC.dispose();
+
+  // Case D: Cumulative 2nd loss immediately falls back with context_lost_repeated & 0 pending timers
+  const hD = createFakeTimerHarness();
+  const cD = createRenderModeController({
+    initialState: createInitialRenderModeState('auto_3d', true),
+    setTimer: hD.setTimer,
+    clearTimer: hD.clearTimer,
+  });
+  cD.reportWebGLContextLost();
+  cD.reportWebGLContextRestored();
+  cD.reportWebGLContextLost();
+  assert.equal(cD.getState().runtimeRenderMode, 'svg_fallback');
+  assert.equal(cD.getState().fallbackReason, 'context_lost_repeated');
+  assert.equal(cD.getState().contextLostCount, 2);
+  assert.equal(hD.pendingCount(), 0);
+  cD.reset();
+  assert.equal(cD.getState().runtimeRenderMode, 'webgl_active');
+  assert.equal(cD.getState().contextLostCount, 0);
+  cD.dispose();
+});
+
+runTest('M62-07', 'A-03 & R-05: DormScene3DEngine init-failure cleanup leaves 0 contexts/DOM nodes and respects clockRef.isPageVisible', () => {
+  const appended: unknown[] = [];
+  const fakeContainer = {
+    clientWidth: 1280,
+    clientHeight: 800,
+    appendChild: (node: unknown) => {
+      appended.push(node);
+      return node;
+    },
+  } as unknown as HTMLElement;
+
+  const initial = createInitialState();
+  const overviewCam = buildOverviewState('pc');
+  let initFailedCount = 0;
+  const ctxCountBefore = getActiveWebGLContextCount();
+
+  // Under Node (no DOM/WebGL), WebGLRenderer init throws -> engine must safely dispose and report onInitFailed
+  const engine = new DormScene3DEngine({
+    container: fakeContainer,
+    initialCameraState: overviewCam,
+    initialCoreVisuals: {
+      devices: initial.home.devices,
+      weather: initial.environment.weather,
+      presence: initial.environment.sensors.presence,
+      selectedRoomId: 'living',
+      selectedDeviceId: null,
+    },
+    minZoom: 1,
+    maxZoom: 2.2,
+    zoomEnabled: true,
+    isHomeActive: true,
+    clockRef: {
+      current: {
+        simMinutes: 570,
+        ambientLux: 420,
+        timeScale: 1,
+        isClockRunning: false,
+        isPageVisible: false,
+      },
+    },
+    callbacks: {
+      onInitFailed: () => {
+        initFailedCount += 1;
+      },
+    },
+  });
+
+  assert.equal(initFailedCount, 1);
+  assert.equal(engine.isDisposed(), true);
+  assert.equal(engine.isLoopRunning(), false);
+  assert.equal(engine.getCanvas(), null);
+  assert.equal(appended.length, 0);
+  assert.equal(getActiveWebGLContextCount(), ctxCountBefore);
 });
 
 // =========================================================================
