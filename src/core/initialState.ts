@@ -5,7 +5,7 @@ import type {
   SmartDevice,
 } from '../types/dormos';
 
-export const APP_STAGE_NUMBER = 5;
+export const APP_STAGE_NUMBER = 6;
 export const APP_STAGE_LABEL = `阶段 ${APP_STAGE_NUMBER}`;
 
 /**

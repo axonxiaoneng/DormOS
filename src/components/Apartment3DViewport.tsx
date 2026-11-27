@@ -1,5 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CameraState, CameraViewBox } from '../core/cameraController';
+import { resolveEntityVisibility } from '../core/entityVisibility';
+import { ACTIVITY_META } from '../core/humanEngine';
 import { useRenderMode } from '../core/renderModeContext';
 import {
   useDormOSActions,
@@ -70,7 +72,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   onAnimatingChange,
   onFocusDeviceRoom,
 }: Apartment3DViewportProps) {
-  const { state, selectedRoomId, selectedDeviceId } = useDormOSCore();
+  const { state, selectedRoomId, selectedDeviceId, stateResetVersion } =
+    useDormOSCore();
   const { setSelectedRoomId, focusDevice } = useDormOSActions();
   const {
     runtimeRenderMode,
@@ -84,6 +87,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<DormScene3DEngine | null>(null);
+  const labelRefs = useRef<Record<string, HTMLElement | null>>({});
+  const prevResetVersionRef = useRef<number>(stateResetVersion);
   const [rafActive, setRafActive] = useState(false);
 
   const clockRef = useRef<ClockBridgeSnapshot>({
@@ -211,6 +216,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
       },
     });
     engineRef.current = engine;
+    engine.setLabelElements(labelRefs.current);
 
     return () => {
       engine.dispose({ releaseContext: true });
@@ -254,6 +260,34 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     selectedDeviceId,
   ]);
 
+  useEffect(() => {
+    engineRef.current?.setRuntimeRenderMode(runtimeRenderMode);
+    if (runtimeRenderMode === 'webgl_active') {
+      engineRef.current?.setLabelElements(labelRefs.current);
+    }
+  }, [runtimeRenderMode]);
+
+  useEffect(() => {
+    if (stateResetVersion === prevResetVersionRef.current) {
+      return;
+    }
+    prevResetVersionRef.current = stateResetVersion;
+    engineRef.current?.recenterMicroRotation('reset_or_mode_or_mobile', true);
+  }, [stateResetVersion]);
+
+  const entityVisibility = resolveEntityVisibility(state.human, state.car);
+  const humanActivityShort =
+    ACTIVITY_META[state.human.activity]?.shortLabel ?? '居家';
+  const humanLabelText = entityVisibility.showHumanInCar
+    ? `${state.human.name} · 车内${state.car.location === 'approaching' ? '返程' : '就绪'}`
+    : `${state.human.name} · ${humanActivityShort}`;
+  const carLabelText =
+    state.car.location === 'home'
+      ? `EV ${state.car.batteryPercent}%${state.car.charging ? ' · 充电中' : ''}`
+      : state.car.location === 'approaching'
+        ? `返程进库 · EV ${state.car.batteryPercent}%`
+        : `外出驾车中 · EV ${state.car.batteryPercent}%`;
+
   return (
     <div
       ref={containerRef}
@@ -269,6 +303,52 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
       data-device-profile={cameraState.deviceProfile}
     >
       <ClockRefBridge clockRef={clockRef} engineRef={engineRef} />
+
+      {/* Layer 1 internal HTML 2D projection label layer (D-5): pointer-events:none, unmounted in 2D/recovering */}
+      {runtimeRenderMode === 'webgl_active' && (
+        <div
+          className="scene3d-label-layer"
+          aria-hidden="true"
+          data-label-layer="active"
+        >
+          {state.home.rooms.map((room) => (
+            <span
+              key={room.id}
+              ref={(el) => {
+                labelRefs.current[`room_${room.id}`] = el;
+              }}
+              className={`scene3d-proj-label scene3d-proj-label--room${
+                selectedRoomId === room.id ? ' is-selected' : ''
+              }`}
+              data-label-id={`room_${room.id}`}
+            >
+              {room.name}
+            </span>
+          ))}
+          <span
+            ref={(el) => {
+              labelRefs.current.entity_human = el;
+            }}
+            className={`scene3d-proj-label scene3d-proj-label--human${
+              state.human.controlMode === 'autonomous' ? ' is-auto' : ''
+            }`}
+            data-label-id="entity_human"
+          >
+            {humanLabelText}
+          </span>
+          <span
+            ref={(el) => {
+              labelRefs.current.entity_car = el;
+            }}
+            className={`scene3d-proj-label scene3d-proj-label--car${
+              state.car.location === 'away' ? ' is-away' : ''
+            }`}
+            data-label-id="entity_car"
+          >
+            {carLabelText}
+          </span>
+        </div>
+      )}
 
       {runtimeRenderMode === 'webgl_recovering' && (
         <div

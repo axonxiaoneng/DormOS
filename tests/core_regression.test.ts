@@ -117,9 +117,18 @@ import {
   DormScene3DEngine,
 } from '../src/scene3d/DormScene3DEngine';
 import {
+  applyMicroRotationDelta,
+  classifyTwoFingerGesture,
+  recenterMicroRotation,
   Scene3DInputController,
+  type MicroRotationRecenterReason,
   type PickedTarget,
 } from '../src/scene3d/input/scene3DInputController';
+import {
+  projectLabelsToViewport,
+  ROOM_LABEL_WORLD_ANCHORS,
+  type ProjectedLabelAnchor,
+} from '../src/scene3d/labels/labelProjector';
 import {
   clearPersistedState,
   isTickOnlyStateChange,
@@ -1533,11 +1542,11 @@ runTest('SC-01', 'AUD-004: Manual device change invalidates activeScene to none;
   assert.equal(reactivated.home.activeScene, 'home');
 });
 
-runTest('VR-01', 'AUD-009: Stage version constants remain unified at Stage 5 across initial state & logs', () => {
-  assert.equal(APP_STAGE_NUMBER, 5);
-  assert.equal(APP_STAGE_LABEL, '阶段 5');
+runTest('VR-01', 'AUD-009 / M6.4: Stage version constants remain unified at Stage 6 across initial state & logs', () => {
+  assert.equal(APP_STAGE_NUMBER, 6);
+  assert.equal(APP_STAGE_LABEL, '阶段 6');
   const initial = createInitialState();
-  assert.equal(initial.automation.logs[0]?.id, 'log_boot_5');
+  assert.equal(initial.automation.logs[0]?.id, 'log_boot_6');
   assert.equal(initial.automation.logs[0]?.summary.startsWith(APP_STAGE_LABEL), true);
 });
 
@@ -4088,6 +4097,7 @@ runTest('M62-05', 'A-09: scene3DInputController enforces device > vehicle > room
         rooms: roomsLayer,
       }),
       getZoomState: () => ({ zoom: currentZoom, minZoom: 1.0, maxZoom: 2.2 }),
+      getDeviceProfile: () => 'pc',
       getPanStartTarget: () => new Vector3(6, 0.6, 6.5),
       getPanScale: () => 0.02,
       onWheelZoom: () => {},
@@ -4098,7 +4108,7 @@ runTest('M62-05', 'A-09: scene3DInputController enforces device > vehicle > room
       onSelectRoom: (r) => selectedRooms.push(r),
     });
 
-    assert.equal(mockCanvas.listenerCount(), 3);
+    assert.equal(mockCanvas.listenerCount(), 8);
     assert.equal(mockWin.listenerCount(), 4);
 
     // 1. Strict layer priority even when lower-priority meshes sit closer to camera
@@ -4576,6 +4586,275 @@ runTest('M63-03', 'M6.3: entitiesBuilder resource disposal deduplicates shared g
   assert.ok(matCounts.size >= 10);
   for (const [, c] of geoCounts) assert.equal(c, 1);
   for (const [, c] of matCounts) assert.equal(c, 1);
+});
+
+// =========================================================================
+// 13. M6.4 Multi-Device Micro-Rotation, PAD Priority, Layer 1 Labels (S6-02, S6-04, M64-01)
+// =========================================================================
+
+runTest('S6-02', 'M6.4: Device-aware micro-rotation hard clamps, PAD two-finger priority (Pinch > Twist > Pan), Mobile disable, & 5 recenter triggers', () => {
+  // 1. PC / PAD hard angle clamping: Yaw [-35, +35], Pitch [32, 62] (offset [-13, +17])
+  const pcOver = applyMicroRotationDelta({ yawOffsetDeg: 0, pitchOffsetDeg: 0 }, 80, 40, 'pc');
+  assert.equal(pcOver.yawOffsetDeg, MICRO_ROTATION_YAW_MAX_DEG);
+  assert.equal(45 + pcOver.pitchOffsetDeg, MICRO_ROTATION_PITCH_MAX_DEG);
+
+  const padUnder = applyMicroRotationDelta({ yawOffsetDeg: 0, pitchOffsetDeg: 0 }, -80, -35, 'pad');
+  assert.equal(padUnder.yawOffsetDeg, MICRO_ROTATION_YAW_MIN_DEG);
+  assert.equal(45 + padUnder.pitchOffsetDeg, MICRO_ROTATION_PITCH_MIN_DEG);
+
+  // 2. PAD two-finger critical boundary samples: Pinch Zoom > Two-Finger Twist > Two-Finger Pan
+  // Sample 1: 9% distance change AND 12 deg twist -> MUST lock Pinch Zoom (Priority 1)
+  assert.equal(
+    classifyTwoFingerGesture({
+      d0: 200,
+      d: 218, // 9% >= 8% and 18px >= 12px
+      theta0: 0,
+      theta: (12 * Math.PI) / 180,
+      m0x: 400,
+      m0y: 300,
+      mx: 402,
+      my: 300,
+      zoom: 1.5,
+      minZoom: 1.0,
+      deviceProfile: 'pad',
+    }),
+    'pinch_zoom',
+  );
+
+  // Sample 2: 3% distance change (< 8% and < 12px) AND 10 deg twist (>= 8 deg / 0.14 rad) -> MUST lock Twist Rotate (Priority 2)
+  assert.equal(
+    classifyTwoFingerGesture({
+      d0: 200,
+      d: 206, // 3%, 6px
+      theta0: 0,
+      theta: (10 * Math.PI) / 180,
+      m0x: 400,
+      m0y: 300,
+      mx: 414,
+      my: 300,
+      zoom: 1.5,
+      minZoom: 1.0,
+      deviceProfile: 'pad',
+    }),
+    'twist_rotate',
+  );
+
+  // Sample 3: 2% distance change, 3 deg twist, 14px midpoint shift while zoomed -> MUST lock Two-Finger Pan (Priority 3)
+  assert.equal(
+    classifyTwoFingerGesture({
+      d0: 200,
+      d: 204, // 2%, 4px
+      theta0: 0,
+      theta: (3 * Math.PI) / 180,
+      m0x: 400,
+      m0y: 300,
+      mx: 414,
+      my: 300,
+      zoom: 1.5,
+      minZoom: 1.0,
+      deviceProfile: 'pad',
+    }),
+    'two_finger_pan',
+  );
+
+  // 3. Mobile strictly disables micro-rotation & twist, and narrowing pad -> mobile zeros offset
+  assert.equal(
+    classifyTwoFingerGesture({
+      d0: 200,
+      d: 204,
+      theta0: 0,
+      theta: (15 * Math.PI) / 180,
+      m0x: 200,
+      m0y: 300,
+      mx: 200,
+      my: 300,
+      zoom: 1.5,
+      minZoom: 1.0,
+      deviceProfile: 'mobile',
+    }),
+    'undecided',
+  );
+  const narrowedToMobile = clampMicroRotationForDevice(pcOver, 'mobile');
+  assert.deepEqual(narrowedToMobile, { yawOffsetDeg: 0, pitchOffsetDeg: 0 });
+
+  // 4. All 5 recenter trigger reasons zero offset cleanly without mutating CameraState
+  const camBefore = buildOverviewState('pc');
+  const camJsonBefore = JSON.stringify(camBefore);
+  const reasons: MicroRotationRecenterReason[] = [
+    'double_click_blank',
+    'overview',
+    'follow_human',
+    'forced_overview',
+    'reset_or_mode_or_mobile',
+  ];
+  for (const r of reasons) {
+    assert.deepEqual(recenterMicroRotation(r), { yawOffsetDeg: 0, pitchOffsetDeg: 0 });
+  }
+  const pose = cameraStateTo3DPose(camBefore, { minZoom: 1, maxZoom: 2.2 }, pcOver);
+  assert.equal(pose.yawOffsetDeg, MICRO_ROTATION_YAW_MAX_DEG);
+  assert.equal(JSON.stringify(camBefore), camJsonBefore, 'CameraState must never be mutated by micro-rotation');
+});
+
+runTest('S6-04', 'M6.4: Layer 1 HTML label projector handles 7 anchors across PC/Mobile, behind-camera culling, safe margins, resize, & 2D fallback empty output', () => {
+  const cam = new PerspectiveCamera(34, 1280 / 800, 0.1, 180);
+  cam.position.set(20, 18, 22);
+  cam.lookAt(6, 0.6, 6.5);
+  cam.updateMatrixWorld(true);
+  cam.updateProjectionMatrix();
+
+  const anchors: ProjectedLabelAnchor[] = [
+    { id: 'room_living', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.living },
+    { id: 'room_bedroom', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.bedroom },
+    { id: 'room_study', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.study },
+    { id: 'room_entryway', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.entryway },
+    { id: 'room_garage', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.garage },
+    { id: 'entity_human', kind: 'human', worldPos: { x: 6.75, y: 1.9, z: 8.35 } },
+    { id: 'entity_car', kind: 'car', worldPos: { x: 8.1, y: 1.62, z: 11.2 } },
+  ];
+
+  // 1. PC 1280x800: all 7 anchors visible inside safe margins [54, 1226] x [42, 758]
+  const pcRes = projectLabelsToViewport(anchors, cam, 1280, 800, 'webgl_active');
+  assert.equal(pcRes.length, 7);
+  for (const r of pcRes) {
+    assert.equal(r.visible, true, `Expected ${r.id} visible on PC`);
+    assert.ok(r.screenX >= 54 && r.screenX <= 1280 - 54, `${r.id} screenX=${r.screenX} out of safe bounds`);
+    assert.ok(r.screenY >= 42 && r.screenY <= 800 - 42, `${r.id} screenY=${r.screenY} out of safe bounds`);
+  }
+
+  // 2. Behind-camera anchor (ndc.z > 1 or behind frustum) must be marked visible: false
+  const behindAnchor: ProjectedLabelAnchor = {
+    id: 'behind_cam',
+    kind: 'room',
+    worldPos: { x: 40, y: 35, z: 45 }, // behind camera at (20, 18, 22) looking toward (6, 0.6, 6.5)
+  };
+  const behindRes = projectLabelsToViewport([behindAnchor], cam, 1280, 800, 'webgl_active');
+  assert.equal(behindRes[0]?.visible, false);
+
+  // 3. Mobile 375x667 resize recomputes coordinates within mobile safe margins [38, 337] x [52, 615]
+  cam.aspect = 375 / 667;
+  cam.updateProjectionMatrix();
+  const mobileRes = projectLabelsToViewport(anchors, cam, 375, 667, 'webgl_active');
+  assert.equal(mobileRes.length, 7);
+  for (const r of mobileRes) {
+    if (r.visible) {
+      assert.ok(r.screenX >= 38 && r.screenX <= 375 - 38);
+      assert.ok(r.screenY >= 52 && r.screenY <= 667 - 52);
+    }
+  }
+  assert.notEqual(pcRes[0].screenX, mobileRes[0].screenX, 'Resize must recompute screen coordinates');
+
+  // 4. 2D SVG fallback mode MUST output empty list (zero ghosting with 2D SVG labels)
+  const fallbackRes = projectLabelsToViewport(anchors, cam, 1280, 800, 'svg_fallback');
+  assert.deepEqual(fallbackRes, []);
+});
+
+runTest('M64-01', 'M6.4: PC contextmenu canvas-only isolation, overview left-drag & right-drag micro-rotate, double-click blank recenter, & Mobile zoomEnabled gate', () => {
+  type Listener = (e: unknown) => void;
+  const makeTarget = () => {
+    const map = new Map<string, Set<Listener>>();
+    return {
+      style: { cursor: 'default' },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      addEventListener(type: string, fn: Listener) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: Listener) {
+        map.get(type)?.delete(fn);
+      },
+      dispatch(type: string, event: Record<string, unknown>) {
+        for (const fn of map.get(type) ?? []) fn(event);
+      },
+      listenerCount() {
+        let total = 0;
+        for (const s of map.values()) total += s.size;
+        return total;
+      },
+    };
+  };
+
+  const mockCanvas = makeTarget();
+  const mockWin = makeTarget();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const origPerfNow = performance.now.bind(performance);
+  let fakeNow = 2000;
+
+  let currentZoom = 1.0;
+  let currentProfile: 'pc' | 'pad' | 'mobile' = 'pc';
+  const rotDeltas: Array<[number, number]> = [];
+  const recenterReasons: MicroRotationRecenterReason[] = [];
+  const panDeltas: Array<[number, number]> = [];
+
+  (globalThis as { window?: unknown }).window = mockWin;
+  performance.now = () => fakeNow;
+
+  try {
+    const ctrl = new Scene3DInputController({
+      canvas: mockCanvas as unknown as HTMLCanvasElement,
+      getCamera: () => null, // blank space clicks
+      getPickLayers: () => ({ devices: [], vehicles: [], rooms: [] }),
+      getZoomState: () => ({ zoom: currentZoom, minZoom: 1.0, maxZoom: 2.2 }),
+      getDeviceProfile: () => currentProfile,
+      getPanStartTarget: () => new Vector3(6, 0.6, 6.5),
+      getPanScale: () => 0.02,
+      onWheelZoom: () => {},
+      onPanDelta: (_s, dx, dy) => panDeltas.push([dx, dy]),
+      onMicroRotateDelta: (dyaw, dpitch) => rotDeltas.push([dyaw, dpitch]),
+      onRecenterMicroRotation: (reason) => recenterReasons.push(reason),
+    });
+
+    // 1. Canvas contextmenu prevented ONLY when isHomeActive && zoomEnabled && pc
+    let prevented = false;
+    mockCanvas.dispatch('contextmenu', { preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+
+    ctrl.setState(false, true);
+    prevented = false;
+    mockCanvas.dispatch('contextmenu', { preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, false, 'contextmenu must NOT be prevented when off-page');
+
+    ctrl.setState(true, true);
+
+    // 2. PC overview (zoom===1.0) left-drag >= 6px enters micro-rotation (not pan!)
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 1, clientX: 400, clientY: 300, pointerType: 'mouse' });
+    mockWin.dispatch('pointermove', { pointerId: 1, clientX: 420, clientY: 310, pointerType: 'mouse' });
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 1, clientX: 420, clientY: 310, target: mockCanvas });
+    assert.equal(rotDeltas.length, 1);
+    assert.equal(panDeltas.length, 0);
+
+    // 3. PC zoomed (zoom===1.6) right-drag (button===2) enters micro-rotation while left-drag pans
+    currentZoom = 1.6;
+    mockCanvas.dispatch('pointerdown', { button: 2, pointerId: 2, clientX: 400, clientY: 300, pointerType: 'mouse' });
+    mockWin.dispatch('pointermove', { pointerId: 2, clientX: 430, clientY: 300, pointerType: 'mouse' });
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 2, clientX: 430, clientY: 300, target: mockCanvas });
+    assert.equal(rotDeltas.length, 2);
+
+    // 4. Double-click blank space within 300ms & < 10px triggers smooth recenter
+    fakeNow += 400; // clear 180ms suppress window
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 3, clientX: 300, clientY: 250, pointerType: 'mouse' });
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 3, clientX: 300, clientY: 250, target: mockCanvas });
+    fakeNow += 150;
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 4, clientX: 303, clientY: 252, pointerType: 'mouse' });
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 4, clientX: 303, clientY: 252, target: mockCanvas });
+    assert.deepEqual(recenterReasons, ['double_click_blank']);
+
+    // 5. Mobile with zoomEnabled=false (Bottom Sheet expanded) does NOT preventDefault on touch
+    currentProfile = 'mobile';
+    ctrl.setState(true, false);
+    let touchPrevented = false;
+    mockCanvas.dispatch('touchstart', {
+      touches: [{ clientX: 100, clientY: 200 }, { clientX: 200, clientY: 200 }],
+      preventDefault: () => { touchPrevented = true; },
+    });
+    assert.equal(touchPrevented, false);
+
+    ctrl.dispose();
+    assert.equal(mockCanvas.listenerCount(), 0);
+    assert.equal(mockWin.listenerCount(), 0);
+  } finally {
+    performance.now = origPerfNow;
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
 });
 
 // =========================================================================

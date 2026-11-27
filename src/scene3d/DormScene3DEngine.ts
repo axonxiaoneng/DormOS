@@ -15,16 +15,24 @@ import {
 } from 'three';
 import {
   cameraStateTo3DPose,
+  clampMicroRotationForDevice,
   DEFAULT_CAMERA_FOV_DEG,
+  DEFAULT_CAMERA_PITCH_DEG,
+  DEFAULT_CAMERA_YAW_DEG,
   pose3DToCameraViewBox,
   type Camera3DPose,
 } from '../core/camera3DAdapter';
-import type { CameraState, CameraViewBox } from '../core/cameraController';
+import type {
+  CameraState,
+  CameraViewBox,
+  DeviceProfile,
+} from '../core/cameraController';
 import {
   getActiveWebGLContextCount,
   registerWebGLContextAcquire,
   registerWebGLContextRelease,
   subscribeWebGLContextCount,
+  type RuntimeRenderMode,
 } from '../core/renderModeContext';
 import type {
   CarState,
@@ -46,9 +54,17 @@ import {
   type ProceduralEntitiesRig,
 } from './builders/entitiesBuilder';
 import {
+  applyMicroRotationDelta,
+  recenterMicroRotation,
   Scene3DInputController,
+  type MicroRotationRecenterReason,
   type PickedTarget,
 } from './input/scene3DInputController';
+import {
+  projectLabelsToViewport,
+  ROOM_LABEL_WORLD_ANCHORS,
+  type ProjectedLabelAnchor,
+} from './labels/labelProjector';
 
 export { getActiveWebGLContextCount, subscribeWebGLContextCount };
 
@@ -216,18 +232,29 @@ export class DormScene3DEngine {
   private minZoom: number;
   private maxZoom: number;
   private zoomEnabled: boolean;
+  private deviceProfile: DeviceProfile;
+  private runtimeRenderMode: RuntimeRenderMode = 'webgl_active';
   private coreVisuals: CoreVisualSnapshot;
   private hoveredRoomId: RoomId | null = null;
   private hoveredDeviceId: string | null = null;
   private hoveredVehicle = false;
 
-  // Camera pose interpolation state
+  // Layer 1 HTML 2D label projection refs (D-5: direct DOM transform writes, 0 React re-renders)
+  private labelElements: Record<string, HTMLElement | null> = {};
+  private lastLabelTransformCache: Record<string, string> = {};
+
+  // Camera pose & transient damped micro-rotation state (D-3 / Q-2: never pollutes CameraState)
   private currentTarget = new Vector3(6, 0.6, 6.5);
   private targetGoal = new Vector3(6, 0.6, 6.5);
   private currentDistance = 25;
   private distanceGoal = 25;
-  private currentYawDeg = 45;
-  private currentPitchDeg = 45;
+  private currentYawDeg = DEFAULT_CAMERA_YAW_DEG;
+  private currentPitchDeg = DEFAULT_CAMERA_PITCH_DEG;
+  private currentYawOffsetDeg = 0;
+  private targetYawOffsetDeg = 0;
+  private currentPitchOffsetDeg = 0;
+  private targetPitchOffsetDeg = 0;
+  private lastCameraMode: CameraState['mode'] = 'Overview';
   private lastTransitionId = -1;
   private activeAnimTransitionId: number | null = null;
   private transitionStartTimeMs = 0;
@@ -245,6 +272,8 @@ export class DormScene3DEngine {
     this.minZoom = options.minZoom;
     this.maxZoom = options.maxZoom;
     this.zoomEnabled = options.zoomEnabled;
+    this.deviceProfile = options.initialCameraState.deviceProfile;
+    this.lastCameraMode = options.initialCameraState.mode;
     this.isHomeActive = options.isHomeActive;
     this.coreVisuals = options.initialCoreVisuals;
     // Single source of truth for visibility (R-05): synced from DormOSClockContext via ClockRefBridge
@@ -359,6 +388,7 @@ export class DormScene3DEngine {
         );
         return { zoom: cur.zoom, minZoom: this.minZoom, maxZoom: this.maxZoom };
       },
+      getDeviceProfile: () => this.deviceProfile,
       getPanStartTarget: () => this.currentTarget,
       getPanScale: () => (this.currentDistance / 25) * 0.018,
       onWheelZoom: (deltaY) => {
@@ -373,9 +403,17 @@ export class DormScene3DEngine {
         );
         this.callbacks.onLinearZoomChange?.(nextZoom, { immediate: true });
       },
+      onPinchZoom: (nextZoom) => {
+        const clamped = Math.min(this.maxZoom, Math.max(this.minZoom, nextZoom));
+        this.callbacks.onLinearZoomChange?.(clamped, { immediate: true });
+      },
       onPanDelta: (startTarget, dx, dy, scale) => {
-        const worldDx = (-dx - dy) * scale;
-        const worldDz = (dx - dy) * scale;
+        const yawRad = (this.currentYawDeg * Math.PI) / 180;
+        const cosY = Math.cos(yawRad);
+        const sinY = Math.sin(yawRad);
+        // Project screen drag along camera right & horizontal forward vectors so pan stays natural under micro-rotation
+        const worldDx = (-dx * cosY - dy * sinY) * scale * Math.SQRT2;
+        const worldDz = (dx * sinY - dy * cosY) * scale * Math.SQRT2;
         const nextTarget = {
           x: startTarget.x + worldDx,
           y: startTarget.y,
@@ -385,17 +423,43 @@ export class DormScene3DEngine {
           { target: nextTarget, distance: this.currentDistance },
           { minZoom: this.minZoom, maxZoom: this.maxZoom },
         );
+        // S6-LOG-12 (A-06): pass actual runtime deviceProfile (no hardcoded 'pc')
         const clampedPose = cameraStateTo3DPose(
           {
             zoom: mapped.zoom,
             centerX: mapped.centerX,
             centerY: mapped.centerY,
-            deviceProfile: 'pc',
+            deviceProfile: this.deviceProfile,
           },
           { minZoom: this.minZoom, maxZoom: this.maxZoom },
+          {
+            yawOffsetDeg: this.targetYawOffsetDeg,
+            pitchOffsetDeg: this.targetPitchOffsetDeg,
+          },
         );
         this.applyPoseImmediate(clampedPose);
         this.callbacks.onManualPanChange?.(mapped.viewBox, mapped.zoom);
+      },
+      onMicroRotateDelta: (dYawDeg, dPitchDeg) => {
+        const next = applyMicroRotationDelta(
+          {
+            yawOffsetDeg: this.targetYawOffsetDeg,
+            pitchOffsetDeg: this.targetPitchOffsetDeg,
+          },
+          dYawDeg,
+          dPitchDeg,
+          this.deviceProfile,
+        );
+        this.targetYawOffsetDeg = next.yawOffsetDeg;
+        this.targetPitchOffsetDeg = next.pitchOffsetDeg;
+        if (prefersReducedMotion()) {
+          this.currentYawOffsetDeg = next.yawOffsetDeg;
+          this.currentPitchOffsetDeg = next.pitchOffsetDeg;
+          this.updateCameraTransform();
+        }
+      },
+      onRecenterMicroRotation: (reason) => {
+        this.recenterMicroRotation(reason);
       },
       onManualInteractingChange: (interacting) => {
         this.callbacks.onManualInteractingChange?.(interacting);
@@ -496,10 +560,41 @@ export class DormScene3DEngine {
     maxZoom: number,
     zoomEnabled: boolean,
   ): void {
+    const wasEnabled = this.zoomEnabled;
     this.minZoom = minZoom;
     this.maxZoom = maxZoom;
     this.zoomEnabled = zoomEnabled;
     this.inputController?.setState(this.isHomeActive, this.zoomEnabled);
+    // Q-2: Forced overview / zoom lock recenters micro-rotation smoothly
+    if (wasEnabled && !zoomEnabled) {
+      this.recenterMicroRotation('forced_overview');
+    }
+  }
+
+  public setRuntimeRenderMode(mode: RuntimeRenderMode): void {
+    this.runtimeRenderMode = mode;
+    if (mode === 'svg_fallback') {
+      this.recenterMicroRotation('reset_or_mode_or_mobile', true);
+    }
+  }
+
+  public setLabelElements(elements: Record<string, HTMLElement | null>): void {
+    this.labelElements = elements;
+    this.lastLabelTransformCache = {};
+  }
+
+  public recenterMicroRotation(
+    reason: MicroRotationRecenterReason,
+    immediate = false,
+  ): void {
+    const zero = recenterMicroRotation(reason);
+    this.targetYawOffsetDeg = zero.yawOffsetDeg;
+    this.targetPitchOffsetDeg = zero.pitchOffsetDeg;
+    if (immediate || prefersReducedMotion()) {
+      this.currentYawOffsetDeg = 0;
+      this.currentPitchOffsetDeg = 0;
+      this.updateCameraTransform();
+    }
   }
 
   public syncCoreVisuals(next: CoreVisualSnapshot): void {
@@ -546,12 +641,51 @@ export class DormScene3DEngine {
     if (this.disposed) {
       return;
     }
-    const pose = cameraStateTo3DPose(cameraState, {
-      minZoom: this.minZoom,
-      maxZoom: this.maxZoom,
-    });
+
+    const prevProfile = this.deviceProfile;
+    this.deviceProfile = cameraState.deviceProfile;
+
+    // Q-2: Narrowing viewport into mobile strictly disables and resets micro-rotation
+    if (cameraState.deviceProfile === 'mobile') {
+      this.recenterMicroRotation(
+        'reset_or_mode_or_mobile',
+        prevProfile === 'mobile',
+      );
+    }
 
     const transitionChanged = cameraState.transitionId !== this.lastTransitionId;
+    const modeChanged = cameraState.mode !== this.lastCameraMode;
+    this.lastCameraMode = cameraState.mode;
+
+    // Q-2: HUD Overview / FollowHuman triggers smooth micro-rotation recenter
+    if (
+      (transitionChanged || modeChanged) &&
+      (cameraState.mode === 'Overview' || cameraState.mode === 'FollowHuman')
+    ) {
+      this.recenterMicroRotation(
+        cameraState.mode === 'Overview' ? 'overview' : 'follow_human',
+      );
+    }
+
+    const clampedMicro = clampMicroRotationForDevice(
+      {
+        yawOffsetDeg: this.targetYawOffsetDeg,
+        pitchOffsetDeg: this.targetPitchOffsetDeg,
+      },
+      this.deviceProfile,
+    );
+    this.targetYawOffsetDeg = clampedMicro.yawOffsetDeg;
+    this.targetPitchOffsetDeg = clampedMicro.pitchOffsetDeg;
+
+    const pose = cameraStateTo3DPose(
+      cameraState,
+      {
+        minZoom: this.minZoom,
+        maxZoom: this.maxZoom,
+      },
+      clampedMicro,
+    );
+
     this.lastTransitionId = cameraState.transitionId;
 
     if (
@@ -571,8 +705,6 @@ export class DormScene3DEngine {
     this.transitionStartDistance = this.currentDistance;
     this.targetGoal.set(pose.target.x, pose.target.y, pose.target.z);
     this.distanceGoal = pose.distance;
-    this.currentYawDeg = pose.yawDeg;
-    this.currentPitchDeg = pose.pitchDeg;
     this.transitionStartTimeMs = performance.now();
     this.transitionDurationMs = Math.max(160, cameraState.transitionDurationMs);
     this.activeAnimTransitionId = cameraState.transitionId;
@@ -592,8 +724,6 @@ export class DormScene3DEngine {
     this.targetGoal.copy(this.currentTarget);
     this.currentDistance = pose.distance;
     this.distanceGoal = pose.distance;
-    this.currentYawDeg = pose.yawDeg;
-    this.currentPitchDeg = pose.pitchDeg;
     this.transitionDurationMs = 0;
     this.activeAnimTransitionId = null;
     this.updateCameraTransform();
@@ -603,6 +733,8 @@ export class DormScene3DEngine {
     if (!this.camera) {
       return;
     }
+    this.currentYawDeg = DEFAULT_CAMERA_YAW_DEG + this.currentYawOffsetDeg;
+    this.currentPitchDeg = DEFAULT_CAMERA_PITCH_DEG + this.currentPitchOffsetDeg;
     const yawRad = (this.currentYawDeg * Math.PI) / 180;
     const pitchRad = (this.currentPitchDeg * Math.PI) / 180;
     const horiz = this.currentDistance * Math.cos(pitchRad);
@@ -613,6 +745,7 @@ export class DormScene3DEngine {
       this.currentTarget.z + horiz * Math.cos(yawRad),
     );
     this.camera.lookAt(this.currentTarget);
+    this.camera.updateMatrixWorld();
   }
 
   public resize(): void {
@@ -727,6 +860,22 @@ export class DormScene3DEngine {
       }
     }
 
+    // Smooth damped micro-rotation convergence (D-3 / Q-2)
+    const yawDiff = this.targetYawOffsetDeg - this.currentYawOffsetDeg;
+    const pitchDiff = this.targetPitchOffsetDeg - this.currentPitchOffsetDeg;
+    if (Math.abs(yawDiff) > 0.01 || Math.abs(pitchDiff) > 0.01) {
+      const damp = dtSeconds > 0 ? 1 - Math.exp(-dtSeconds * 11) : 1;
+      this.currentYawOffsetDeg += yawDiff * damp;
+      this.currentPitchOffsetDeg += pitchDiff * damp;
+      if (Math.abs(this.targetYawOffsetDeg - this.currentYawOffsetDeg) <= 0.02) {
+        this.currentYawOffsetDeg = this.targetYawOffsetDeg;
+      }
+      if (Math.abs(this.targetPitchOffsetDeg - this.currentPitchOffsetDeg) <= 0.02) {
+        this.currentPitchOffsetDeg = this.targetPitchOffsetDeg;
+      }
+      this.updateCameraTransform();
+    }
+
     // Read 1Hz simMinutes from ClockRefBridge (0 React re-renders)
     const simMinutes = this.clockRef.current.simMinutes;
     const weather = this.coreVisuals.weather;
@@ -746,6 +895,7 @@ export class DormScene3DEngine {
     this.entitiesRig?.updateFrame(dtSeconds, this.elapsedSeconds);
 
     this.renderer.render(this.scene, this.camera);
+    this.syncProjectedLabels();
 
     // Lightweight throttled DOM telemetry (zero React renders)
     if (
@@ -757,6 +907,9 @@ export class DormScene3DEngine {
       this.canvas.dataset.triangles = String(
         this.renderer.info.render.triangles,
       );
+      this.canvas.dataset.yawOffset = this.currentYawOffsetDeg.toFixed(1);
+      this.canvas.dataset.pitchOffset = this.currentPitchOffsetDeg.toFixed(1);
+      this.canvas.dataset.deviceProfile = this.deviceProfile;
       if (envState) {
         this.canvas.dataset.daylight = String(envState.daylightFactor);
         this.canvas.dataset.sunElevation = String(envState.sunElevationDeg);
@@ -767,6 +920,71 @@ export class DormScene3DEngine {
         this.canvas.dataset.entityState = JSON.stringify(
           this.entitiesRig.getEntityTelemetry(),
         );
+      }
+    }
+  }
+
+  private syncProjectedLabels(): void {
+    if (!this.camera || !this.entitiesRig) {
+      return;
+    }
+    const width = this.container.clientWidth;
+    const height = this.container.clientHeight;
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+
+    const entTel = this.entitiesRig.getEntityTelemetry();
+    const humanAnchor = this.entitiesRig.getHumanLabelAnchor();
+    const carAnchor = this.entitiesRig.getCarLabelAnchor();
+
+    const anchors: ProjectedLabelAnchor[] = [
+      { id: 'room_living', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.living },
+      { id: 'room_bedroom', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.bedroom },
+      { id: 'room_study', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.study },
+      { id: 'room_entryway', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.entryway },
+      { id: 'room_garage', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.garage },
+      {
+        id: 'entity_human',
+        kind: 'human',
+        worldPos: { x: humanAnchor.x, y: humanAnchor.y, z: humanAnchor.z },
+        visible:
+          entTel.visibilityContract.showStandingHuman ||
+          entTel.visibilityContract.showHumanInCar,
+      },
+      {
+        id: 'entity_car',
+        kind: 'car',
+        worldPos: { x: carAnchor.x, y: carAnchor.y, z: carAnchor.z },
+        visible: true,
+      },
+    ];
+
+    const projected = projectLabelsToViewport(
+      anchors,
+      this.camera,
+      width,
+      height,
+      this.runtimeRenderMode,
+    );
+
+    for (const item of projected) {
+      const el = this.labelElements[item.id];
+      if (!el) continue;
+      const cacheKey = item.visible
+        ? `1:${Math.round(item.screenX)}:${Math.round(item.screenY)}`
+        : '0';
+      if (this.lastLabelTransformCache[item.id] === cacheKey) {
+        continue;
+      }
+      this.lastLabelTransformCache[item.id] = cacheKey;
+      if (!item.visible) {
+        el.style.opacity = '0';
+        el.dataset.visible = 'false';
+      } else {
+        el.style.transform = `translate3d(${item.screenX}px, ${item.screenY}px, 0) translate(-50%, -50%)`;
+        el.style.opacity = '1';
+        el.dataset.visible = 'true';
       }
     }
   }

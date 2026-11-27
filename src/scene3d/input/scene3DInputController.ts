@@ -5,6 +5,11 @@ import {
   Vector2,
   Vector3,
 } from 'three';
+import {
+  clampMicroRotationForDevice,
+  type MicroRotationOffset,
+} from '../../core/camera3DAdapter';
+import type { DeviceProfile } from '../../core/cameraController';
 import type { RoomId } from '../../types/dormos';
 
 export type PickedTarget =
@@ -12,6 +17,33 @@ export type PickedTarget =
   | { kind: 'vehicle'; roomId: 'garage' }
   | { kind: 'room'; roomId: RoomId }
   | null;
+
+export type TwoFingerGestureMode =
+  | 'undecided'
+  | 'pinch_zoom'
+  | 'twist_rotate'
+  | 'two_finger_pan';
+
+export type MicroRotationRecenterReason =
+  | 'double_click_blank'
+  | 'overview'
+  | 'follow_human'
+  | 'forced_overview'
+  | 'reset_or_mode_or_mobile';
+
+export interface TwoFingerGestureSample {
+  d0: number;
+  d: number;
+  theta0: number;
+  theta: number;
+  m0x: number;
+  m0y: number;
+  mx: number;
+  my: number;
+  zoom: number;
+  minZoom: number;
+  deviceProfile: DeviceProfile;
+}
 
 export interface Scene3DInputControllerOptions {
   canvas: HTMLCanvasElement;
@@ -22,25 +54,123 @@ export interface Scene3DInputControllerOptions {
     rooms: Object3D[];
   };
   getZoomState: () => { zoom: number; minZoom: number; maxZoom: number };
+  getDeviceProfile: () => DeviceProfile;
   getPanStartTarget: () => Vector3;
   getPanScale: () => number;
   onWheelZoom: (deltaY: number) => void;
-  onPanDelta: (startTarget: Vector3, dxPx: number, dyPx: number, scale: number) => void;
+  onPinchZoom?: (nextZoom: number) => void;
+  onPanDelta: (
+    startTarget: Vector3,
+    dxPx: number,
+    dyPx: number,
+    scale: number,
+  ) => void;
+  onMicroRotateDelta?: (dYawDeg: number, dPitchDeg: number) => void;
+  onRecenterMicroRotation?: (reason: MicroRotationRecenterReason) => void;
   onManualInteractingChange?: (interacting: boolean) => void;
   onHoverChange?: (target: PickedTarget) => void;
   onSelectDevice?: (deviceId: string, roomId: RoomId) => void;
   onSelectRoom?: (roomId: RoomId) => void;
 }
 
-const CLICK_DRAG_THRESHOLD_PX = 6;
-const POST_DRAG_CLICK_SUPPRESS_MS = 180;
+export const CLICK_DRAG_THRESHOLD_PX = 6;
+export const POST_DRAG_CLICK_SUPPRESS_MS = 180;
+export const DOUBLE_CLICK_MAX_MS = 300;
+export const DOUBLE_CLICK_MAX_DIST_PX = 10;
+
+// Q-2 PAD two-finger gesture priority thresholds
+export const PAD_PINCH_REL_THRESHOLD = 0.08;
+export const PAD_PINCH_ABS_THRESHOLD_PX = 12;
+export const PAD_TWIST_THRESHOLD_RAD = 0.14; // ~8 deg
+export const PAD_PAN_THRESHOLD_PX = 10;
+
+function shortestAngleDiffRad(a: number, b: number): number {
+  let d = a - b;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
 
 /**
- * M6.2 Raycasting & pointer interaction controller:
- * - Strict picking priority: Device > Vehicle (M6.3 hook) > Room Floor
- * - Distinguishes tap/click selection (< 6px) from zoomed pan drag (>= 6px)
- * - Enforces `isHomeActive` and `zoomEnabled` lifecycle boundaries cleanly
- * (M6.4 will extend this controller with PC/PAD/Mobile micro-rotation & touch gestures.)
+ * Pure Q-2 two-finger gesture classifier with strict mutually exclusive priority:
+ * - Mobile: Pinch Zoom ONLY (micro-rotation twist is strictly disabled).
+ * - PAD:
+ *   1. Pinch Zoom: `|d - d0| / max(d0, 1) >= 0.08` OR `|d - d0| >= 12px`
+ *   2. Two-Finger Twist: `|Δθ| >= 0.14 rad (~8°)` (only if Pinch did not trigger)
+ *   3. Two-Finger Pan: `|m - m0| >= 10px` AND `zoom > minZoom + 0.02`
+ */
+export function classifyTwoFingerGesture(
+  sample: TwoFingerGestureSample,
+): TwoFingerGestureMode {
+  const absDeltaD = Math.abs(sample.d - sample.d0);
+  const relDeltaD = absDeltaD / Math.max(sample.d0, 1);
+
+  // Priority 1: Pinch Zoom
+  if (
+    relDeltaD >= PAD_PINCH_REL_THRESHOLD ||
+    absDeltaD >= PAD_PINCH_ABS_THRESHOLD_PX
+  ) {
+    return 'pinch_zoom';
+  }
+
+  // Mobile strictly disables micro-rotation twist & two-finger pan
+  if (sample.deviceProfile === 'mobile') {
+    return 'undecided';
+  }
+
+  // Priority 2 (PAD/PC): Two-Finger Twist
+  const absDeltaTheta = Math.abs(
+    shortestAngleDiffRad(sample.theta, sample.theta0),
+  );
+  if (absDeltaTheta >= PAD_TWIST_THRESHOLD_RAD) {
+    return 'twist_rotate';
+  }
+
+  // Priority 3 (PAD/PC): Two-Finger Pan when zoomed in
+  const midDist = Math.hypot(sample.mx - sample.m0x, sample.my - sample.m0y);
+  if (midDist >= PAD_PAN_THRESHOLD_PX && sample.zoom > sample.minZoom + 0.02) {
+    return 'two_finger_pan';
+  }
+
+  return 'undecided';
+}
+
+/**
+ * Pure helper applying a micro-rotation delta with device-aware hard clamping
+ * (Yaw [-35°, +35°], Pitch [32°, 62°] -> offset [-13°, +17°], Mobile -> (0,0)).
+ */
+export function applyMicroRotationDelta(
+  current: MicroRotationOffset,
+  dYawDeg: number,
+  dPitchDeg: number,
+  deviceProfile: DeviceProfile,
+): MicroRotationOffset {
+  return clampMicroRotationForDevice(
+    {
+      yawOffsetDeg: current.yawOffsetDeg + dYawDeg,
+      pitchOffsetDeg: current.pitchOffsetDeg + dPitchDeg,
+    },
+    deviceProfile,
+  );
+}
+
+/**
+ * Pure helper representing all 5 Q-2 recenter triggers returning exact zero offset.
+ */
+export function recenterMicroRotation(
+  _reason: MicroRotationRecenterReason,
+): MicroRotationOffset {
+  return { yawOffsetDeg: 0, pitchOffsetDeg: 0 };
+}
+
+/**
+ * M6.2–M6.4 Raycasting & multi-device pointer/touch interaction controller (Q-2):
+ * - Strict picking priority: Device > Vehicle > Room Floor
+ * - PC: zoomed left-drag pan, overview left-drag micro-rotate, any-zoom right-drag micro-rotate,
+ *   canvas-scoped `contextmenu` isolation (only while `isHomeActive && zoomEnabled`)
+ * - PAD: two-finger undecided window locking strictly in priority Pinch > Twist > Pan
+ * - Mobile: micro-rotation disabled; tap/pan/pinch strictly obey `zoomEnabled` gate
+ * - Double-click blank 3D space (<= 300ms, < 10px, no device/vehicle hit) triggers smooth recenter
  */
 export class Scene3DInputController {
   private readonly options: Scene3DInputControllerOptions;
@@ -51,36 +181,84 @@ export class Scene3DInputController {
   private zoomEnabled = true;
   private disposed = false;
 
+  // Pointer (mouse / pen) session state
   private pointerDownActive = false;
   private activePointerId: number | null = null;
+  private pointerDownButton = 0;
   private downClientX = 0;
   private downClientY = 0;
-  private isDraggingPan = false;
+  private lastRotateClientX = 0;
+  private lastRotateClientY = 0;
+  private activeDragMode: 'none' | 'pan' | 'rotate' = 'none';
   private panAllowedForSession = false;
+  private rotateAllowedForSession = false;
   private panStartTarget = new Vector3();
   private suppressClickUntilMs = 0;
+
+  // Double-click blank space recenter tracking (<= 300ms, < 10px)
+  private lastBlankClickTimeMs = 0;
+  private lastBlankClickX = 0;
+  private lastBlankClickY = 0;
+
+  // Touch (PAD / Mobile) session state
+  private touchActive = false;
+  private twoFingerMode: TwoFingerGestureMode = 'undecided';
+  private twoFingerStartDist = 0;
+  private twoFingerStartAngle = 0;
+  private twoFingerLastAngle = 0;
+  private twoFingerStartMidX = 0;
+  private twoFingerStartMidY = 0;
+  private twoFingerStartZoom = 1;
+  private twoFingerStartTarget = new Vector3();
+  private singleTouchMoved = false;
+  private singleTouchStartX = 0;
+  private singleTouchStartY = 0;
+  private singleTouchStartTarget = new Vector3();
+  private singleTouchPanAllowed = false;
 
   private lastHoveredKey = '';
 
   private readonly handleWheelBound: (e: WheelEvent) => void;
+  private readonly handleContextMenuBound: (e: MouseEvent) => void;
   private readonly handlePointerDownBound: (e: PointerEvent) => void;
   private readonly handlePointerMoveBound: (e: PointerEvent) => void;
   private readonly handlePointerUpBound: (e: Event) => void;
   private readonly handlePointerLeaveBound: () => void;
+  private readonly handleTouchStartBound: (e: TouchEvent) => void;
+  private readonly handleTouchMoveBound: (e: TouchEvent) => void;
+  private readonly handleTouchEndBound: (e: TouchEvent) => void;
 
   constructor(options: Scene3DInputControllerOptions) {
     this.options = options;
 
     this.handleWheelBound = (e: WheelEvent) => this.onWheel(e);
+    this.handleContextMenuBound = (e: MouseEvent) => this.onContextMenu(e);
     this.handlePointerDownBound = (e: PointerEvent) => this.onPointerDown(e);
     this.handlePointerMoveBound = (e: PointerEvent) => this.onPointerMove(e);
     this.handlePointerUpBound = (e: Event) => this.onPointerUp(e);
     this.handlePointerLeaveBound = () => this.clearHover();
+    this.handleTouchStartBound = (e: TouchEvent) => this.onTouchStart(e);
+    this.handleTouchMoveBound = (e: TouchEvent) => this.onTouchMove(e);
+    this.handleTouchEndBound = (e: TouchEvent) => this.onTouchEnd(e);
 
     const { canvas } = this.options;
     canvas.addEventListener('wheel', this.handleWheelBound, { passive: false });
+    // Q-2 hard redline: contextmenu bound ONLY on the 3D <canvas>, NEVER on document/window
+    canvas.addEventListener('contextmenu', this.handleContextMenuBound);
     canvas.addEventListener('pointerdown', this.handlePointerDownBound);
     canvas.addEventListener('pointerleave', this.handlePointerLeaveBound);
+    canvas.addEventListener('touchstart', this.handleTouchStartBound, {
+      passive: false,
+    });
+    canvas.addEventListener('touchmove', this.handleTouchMoveBound, {
+      passive: false,
+    });
+    canvas.addEventListener('touchend', this.handleTouchEndBound, {
+      passive: false,
+    });
+    canvas.addEventListener('touchcancel', this.handleTouchEndBound, {
+      passive: false,
+    });
 
     if (typeof window !== 'undefined') {
       window.addEventListener('pointermove', this.handlePointerMoveBound);
@@ -96,7 +274,7 @@ export class Scene3DInputController {
     if (!isHomeActive) {
       this.cancelActiveSession();
       this.clearHover();
-    } else if (!zoomEnabled && this.isDraggingPan) {
+    } else if (!zoomEnabled && (this.activeDragMode !== 'none' || this.touchActive)) {
       this.cancelActiveSession();
     }
   }
@@ -143,7 +321,7 @@ export class Scene3DInputController {
       }
     }
 
-    // Priority 2: Vehicle (hook reserved for M6.3 entitiesBuilder)
+    // Priority 2: Vehicle (DormEV at/entering bay)
     if (layers.vehicles.length > 0) {
       const vehicleHits = this.raycaster.intersectObjects(layers.vehicles, true);
       if (vehicleHits.length > 0) {
@@ -190,13 +368,13 @@ export class Scene3DInputController {
       this.lastHoveredKey = '';
       this.options.onHoverChange?.(null);
     }
-    if (!this.isDraggingPan) {
+    if (this.activeDragMode === 'none') {
       this.options.canvas.style.cursor = 'default';
     }
   }
 
   private updateCursor(hovered: PickedTarget): void {
-    if (this.isDraggingPan) {
+    if (this.activeDragMode !== 'none') {
       this.options.canvas.style.cursor = 'grabbing';
       return;
     }
@@ -205,8 +383,23 @@ export class Scene3DInputController {
       return;
     }
     const { zoom, minZoom } = this.options.getZoomState();
+    const profile = this.options.getDeviceProfile();
     this.options.canvas.style.cursor =
-      this.zoomEnabled && zoom > minZoom + 0.02 ? 'grab' : 'default';
+      this.zoomEnabled && (zoom > minZoom + 0.02 || profile === 'pc')
+        ? 'grab'
+        : 'default';
+  }
+
+  private onContextMenu(e: MouseEvent): void {
+    if (
+      this.disposed ||
+      !this.isHomeActive ||
+      !this.zoomEnabled ||
+      this.options.getDeviceProfile() !== 'pc'
+    ) {
+      return;
+    }
+    e.preventDefault();
   }
 
   private onWheel(e: WheelEvent): void {
@@ -218,55 +411,142 @@ export class Scene3DInputController {
   }
 
   private onPointerDown(e: PointerEvent): void {
-    if (!this.isHomeActive || this.disposed || e.button !== 0) {
+    if (
+      !this.isHomeActive ||
+      this.disposed ||
+      this.touchActive ||
+      e.pointerType === 'touch'
+    ) {
       return;
     }
+    if (e.button !== 0 && e.button !== 2) {
+      return;
+    }
+
+    const profile = this.options.getDeviceProfile();
+    const { zoom, minZoom } = this.options.getZoomState();
+    const isZoomed = zoom > minZoom + 0.02;
+
+    if (e.button === 2) {
+      // Right-button micro-rotation is PC-only and requires zoomEnabled
+      if (!this.zoomEnabled || profile !== 'pc') {
+        return;
+      }
+      this.pointerDownActive = true;
+      this.activePointerId = e.pointerId;
+      this.pointerDownButton = 2;
+      this.downClientX = e.clientX;
+      this.downClientY = e.clientY;
+      this.lastRotateClientX = e.clientX;
+      this.lastRotateClientY = e.clientY;
+      this.activeDragMode = 'none';
+      this.panAllowedForSession = false;
+      this.rotateAllowedForSession = true;
+      return;
+    }
+
+    // Left button (button === 0)
     this.pointerDownActive = true;
     this.activePointerId = e.pointerId;
+    this.pointerDownButton = 0;
     this.downClientX = e.clientX;
     this.downClientY = e.clientY;
-    this.isDraggingPan = false;
-
-    const { zoom, minZoom } = this.options.getZoomState();
-    this.panAllowedForSession = this.zoomEnabled && zoom > minZoom + 0.02;
+    this.lastRotateClientX = e.clientX;
+    this.lastRotateClientY = e.clientY;
+    this.activeDragMode = 'none';
+    this.panAllowedForSession = this.zoomEnabled && isZoomed;
+    // Q-2: PC overview left-drag (zoom <= minZoom + 0.02) enters finite damped micro-rotation
+    this.rotateAllowedForSession =
+      this.zoomEnabled && profile === 'pc' && !isZoomed;
     this.panStartTarget.copy(this.options.getPanStartTarget());
   }
 
   private onPointerMove(e: PointerEvent): void {
-    if (!this.isHomeActive || this.disposed) {
+    if (!this.isHomeActive || this.disposed || this.touchActive) {
+      return;
+    }
+    if (e.pointerType === 'touch') {
       return;
     }
 
     if (this.pointerDownActive && e.pointerId === this.activePointerId) {
       const dx = e.clientX - this.downClientX;
       const dy = e.clientY - this.downClientY;
-      if (
-        this.panAllowedForSession &&
-        this.zoomEnabled &&
-        (this.isDraggingPan || Math.hypot(dx, dy) >= CLICK_DRAG_THRESHOLD_PX)
-      ) {
-        if (!this.isDraggingPan) {
-          this.isDraggingPan = true;
+      const dist = Math.hypot(dx, dy);
+
+      if (this.activeDragMode === 'none' && dist >= CLICK_DRAG_THRESHOLD_PX) {
+        if (this.rotateAllowedForSession && this.zoomEnabled) {
+          this.activeDragMode = 'rotate';
+          this.clearHover();
+          this.options.onManualInteractingChange?.(true);
+          this.options.canvas.style.cursor = 'grabbing';
+        } else if (this.panAllowedForSession && this.zoomEnabled) {
+          this.activeDragMode = 'pan';
           this.clearHover();
           this.options.onManualInteractingChange?.(true);
           this.options.canvas.style.cursor = 'grabbing';
         }
+      }
+
+      if (this.activeDragMode === 'pan' && this.zoomEnabled) {
         this.options.onPanDelta(
           this.panStartTarget,
           dx,
           dy,
           this.options.getPanScale(),
         );
+      } else if (this.activeDragMode === 'rotate' && this.zoomEnabled) {
+        const stepDx = e.clientX - this.lastRotateClientX;
+        const stepDy = e.clientY - this.lastRotateClientY;
+        this.lastRotateClientX = e.clientX;
+        this.lastRotateClientY = e.clientY;
+        if (stepDx !== 0 || stepDy !== 0) {
+          this.options.onMicroRotateDelta?.(-stepDx * 0.24, stepDy * 0.18);
+        }
       }
       return;
     }
 
     // Hover raycast only when pointer is over the canvas itself (not over HUD/ControlPanel overlays)
-    if (e.target === this.options.canvas && e.pointerType !== 'touch') {
+    if (e.target === this.options.canvas) {
       const hit = this.pickAtClientPoint(e.clientX, e.clientY);
       this.applyHover(hit);
     } else if (this.lastHoveredKey !== '') {
       this.clearHover();
+    }
+  }
+
+  private handleTapPickAndDoubleClick(clientX: number, clientY: number): void {
+    const picked = this.pickAtClientPoint(clientX, clientY);
+    if (picked?.kind === 'device') {
+      this.lastBlankClickTimeMs = 0;
+      this.options.onSelectDevice?.(picked.deviceId, picked.roomId);
+      return;
+    }
+    if (picked?.kind === 'vehicle') {
+      this.lastBlankClickTimeMs = 0;
+      this.options.onSelectRoom?.('garage');
+      return;
+    }
+
+    // Q-2: Double-click blank 3D space (no device/vehicle hit, <= 300ms, < 10px) -> smooth recenter
+    const now = performance.now();
+    const isDoubleClick =
+      this.lastBlankClickTimeMs > 0 &&
+      now - this.lastBlankClickTimeMs <= DOUBLE_CLICK_MAX_MS &&
+      Math.hypot(clientX - this.lastBlankClickX, clientY - this.lastBlankClickY) <
+        DOUBLE_CLICK_MAX_DIST_PX;
+
+    if (isDoubleClick) {
+      this.lastBlankClickTimeMs = 0;
+      this.options.onRecenterMicroRotation?.('double_click_blank');
+    } else {
+      this.lastBlankClickTimeMs = now;
+      this.lastBlankClickX = clientX;
+      this.lastBlankClickY = clientY;
+      if (picked?.kind === 'room') {
+        this.options.onSelectRoom?.(picked.roomId);
+      }
     }
   }
 
@@ -279,21 +559,24 @@ export class Scene3DInputController {
       return;
     }
 
-    const wasDragging = this.isDraggingPan;
+    const prevMode = this.activeDragMode;
+    const downButton = this.pointerDownButton;
     this.pointerDownActive = false;
     this.activePointerId = null;
-    this.isDraggingPan = false;
+    this.activeDragMode = 'none';
     this.panAllowedForSession = false;
+    this.rotateAllowedForSession = false;
 
-    if (wasDragging) {
+    if (prevMode !== 'none') {
       this.suppressClickUntilMs = performance.now() + POST_DRAG_CLICK_SUPPRESS_MS;
       this.options.onManualInteractingChange?.(false);
       this.updateCursor(null);
       return;
     }
 
-    // Pure tap / click (< 6px displacement, pointerup on canvas, outside post-drag suppress window)
+    // Pure left tap / click (< 6px displacement, pointerup on canvas, outside post-drag suppress window)
     if (
+      downButton === 0 &&
       isPointerEvent &&
       e?.type === 'pointerup' &&
       e.target === this.options.canvas &&
@@ -305,28 +588,201 @@ export class Scene3DInputController {
         pe.clientY - this.downClientY,
       );
       if (dist < CLICK_DRAG_THRESHOLD_PX) {
-        const picked = this.pickAtClientPoint(pe.clientX, pe.clientY);
-        if (picked?.kind === 'device') {
-          this.options.onSelectDevice?.(picked.deviceId, picked.roomId);
-        } else if (picked?.kind === 'vehicle') {
-          this.options.onSelectRoom?.('garage');
-        } else if (picked?.kind === 'room') {
-          this.options.onSelectRoom?.(picked.roomId);
+        this.handleTapPickAndDoubleClick(pe.clientX, pe.clientY);
+      }
+    }
+  }
+
+  // =========================================================================
+  // PAD / Mobile Touch Gesture Handling (Strict Q-2 Priority & Bottom Sheet Gate)
+  // =========================================================================
+
+  private initTwoFingerSession(t0: Touch, t1: Touch): void {
+    this.twoFingerMode = 'undecided';
+    this.twoFingerStartDist = Math.hypot(
+      t1.clientX - t0.clientX,
+      t1.clientY - t0.clientY,
+    );
+    this.twoFingerStartAngle = Math.atan2(
+      t1.clientY - t0.clientY,
+      t1.clientX - t0.clientX,
+    );
+    this.twoFingerLastAngle = this.twoFingerStartAngle;
+    this.twoFingerStartMidX = (t0.clientX + t1.clientX) / 2;
+    this.twoFingerStartMidY = (t0.clientY + t1.clientY) / 2;
+    this.twoFingerStartZoom = this.options.getZoomState().zoom;
+    this.twoFingerStartTarget.copy(this.options.getPanStartTarget());
+  }
+
+  private onTouchStart(e: TouchEvent): void {
+    if (!this.isHomeActive || this.disposed) {
+      return;
+    }
+    this.touchActive = true;
+    this.clearHover();
+
+    if (e.touches.length >= 2) {
+      if (!this.zoomEnabled) {
+        return;
+      }
+      e.preventDefault();
+      this.initTwoFingerSession(e.touches[0], e.touches[1]);
+      this.singleTouchMoved = true;
+      this.options.onManualInteractingChange?.(true);
+      return;
+    }
+
+    if (e.touches.length === 1) {
+      const t = e.touches[0];
+      const { zoom, minZoom } = this.options.getZoomState();
+      this.singleTouchStartX = t.clientX;
+      this.singleTouchStartY = t.clientY;
+      this.singleTouchMoved = false;
+      this.singleTouchPanAllowed = this.zoomEnabled && zoom > minZoom + 0.02;
+      this.singleTouchStartTarget.copy(this.options.getPanStartTarget());
+    }
+  }
+
+  private onTouchMove(e: TouchEvent): void {
+    if (!this.isHomeActive || this.disposed || !this.touchActive) {
+      return;
+    }
+
+    if (e.touches.length >= 2) {
+      if (!this.zoomEnabled) {
+        return;
+      }
+      e.preventDefault();
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const angle = Math.atan2(t1.clientY - t0.clientY, t1.clientX - t0.clientX);
+      const midX = (t0.clientX + t1.clientX) / 2;
+      const midY = (t0.clientY + t1.clientY) / 2;
+      const { zoom, minZoom, maxZoom } = this.options.getZoomState();
+      const profile = this.options.getDeviceProfile();
+
+      if (this.twoFingerMode === 'undecided') {
+        this.twoFingerMode = classifyTwoFingerGesture({
+          d0: this.twoFingerStartDist,
+          d: dist,
+          theta0: this.twoFingerStartAngle,
+          theta: angle,
+          m0x: this.twoFingerStartMidX,
+          m0y: this.twoFingerStartMidY,
+          mx: midX,
+          my: midY,
+          zoom,
+          minZoom,
+          deviceProfile: profile,
+        });
+        if (this.twoFingerMode === 'twist_rotate') {
+          this.twoFingerLastAngle = angle;
         }
+      }
+
+      if (this.twoFingerMode === 'pinch_zoom') {
+        const scale = dist / Math.max(this.twoFingerStartDist, 1);
+        const nextZoom = Math.min(
+          maxZoom,
+          Math.max(minZoom, this.twoFingerStartZoom * scale),
+        );
+        this.options.onPinchZoom?.(nextZoom);
+      } else if (this.twoFingerMode === 'twist_rotate' && profile !== 'mobile') {
+        const dRad = shortestAngleDiffRad(angle, this.twoFingerLastAngle);
+        this.twoFingerLastAngle = angle;
+        this.options.onMicroRotateDelta?.((dRad * 180) / Math.PI, 0);
+      } else if (this.twoFingerMode === 'two_finger_pan') {
+        this.options.onPanDelta(
+          this.twoFingerStartTarget,
+          midX - this.twoFingerStartMidX,
+          midY - this.twoFingerStartMidY,
+          this.options.getPanScale(),
+        );
+      }
+      return;
+    }
+
+    if (e.touches.length === 1 && this.singleTouchPanAllowed && this.zoomEnabled) {
+      const t = e.touches[0];
+      const dx = t.clientX - this.singleTouchStartX;
+      const dy = t.clientY - this.singleTouchStartY;
+      if (this.singleTouchMoved || Math.hypot(dx, dy) >= CLICK_DRAG_THRESHOLD_PX) {
+        if (!this.singleTouchMoved) {
+          this.singleTouchMoved = true;
+          this.options.onManualInteractingChange?.(true);
+        }
+        e.preventDefault();
+        this.options.onPanDelta(
+          this.singleTouchStartTarget,
+          dx,
+          dy,
+          this.options.getPanScale(),
+        );
+      }
+    }
+  }
+
+  private onTouchEnd(e: TouchEvent): void {
+    if (!this.touchActive) {
+      return;
+    }
+    if (e.touches.length >= 2) {
+      return;
+    }
+    if (e.touches.length === 1) {
+      // Dropped from 2 fingers to 1 finger -> lock out click for 180ms
+      this.twoFingerMode = 'undecided';
+      this.singleTouchMoved = true;
+      this.suppressClickUntilMs = performance.now() + POST_DRAG_CLICK_SUPPRESS_MS;
+      return;
+    }
+
+    // All fingers lifted
+    const hadTwoFinger = this.twoFingerMode !== 'undecided';
+    const wasMoved = this.singleTouchMoved;
+    this.touchActive = false;
+    this.twoFingerMode = 'undecided';
+    this.singleTouchPanAllowed = false;
+    this.singleTouchMoved = false;
+
+    if (hadTwoFinger || wasMoved) {
+      this.suppressClickUntilMs = performance.now() + POST_DRAG_CLICK_SUPPRESS_MS;
+      this.options.onManualInteractingChange?.(false);
+      return;
+    }
+
+    if (
+      e.type === 'touchend' &&
+      e.changedTouches.length > 0 &&
+      performance.now() >= this.suppressClickUntilMs
+    ) {
+      const ct = e.changedTouches[0];
+      const dist = Math.hypot(
+        ct.clientX - this.singleTouchStartX,
+        ct.clientY - this.singleTouchStartY,
+      );
+      if (dist < CLICK_DRAG_THRESHOLD_PX) {
+        this.handleTapPickAndDoubleClick(ct.clientX, ct.clientY);
       }
     }
   }
 
   public cancelActiveSession(): void {
-    if (!this.pointerDownActive && !this.isDraggingPan) {
-      return;
-    }
-    const wasDragging = this.isDraggingPan;
+    const hadInteraction =
+      this.activeDragMode !== 'none' ||
+      this.twoFingerMode !== 'undecided' ||
+      this.singleTouchMoved;
     this.pointerDownActive = false;
     this.activePointerId = null;
-    this.isDraggingPan = false;
+    this.activeDragMode = 'none';
     this.panAllowedForSession = false;
-    if (wasDragging) {
+    this.rotateAllowedForSession = false;
+    this.touchActive = false;
+    this.twoFingerMode = 'undecided';
+    this.singleTouchMoved = false;
+    this.singleTouchPanAllowed = false;
+    if (hadInteraction) {
       this.options.onManualInteractingChange?.(false);
     }
     this.options.canvas.style.cursor = 'default';
@@ -342,8 +798,13 @@ export class Scene3DInputController {
 
     const { canvas } = this.options;
     canvas.removeEventListener('wheel', this.handleWheelBound);
+    canvas.removeEventListener('contextmenu', this.handleContextMenuBound);
     canvas.removeEventListener('pointerdown', this.handlePointerDownBound);
     canvas.removeEventListener('pointerleave', this.handlePointerLeaveBound);
+    canvas.removeEventListener('touchstart', this.handleTouchStartBound);
+    canvas.removeEventListener('touchmove', this.handleTouchMoveBound);
+    canvas.removeEventListener('touchend', this.handleTouchEndBound);
+    canvas.removeEventListener('touchcancel', this.handleTouchEndBound);
 
     if (typeof window !== 'undefined') {
       window.removeEventListener('pointermove', this.handlePointerMoveBound);
