@@ -1,0 +1,99 @@
+/* === Stage 6: 3D Scene Host, HomePage Cross-Page Keep-Alive & Render Diagnostics === */
+
+.home-keepalive-host {
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.home-keepalive-host.is-active {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  height: 100%;
+}
+
+.home-keepalive-host.is-hidden {
+  display: none !important;
+}
+
+.apartment-3d-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dorm-3d-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+
+.scene3d-status-banner {
+  position: absolute;
+  top: 76px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--deep-blue);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.scene3d-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #0ea5e9;
+  flex-shrink: 0;
+}
+
+.scene3d-status-dot.is-recovering {
+  background: #f59e0b;
+  box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.22);
+}
+
+.scene3d-fallback-pill {
+  position: absolute;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 22;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--deep-blue);
+  pointer-events: auto;
+  max-width: calc(100% - 24px);
+}
+
+.scene3d-fallback-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (min-width: 761px) {
+  .scene3d-fallback-pill {
+    top: 16px;
+    left: 50%;
+  }
+}

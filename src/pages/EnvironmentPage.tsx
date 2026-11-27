@@ -1,5 +1,11 @@
 import { DAILY_SCHEDULE, resolveScheduleSlot } from '../core/humanEngine';
 import { formatSimTime } from '../core/initialState';
+import {
+  RENDER_PREF_STORAGE_KEY,
+  useRenderMode,
+  type RenderFallbackReason,
+  type RuntimeRenderMode,
+} from '../core/renderModeContext';
 import { STORAGE_KEY } from '../core/storage';
 import { useDormOSActions, useDormOSClock, useDormOSCore } from '../core/store';
 import type { WeatherKind } from '../types/dormos';
@@ -9,6 +15,20 @@ const STORAGE_LABELS: Record<string, string> = {
   recovered: '已从损坏缓存自动恢复',
   quota_exceeded: '存储配额已满（运行态降级）',
   unavailable: '本地存储不可用（内存态运行）',
+};
+
+const RUNTIME_RENDER_LABELS: Record<RuntimeRenderMode, string> = {
+  webgl_active: 'WebGL 3D 活跃',
+  webgl_recovering: 'WebGL 上下文恢复中',
+  svg_fallback: '2D SVG 交互降级',
+};
+
+const FALLBACK_REASON_LABELS: Record<Exclude<RenderFallbackReason, null>, string> = {
+  user_prefer_2d: '用户主动选择 2D 节能视图（已释放显存）',
+  webgl_unsupported: '当前浏览器或设备不支持 WebGL',
+  webgl_init_failed: 'WebGL 渲染器初始化失败，已自动降级',
+  context_lost_timeout: 'WebGL 上下文丢失超过 2 秒未恢复，已自动降级',
+  context_lost_repeated: 'WebGL 上下文累计多次丢失，已锁定安全 2D 降级',
 };
 
 const TIME_PRESETS = [
@@ -44,8 +64,25 @@ export function EnvironmentPage() {
     setHumanMode,
     resetState,
   } = useDormOSActions();
+  const {
+    preference,
+    webglSupported,
+    runtimeRenderMode,
+    fallbackReason,
+    contextLostCount,
+    activeWebGLContexts,
+    setRenderPreference,
+    retryWebGL,
+  } = useRenderMode();
+
   const { environment } = state;
   const activeSlot = resolveScheduleSlot(simMinutes);
+  const canRetry3D =
+    webglSupported &&
+    runtimeRenderMode === 'svg_fallback' &&
+    fallbackReason !== null &&
+    fallbackReason !== 'user_prefer_2d' &&
+    fallbackReason !== 'webgl_unsupported';
 
   return (
     <>
@@ -183,6 +220,78 @@ export function EnvironmentPage() {
         </div>
       </section>
 
+      <section
+        className="glass-panel card-padded"
+        aria-label="3D 与 2D 节能视图控制与渲染诊断"
+      >
+        <div className="section-header">
+          <h3 className="section-title">空间视图模式与 WebGL 渲染诊断</h3>
+          <span
+            className={`state-tag ${
+              runtimeRenderMode === 'webgl_active' ? 'on' : 'info'
+            }`}
+          >
+            {RUNTIME_RENDER_LABELS[runtimeRenderMode]}
+          </span>
+        </div>
+
+        <div className="grid-2">
+          <div className="metric-tile">
+            <span className="metric-label">3D / 2D 节能视图切换</span>
+            <div className="control-chip-row" style={{ marginTop: 4 }}>
+              <button
+                type="button"
+                className={`aqua-chip-btn${
+                  preference === 'auto_3d' && webglSupported ? ' is-active' : ''
+                }`}
+                disabled={!webglSupported}
+                onClick={() => setRenderPreference('auto_3d')}
+              >
+                自动 3D 视图
+              </button>
+              <button
+                type="button"
+                className={`aqua-chip-btn${
+                  preference === 'prefer_2d' ? ' is-active-green' : ''
+                }`}
+                onClick={() => setRenderPreference('prefer_2d')}
+              >
+                2D 节能视图
+              </button>
+              {canRetry3D && (
+                <button
+                  type="button"
+                  className="aqua-chip-btn is-active"
+                  onClick={retryWebGL}
+                >
+                  重试恢复 3D
+                </button>
+              )}
+            </div>
+            <span className="metric-sub">
+              {!webglSupported
+                ? '当前设备不支持 WebGL，3D 开关已禁用并自动保持 2D 交互视图'
+                : fallbackReason
+                  ? FALLBACK_REASON_LABELS[fallbackReason]
+                  : '3D 视图切页自动保活停帧；切 2D 节能立即释放 WebGL 显存'}
+            </span>
+          </div>
+
+          <div className="metric-tile">
+            <span className="metric-label">
+              渲染偏好存储键 · {RENDER_PREF_STORAGE_KEY}
+            </span>
+            <span className="metric-value" style={{ fontSize: 15 }}>
+              {preference === 'prefer_2d' ? 'prefer_2d（2D 节能）' : 'auto_3d（默认 3D）'}
+            </span>
+            <span className="metric-sub">
+              活跃 WebGL 上下文：{activeWebGLContexts} · 上下文丢失计数：
+              {contextLostCount} · WebGL 支持：{webglSupported ? '可用' : '不可用'}
+            </span>
+          </div>
+        </div>
+      </section>
+
       <section className="glass-panel card-padded">
         <div className="section-header">
           <h3 className="section-title">运行环境与存储诊断</h3>
@@ -203,7 +312,7 @@ export function EnvironmentPage() {
             <span className="metric-value" style={{ fontSize: 15 }}>
               {isPageVisible ? '前台活跃' : '后台已暂停'}
             </span>
-            <span className="metric-sub">切后台自动暂停时钟与自主调度</span>
+            <span className="metric-sub">切后台自动暂停时钟、自主调度与 3D 渲染帧</span>
           </div>
         </div>
 

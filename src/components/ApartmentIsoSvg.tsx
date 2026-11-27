@@ -19,6 +19,7 @@ import {
   type CameraState,
   type CameraViewBox,
 } from '../core/cameraController';
+import { resolveEntityVisibility } from '../core/entityVisibility';
 import { ACTIVITY_META, getPositionForLocation } from '../core/humanEngine';
 import { useDormOSActions, useDormOSCore } from '../core/store';
 import type {
@@ -814,11 +815,16 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
   const [entLightCx, entLightCy] = pt(2.1, 7.2, 0.2);
   const humanAnchor = getPositionForLocation(state.human.location);
   const [humanX, humanY] = pt(humanAnchor.x, humanAnchor.y, 0);
-  const humanOutside = state.human.location === 'outside';
-  const carAtHome = state.car.location !== 'away';
+  const entityVisibility = resolveEntityVisibility(state.human, state.car);
+  const carAtHome = entityVisibility.showCarAtBay;
   const humanBadgeText = `${state.human.name} · ${
     ACTIVITY_META[state.human.activity]?.shortLabel ?? '居家'
   }`;
+  const inCarBadgeText =
+    state.human.activity === 'returning'
+      ? `${state.human.name} · 返程中`
+      : `${state.human.name} · 车内就绪`;
+  const [carCabinX, carCabinY] = pt(8.1, 11.2, 1.55);
 
   const viewBoxStr = `${renderedCam.x.toFixed(2)} ${renderedCam.y.toFixed(2)} ${renderedCam.w.toFixed(2)} ${renderedCam.h.toFixed(2)}`;
   const isPannable = zoomEnabled && renderedCam.zoom > minZoom + 0.01;
@@ -1648,6 +1654,36 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
               strokeWidth={!state.car.locked || state.human.inCar ? '3.4' : '2.2'}
               strokeLinecap="round"
             />
+            {/* Seated Occupant Badge inside EV Cabin (replaces standing avatar beside bay) */}
+            {entityVisibility.showHumanInCar && (
+              <g
+                className="svg-human-in-car-badge"
+                transform={`translate(${carCabinX.toFixed(1)}, ${carCabinY.toFixed(1)})`}
+                pointerEvents="none"
+              >
+                <rect
+                  x="-48"
+                  y="-24"
+                  width="96"
+                  height="20"
+                  rx="10"
+                  fill="#ffffff"
+                  fillOpacity="0.95"
+                  stroke="#22c55e"
+                  strokeWidth="1.4"
+                />
+                <text
+                  x="0"
+                  y="-10.5"
+                  textAnchor="middle"
+                  fontSize="10"
+                  fontWeight="800"
+                  fill="#15803d"
+                >
+                  {inCarBadgeText}
+                </text>
+              </g>
+            )}
           </g>
         ) : (
           <polygon
@@ -1669,42 +1705,44 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         </text>
       </g>
 
-      {/* === VIRTUAL HUMAN AVATAR (Smoothly moves across rooms!) === */}
-      <g
-        className="svg-human-avatar"
-        style={{
-          transform: `translate(${humanX.toFixed(1)}px, ${humanY.toFixed(1)}px)`,
-          opacity: humanOutside ? 0.88 : 1,
-        }}
-        pointerEvents="none"
-      >
-        <ellipse cx="0" cy="4" rx="14" ry="6.5" fill="#0ea5e9" fillOpacity="0.26" />
-        <circle
-          cx="0"
-          cy="-18"
-          r="13.5"
-          fill={humanOutside ? '#22c55e' : 'url(#humanAeroOrb)'}
-          stroke="#ffffff"
-          strokeWidth="2.5"
-        />
-        <circle cx="-4" cy="-23" r="4" fill="#ffffff" fillOpacity="0.6" />
-        <circle cx="0" cy="-20" r="3.8" fill="#ffffff" />
-        <path d="M-6 -11 C-4 -15, 4 -15, 6 -11" stroke="#ffffff" strokeWidth="2" fill="none" strokeLinecap="round" />
-        <rect
-          x="-46"
-          y="-54"
-          width="92"
-          height="21"
-          rx="10.5"
-          fill="#ffffff"
-          fillOpacity="0.95"
-          stroke={state.human.controlMode === 'autonomous' ? '#22c55e' : '#38bdf8'}
-          strokeWidth="1.4"
-        />
-        <text x="0" y="-40" textAnchor="middle" fontSize="10.5" fontWeight="800" fill="#075985">
-          {humanBadgeText}
-        </text>
-      </g>
+      {/* === VIRTUAL HUMAN AVATAR (AUD-007: hidden when seated in car or driving away) === */}
+      {entityVisibility.svgAvatarVisible && (
+        <g
+          className="svg-human-avatar"
+          style={{
+            transform: `translate(${humanX.toFixed(1)}px, ${humanY.toFixed(1)}px)`,
+            opacity: 1,
+          }}
+          pointerEvents="none"
+        >
+          <ellipse cx="0" cy="4" rx="14" ry="6.5" fill="#0ea5e9" fillOpacity="0.26" />
+          <circle
+            cx="0"
+            cy="-18"
+            r="13.5"
+            fill="url(#humanAeroOrb)"
+            stroke="#ffffff"
+            strokeWidth="2.5"
+          />
+          <circle cx="-4" cy="-23" r="4" fill="#ffffff" fillOpacity="0.6" />
+          <circle cx="0" cy="-20" r="3.8" fill="#ffffff" />
+          <path d="M-6 -11 C-4 -15, 4 -15, 6 -11" stroke="#ffffff" strokeWidth="2" fill="none" strokeLinecap="round" />
+          <rect
+            x="-46"
+            y="-54"
+            width="92"
+            height="21"
+            rx="10.5"
+            fill="#ffffff"
+            fillOpacity="0.95"
+            stroke={state.human.controlMode === 'autonomous' ? '#22c55e' : '#38bdf8'}
+            strokeWidth="1.4"
+          />
+          <text x="0" y="-40" textAnchor="middle" fontSize="10.5" fontWeight="800" fill="#075985">
+            {humanBadgeText}
+          </text>
+        </g>
+      )}
     </svg>
   );
 });

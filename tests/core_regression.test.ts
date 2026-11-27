@@ -4,6 +4,17 @@ import {
   evaluateAutomationRulesDetailed,
 } from '../src/core/automationEngine';
 import {
+  BASE_CAMERA_DISTANCE,
+  cameraStateTo3DPose,
+  clampMicroRotationForDevice,
+  MICRO_ROTATION_PITCH_MAX_DEG,
+  MICRO_ROTATION_PITCH_MIN_DEG,
+  MICRO_ROTATION_YAW_MAX_DEG,
+  MICRO_ROTATION_YAW_MIN_DEG,
+  pose3DToCameraViewBox,
+  svgPointToIsoGrid,
+} from '../src/core/camera3DAdapter';
+import {
   applyFocusRoomToSession,
   applyHomeDeactivatedToSession,
   applyLinearZoomToSession,
@@ -26,6 +37,7 @@ import {
   ROOM_CAMERA_META,
   type DeviceZoomProfile,
 } from '../src/core/cameraController';
+import { resolveEntityVisibility } from '../src/core/entityVisibility';
 import { DormEventBus, MAX_EVENT_DEPTH } from '../src/core/eventBus';
 import {
   MAX_EVENTS_PER_CHAIN,
@@ -48,6 +60,22 @@ import {
   createInitialState,
   isSimulationClockActive,
 } from '../src/core/initialState';
+import {
+  applyRenderPreferenceChange,
+  applyResetRenderMode,
+  applyRetryWebGL,
+  applyWebGLContextLost,
+  applyWebGLContextLostTimeout,
+  applyWebGLContextRestored,
+  applyWebGLInitFailed,
+  clearRenderPreference,
+  CONTEXT_LOST_RECOVERY_TIMEOUT_MS,
+  createInitialRenderModeState,
+  loadRenderPreference,
+  MAX_CONTEXT_LOST_FAILURES,
+  RENDER_PREF_STORAGE_KEY,
+  saveRenderPreference,
+} from '../src/core/renderModeContext';
 import {
   clearPersistedState,
   isTickOnlyStateChange,
@@ -3060,6 +3088,314 @@ runTest('PF-03', 'AUD-011: Autonomous schedule slot crossing via TICK_SIMULATION
   const tick3 = dormOSReducer(tick2, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
   const coreAfter3 = selectStableCoreState(coreAfter2, tick3);
   assert.equal(coreAfter3, coreAfter2);
+});
+
+// =========================================================================
+// 10. Stage 6 M6.1 Automated Tests (S6-01, S6-03, S6-05 2D & Shared Contract)
+// =========================================================================
+
+runTest('S6-01', 'M6.1: camera3DAdapter bidirectional round-trip accuracy, zoom clamping, NaN/Infinity safety, and zero mutation', () => {
+  const pcProfile: DeviceZoomProfile = {
+    deviceProfile: 'pc',
+    interactionMode: 'mouse',
+    isLandscape: true,
+    overviewZoom: 1,
+    followHumanZoom: 1.22,
+    focusRoomZoom: 1.28,
+    minZoom: 1,
+    maxZoom: 2.2,
+    followDelayMs: 140,
+    transitionDurationMs: 700,
+  };
+  const bounds = { minZoom: pcProfile.minZoom, maxZoom: pcProfile.maxZoom };
+  const rooms: RoomId[] = ['living', 'bedroom', 'study', 'entryway', 'garage'];
+
+  // 1. All 5 room anchors round-trip with < 0.1 logical grid error & zero mutation
+  for (const roomId of rooms) {
+    const camState = buildFocusRoomState(roomId, pcProfile, 1);
+    const snapshotBefore = JSON.stringify(camState);
+    Object.freeze(camState);
+    Object.freeze(camState.viewBox);
+
+    const expectedGrid = svgPointToIsoGrid(camState.centerX, camState.centerY);
+    const pose = cameraStateTo3DPose(camState, bounds);
+    assert.ok(pose.zoom >= bounds.minZoom && pose.zoom <= bounds.maxZoom);
+    assert.ok(Number.isFinite(pose.distance) && pose.distance > 0);
+    assert.ok(
+      Number.isFinite(pose.position.x) &&
+        Number.isFinite(pose.position.y) &&
+        Number.isFinite(pose.position.z),
+    );
+
+    const recovered = pose3DToCameraViewBox(pose, bounds);
+    const recoveredGrid = svgPointToIsoGrid(recovered.centerX, recovered.centerY);
+    const gridError = Math.hypot(
+      recoveredGrid.x - expectedGrid.x,
+      recoveredGrid.y - expectedGrid.y,
+    );
+    assert.ok(
+      gridError < 0.1,
+      `Room ${roomId} round-trip grid error ${gridError} exceeded 0.1`,
+    );
+    assert.ok(Math.abs(recovered.zoom - camState.zoom) < 0.01);
+    assert.equal(JSON.stringify(camState), snapshotBefore);
+  }
+
+  // 2. Overview & boundary zooms (minZoom / maxZoom)
+  const overviewState = buildOverviewState(pcProfile, 'user', 2);
+  const overviewPose = cameraStateTo3DPose(overviewState, bounds);
+  assert.equal(overviewPose.zoom, bounds.minZoom);
+  assert.equal(overviewPose.distance, BASE_CAMERA_DISTANCE / bounds.minZoom);
+  const overviewBack = pose3DToCameraViewBox(overviewPose, bounds);
+  assert.deepEqual(overviewBack.viewBox, BASE_VIEWBOX);
+
+  const maxZoomPose = cameraStateTo3DPose(
+    {
+      zoom: 9.5,
+      centerX: overviewState.centerX,
+      centerY: overviewState.centerY,
+      deviceProfile: 'pc',
+    },
+    bounds,
+  );
+  assert.equal(maxZoomPose.zoom, bounds.maxZoom);
+  const minZoomPose = cameraStateTo3DPose(
+    {
+      zoom: 0.2,
+      centerX: overviewState.centerX,
+      centerY: overviewState.centerY,
+      deviceProfile: 'pc',
+    },
+    bounds,
+  );
+  assert.equal(minZoomPose.zoom, bounds.minZoom);
+
+  // 3. Abnormal inputs (NaN / Infinity / -1) never throw & clamp cleanly into BASE_VIEWBOX
+  const badInputs = [
+    { zoom: Number.NaN, centerX: Number.NaN, centerY: Number.NaN, deviceProfile: 'pc' as const },
+    { zoom: Number.POSITIVE_INFINITY, centerX: Number.POSITIVE_INFINITY, centerY: Number.NEGATIVE_INFINITY, deviceProfile: 'pad' as const },
+    { zoom: -1, centerX: -9999, centerY: 9999, deviceProfile: 'mobile' as const },
+  ];
+  for (const bad of badInputs) {
+    const pose = cameraStateTo3DPose(bad, bounds);
+    assert.ok(pose.zoom >= bounds.minZoom && pose.zoom <= bounds.maxZoom);
+    assert.ok(Number.isFinite(pose.target.x) && Number.isFinite(pose.target.z));
+    const back = pose3DToCameraViewBox(pose, bounds);
+    assert.ok(back.viewBox.x >= BASE_VIEWBOX.x - 0.01);
+    assert.ok(back.viewBox.y >= BASE_VIEWBOX.y - 0.01);
+    assert.ok(back.viewBox.x + back.viewBox.w <= BASE_VIEWBOX.x + BASE_VIEWBOX.w + 0.01);
+    assert.ok(back.viewBox.y + back.viewBox.h <= BASE_VIEWBOX.y + BASE_VIEWBOX.h + 0.01);
+  }
+
+  // Bad pose3D inputs to pose3DToCameraViewBox also stay finite within BASE_VIEWBOX
+  for (const badPose of [
+    null,
+    undefined,
+    { target: { x: Number.NaN, y: 0, z: Number.NaN }, distance: -5 },
+    { target: { x: Number.POSITIVE_INFINITY, y: 0, z: 5 }, distance: 0 },
+  ]) {
+    const out = pose3DToCameraViewBox(badPose, bounds);
+    assert.ok(out.zoom >= bounds.minZoom && out.zoom <= bounds.maxZoom);
+    assert.ok(out.viewBox.x >= BASE_VIEWBOX.x - 0.01);
+    assert.ok(out.viewBox.y >= BASE_VIEWBOX.y - 0.01);
+  }
+
+  // 4. Device-aware micro-rotation clamp subset (M6.1 foundation)
+  const clampedPc = clampMicroRotationForDevice(
+    { yawOffsetDeg: 85, pitchOffsetDeg: -40 },
+    'pc',
+  );
+  assert.equal(clampedPc.yawOffsetDeg, MICRO_ROTATION_YAW_MAX_DEG);
+  assert.equal(45 + clampedPc.pitchOffsetDeg, MICRO_ROTATION_PITCH_MIN_DEG);
+
+  const clampedPad = clampMicroRotationForDevice(
+    { yawOffsetDeg: -90, pitchOffsetDeg: 50 },
+    'pad',
+  );
+  assert.equal(clampedPad.yawOffsetDeg, MICRO_ROTATION_YAW_MIN_DEG);
+  assert.equal(45 + clampedPad.pitchOffsetDeg, MICRO_ROTATION_PITCH_MAX_DEG);
+
+  const clampedMobile = clampMicroRotationForDevice(
+    { yawOffsetDeg: 20, pitchOffsetDeg: 10 },
+    'mobile',
+  );
+  assert.deepEqual(clampedMobile, { yawOffsetDeg: 0, pitchOffsetDeg: 0 });
+});
+
+runTest('S6-03', 'M6.1: dormos:v1:render_pref isolated persistence, 3-state fault fallback machine, GPU dispose signal, & reset linkage', () => {
+  // 1. Save/read 'prefer_2d' and verify dormos:v1:state bytes remain 100% untouched
+  const baseState = createInitialState();
+  const baseStateJson = JSON.stringify(baseState);
+  const store = installMockStorage({ [STORAGE_KEY]: baseStateJson });
+
+  assert.equal(loadRenderPreference(), 'auto_3d');
+  assert.equal(saveRenderPreference('prefer_2d'), true);
+  assert.equal(store.get(RENDER_PREF_STORAGE_KEY), 'prefer_2d');
+  assert.equal(loadRenderPreference(), 'prefer_2d');
+  // Strict isolation check: dormos:v1:state is byte-for-byte identical
+  assert.equal(store.get(STORAGE_KEY), baseStateJson);
+  const reloadedState = loadPersistedState();
+  assert.equal(reloadedState.status, 'ready');
+  assert.equal(reloadedState.state?.schemaVersion, 1);
+
+  // 2. Corrupted values & SecurityError safely fall back to 'auto_3d' without throwing
+  installMockStorage({ [RENDER_PREF_STORAGE_KEY]: 'corrupted_value_xyz' });
+  assert.equal(loadRenderPreference(), 'auto_3d');
+  installMockStorage({ [RENDER_PREF_STORAGE_KEY]: '{broken_json' });
+  assert.equal(loadRenderPreference(), 'auto_3d');
+
+  const secErr = Object.assign(new Error('Storage blocked'), { name: 'SecurityError' });
+  installMockStorage({}, { throwOnGet: secErr, throwOnSet: secErr, throwOnRemove: secErr });
+  assert.equal(loadRenderPreference(), 'auto_3d');
+  assert.equal(saveRenderPreference('prefer_2d'), false);
+  assert.equal(clearRenderPreference(), false);
+
+  installMockStorage({}, { throwOnAccess: secErr });
+  assert.equal(loadRenderPreference(), 'auto_3d');
+  assert.equal(saveRenderPreference('prefer_2d'), false);
+  assert.equal(clearRenderPreference(), false);
+
+  // 3. WebGL unsupported probe -> svg_fallback with webgl_unsupported
+  const unsupported = createInitialRenderModeState('auto_3d', false);
+  assert.equal(unsupported.runtimeRenderMode, 'svg_fallback');
+  assert.equal(unsupported.fallbackReason, 'webgl_unsupported');
+  assert.equal(unsupported.disposeRenderer, true);
+  const unsupportedAutoAttempt = applyRenderPreferenceChange(unsupported, 'auto_3d');
+  assert.equal(unsupportedAutoAttempt.runtimeRenderMode, 'svg_fallback');
+  assert.equal(unsupportedAutoAttempt.fallbackReason, 'webgl_unsupported');
+
+  // 4. Runtime webglcontextlost: 1st loss -> webgl_recovering -> restored -> active; timeout -> svg_fallback; 2nd loss -> repeated fallback
+  assert.equal(CONTEXT_LOST_RECOVERY_TIMEOUT_MS, 2000);
+  assert.equal(MAX_CONTEXT_LOST_FAILURES, 2);
+
+  const active = createInitialRenderModeState('auto_3d', true);
+  assert.equal(active.runtimeRenderMode, 'webgl_active');
+  assert.equal(active.disposeRenderer, false);
+
+  const lost1 = applyWebGLContextLost(active);
+  assert.equal(lost1.runtimeRenderMode, 'webgl_recovering');
+  assert.equal(lost1.contextLostCount, 1);
+  assert.equal(lost1.disposeRenderer, false);
+
+  // Restored within 2s returns to webgl_active
+  const restored = applyWebGLContextRestored(lost1);
+  assert.equal(restored.runtimeRenderMode, 'webgl_active');
+  assert.equal(restored.fallbackReason, null);
+  assert.equal(restored.contextLostCount, 1);
+
+  // Timeout during recovery -> svg_fallback with context_lost_timeout & disposeRenderer=true
+  const timedOut = applyWebGLContextLostTimeout(lost1);
+  assert.equal(timedOut.runtimeRenderMode, 'svg_fallback');
+  assert.equal(timedOut.fallbackReason, 'context_lost_timeout');
+  assert.equal(timedOut.disposeRenderer, true);
+
+  // Cumulative 2nd context lost -> immediate svg_fallback with context_lost_repeated
+  const lost2 = applyWebGLContextLost(restored);
+  assert.equal(lost2.runtimeRenderMode, 'svg_fallback');
+  assert.equal(lost2.fallbackReason, 'context_lost_repeated');
+  assert.equal(lost2.contextLostCount, 2);
+  assert.equal(lost2.disposeRenderer, true);
+
+  // Init failure -> svg_fallback with webgl_init_failed
+  const initFailed = applyWebGLInitFailed(active);
+  assert.equal(initFailed.runtimeRenderMode, 'svg_fallback');
+  assert.equal(initFailed.fallbackReason, 'webgl_init_failed');
+  assert.equal(initFailed.disposeRenderer, true);
+
+  // Manual retry restores webgl_active and zeroes contextLostCount
+  const retried = applyRetryWebGL(lost2);
+  assert.equal(retried.runtimeRenderMode, 'webgl_active');
+  assert.equal(retried.contextLostCount, 0);
+  assert.equal(retried.fallbackReason, null);
+  assert.equal(retried.disposeRenderer, false);
+  assert.ok(retried.recoveryNonce > lost2.recoveryNonce);
+
+  // 5. Manual switch to 'prefer_2d' explicitly emits disposeRenderer=true
+  const switched2D = applyRenderPreferenceChange(active, 'prefer_2d');
+  assert.equal(switched2D.preference, 'prefer_2d');
+  assert.equal(switched2D.runtimeRenderMode, 'svg_fallback');
+  assert.equal(switched2D.fallbackReason, 'user_prefer_2d');
+  assert.equal(switched2D.disposeRenderer, true);
+
+  // 6. Reset linkage: clearRenderPreference + applyResetRenderMode resets pref to 'auto_3d' and zeroes fault counters
+  const resetStore = installMockStorage({
+    [STORAGE_KEY]: baseStateJson,
+    [RENDER_PREF_STORAGE_KEY]: 'prefer_2d',
+  });
+  assert.equal(clearRenderPreference(), true);
+  assert.equal(resetStore.has(RENDER_PREF_STORAGE_KEY), false);
+  assert.equal(loadRenderPreference(), 'auto_3d');
+  const afterReset = applyResetRenderMode(lost2);
+  assert.equal(afterReset.preference, 'auto_3d');
+  assert.equal(afterReset.runtimeRenderMode, 'webgl_active');
+  assert.equal(afterReset.fallbackReason, null);
+  assert.equal(afterReset.contextLostCount, 0);
+  assert.equal(afterReset.disposeRenderer, false);
+});
+
+runTest('S6-05', 'M6.1 (AUD-007 2D & shared contract): Human/Car visibility stays consistent across Home -> Board -> Trip -> Approach -> Return', () => {
+  // 1. Living (home): standing human visible, car parked at bay
+  const sHome = createInitialState();
+  const vHome = resolveEntityVisibility(sHome.human, sHome.car);
+  assert.equal(vHome.showStandingHuman, true);
+  assert.equal(vHome.svgAvatarVisible, true);
+  assert.equal(vHome.showHumanInCar, false);
+  assert.equal(vHome.showCarAtBay, true);
+  assert.equal(vHome.showAwayStatusBadge, false);
+
+  // 2. CAR_BOARD (garage, inCar=true): seated inside car, NO duplicate standing avatar beside bay
+  const sBoarded = dormOSReducer(sHome, { type: 'CAR_BOARD' });
+  assert.equal(sBoarded.human.location, 'garage');
+  assert.equal(sBoarded.human.inCar, true);
+  assert.equal(sBoarded.car.location, 'home');
+  const vBoarded = resolveEntityVisibility(sBoarded.human, sBoarded.car);
+  assert.equal(vBoarded.showStandingHuman, false);
+  assert.equal(vBoarded.svgAvatarVisible, false);
+  assert.equal(vBoarded.showHumanInCar, true);
+  assert.equal(vBoarded.showCarAtBay, true);
+  assert.equal(vBoarded.showAwayStatusBadge, false);
+
+  // 3. CAR_START_TRIP (outside, car='away'): AUD-007 — BOTH 2D SVG avatar and 3D empty-bay entities hide cleanly!
+  const sAway = dormOSReducer(sBoarded, { type: 'CAR_START_TRIP' });
+  assert.equal(sAway.human.location, 'outside');
+  assert.equal(sAway.car.location, 'away');
+  const vAway = resolveEntityVisibility(sAway.human, sAway.car);
+  assert.equal(vAway.svgAvatarVisible, false);
+  assert.equal(vAway.showStandingHuman, false);
+  assert.equal(vAway.showHumanInCar, false);
+  assert.equal(vAway.showCarAtBay, false);
+  assert.equal(vAway.scene3DStandingHumanVisible, false);
+  assert.equal(vAway.scene3DCarAtBayVisible, false);
+  assert.equal(vAway.showAwayStatusBadge, true);
+
+  // Direct MANUAL_LEAVE_HOME from living also satisfies AUD-007 contract
+  const sManualLeave = dormOSReducer(sHome, { type: 'MANUAL_LEAVE_HOME' });
+  const vManualLeave = resolveEntityVisibility(sManualLeave.human, sManualLeave.car);
+  assert.equal(vManualLeave.svgAvatarVisible, false);
+  assert.equal(vManualLeave.showCarAtBay, false);
+  assert.equal(vManualLeave.showAwayStatusBadge, true);
+
+  // 4. CAR_APPROACH_HOME (returning): car returning into bay with occupant seated inside
+  const sApproaching = dormOSReducer(sAway, { type: 'CAR_APPROACH_HOME' });
+  assert.equal(sApproaching.car.location, 'approaching');
+  assert.equal(sApproaching.human.inCar, true);
+  const vApproaching = resolveEntityVisibility(sApproaching.human, sApproaching.car);
+  assert.equal(vApproaching.showCarAtBay, true);
+  assert.equal(vApproaching.showHumanInCar, true);
+  assert.equal(vApproaching.svgAvatarVisible, false);
+  assert.equal(vApproaching.showAwayStatusBadge, false);
+
+  // 5. CAR_COMPLETE_RETURN (home, living): standing human and parked car both restored
+  const sReturned = dormOSReducer(sApproaching, { type: 'CAR_COMPLETE_RETURN' });
+  assert.equal(sReturned.human.location, 'living');
+  assert.equal(sReturned.human.inCar, false);
+  assert.equal(sReturned.car.location, 'home');
+  const vReturned = resolveEntityVisibility(sReturned.human, sReturned.car);
+  assert.equal(vReturned.showStandingHuman, true);
+  assert.equal(vReturned.svgAvatarVisible, true);
+  assert.equal(vReturned.showHumanInCar, false);
+  assert.equal(vReturned.showCarAtBay, true);
+  assert.equal(vReturned.showAwayStatusBadge, false);
 });
 
 // =========================================================================

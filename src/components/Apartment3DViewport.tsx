@@ -1,0 +1,204 @@
+import { memo, useEffect, useRef, useState } from 'react';
+import type { CameraState, CameraViewBox } from '../core/cameraController';
+import { useRenderMode } from '../core/renderModeContext';
+import { useDormOSClock, useDormOSCore } from '../core/store';
+import {
+  DormScene3DEngine,
+  type ClockBridgeSnapshot,
+} from '../scene3d/DormScene3DEngine';
+import type { RoomId } from '../types/dormos';
+
+export interface Apartment3DViewportProps {
+  cameraState: CameraState;
+  minZoom: number;
+  maxZoom: number;
+  zoomEnabled?: boolean;
+  isHomeActive: boolean;
+  onLinearZoomChange?: (
+    zoom: number,
+    options?: { customViewBox?: CameraViewBox; immediate?: boolean },
+  ) => void;
+  onManualPanChange?: (viewBox: CameraViewBox, zoom: number) => void;
+  onManualInteractingChange?: (interacting: boolean) => void;
+  onAnimatingChange?: (isAnimating: boolean, transitionId?: number) => void;
+  onFocusDeviceRoom?: (roomId: RoomId) => void;
+}
+
+/**
+ * Isolated 1Hz clock bridge (AUD-011 / D-1):
+ * Only this leaf subscribes to `useDormOSClock()` and writes volatile fields
+ * directly to a shared Ref so `Apartment3DViewport` stays at 0 renders/sec
+ * during pure simulation clock ticks.
+ */
+const ClockRefBridge = memo(function ClockRefBridge({
+  clockRef,
+  engineRef,
+}: {
+  clockRef: { current: ClockBridgeSnapshot };
+  engineRef: { current: DormScene3DEngine | null };
+}) {
+  const clock = useDormOSClock();
+  clockRef.current = clock;
+
+  useEffect(() => {
+    engineRef.current?.setPageVisible(clock.isPageVisible);
+  }, [clock.isPageVisible, engineRef]);
+
+  return null;
+});
+
+/**
+ * Thin React host for native Three.js `DormScene3DEngine` (D-1).
+ * Subscribes ONLY to low-frequency `useDormOSCore()` and `useRenderMode()`.
+ */
+export const Apartment3DViewport = memo(function Apartment3DViewport({
+  cameraState,
+  minZoom,
+  maxZoom,
+  zoomEnabled = true,
+  isHomeActive,
+  onLinearZoomChange,
+  onManualPanChange,
+  onManualInteractingChange,
+  onAnimatingChange,
+}: Apartment3DViewportProps) {
+  const { state, selectedRoomId } = useDormOSCore();
+  const {
+    runtimeRenderMode,
+    preference,
+    fallbackReason,
+    activeWebGLContexts,
+    reportWebGLInitFailed,
+    reportWebGLContextLost,
+    reportWebGLContextRestored,
+  } = useRenderMode();
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<DormScene3DEngine | null>(null);
+  const [rafActive, setRafActive] = useState(false);
+
+  const clockRef = useRef<ClockBridgeSnapshot>({
+    simMinutes: 570,
+    ambientLux: 420,
+    timeScale: 1,
+    isClockRunning: false,
+    isPageVisible: typeof document === 'undefined' ? true : !document.hidden,
+  });
+
+  // Latest prop refs so the WebGL engine lifecycle never tears down on prop updates
+  const latestCameraRef = useRef(cameraState);
+  const latestBoundsRef = useRef({ minZoom, maxZoom, zoomEnabled });
+  const latestHomeActiveRef = useRef(isHomeActive);
+  const callbacksRef = useRef({
+    onLinearZoomChange,
+    onManualPanChange,
+    onManualInteractingChange,
+    onAnimatingChange,
+    reportWebGLInitFailed,
+    reportWebGLContextLost,
+    reportWebGLContextRestored,
+  });
+
+  latestCameraRef.current = cameraState;
+  latestBoundsRef.current = { minZoom, maxZoom, zoomEnabled };
+  latestHomeActiveRef.current = isHomeActive;
+  callbacksRef.current = {
+    onLinearZoomChange,
+    onManualPanChange,
+    onManualInteractingChange,
+    onAnimatingChange,
+    reportWebGLInitFailed,
+    reportWebGLContextLost,
+    reportWebGLContextRestored,
+  };
+
+  // Mount / dispose native Three.js engine once per viewport host lifetime (StrictMode safe)
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) {
+      return;
+    }
+
+    const engine = new DormScene3DEngine({
+      container,
+      initialCameraState: latestCameraRef.current,
+      minZoom: latestBoundsRef.current.minZoom,
+      maxZoom: latestBoundsRef.current.maxZoom,
+      zoomEnabled: latestBoundsRef.current.zoomEnabled,
+      isHomeActive: latestHomeActiveRef.current,
+      clockRef,
+      callbacks: {
+        onInitFailed: () => callbacksRef.current.reportWebGLInitFailed(),
+        onContextLost: () => callbacksRef.current.reportWebGLContextLost(),
+        onContextRestored: () => callbacksRef.current.reportWebGLContextRestored(),
+        onLinearZoomChange: (zoom, opts) =>
+          callbacksRef.current.onLinearZoomChange?.(zoom, opts),
+        onManualPanChange: (vb, zoom) =>
+          callbacksRef.current.onManualPanChange?.(vb, zoom),
+        onManualInteractingChange: (interacting) =>
+          callbacksRef.current.onManualInteractingChange?.(interacting),
+        onAnimatingChange: (animating, transitionId) =>
+          callbacksRef.current.onAnimatingChange?.(animating, transitionId),
+        onLoopStateChange: (running) => setRafActive(running),
+      },
+    });
+    engineRef.current = engine;
+
+    return () => {
+      engine.dispose({ releaseContext: true });
+      if (engineRef.current === engine) {
+        engineRef.current = null;
+      }
+      setRafActive(false);
+    };
+  }, []);
+
+  // Keep-alive active toggle: pauses rAF off-page while preserving single WebGL context
+  useEffect(() => {
+    engineRef.current?.setActive(isHomeActive);
+  }, [isHomeActive]);
+
+  useEffect(() => {
+    engineRef.current?.setZoomConfig(minZoom, maxZoom, zoomEnabled);
+  }, [minZoom, maxZoom, zoomEnabled]);
+
+  useEffect(() => {
+    engineRef.current?.syncCameraState(cameraState);
+  }, [cameraState]);
+
+  useEffect(() => {
+    engineRef.current?.syncCoreVisuals(
+      selectedRoomId,
+      state.environment.weather,
+    );
+  }, [selectedRoomId, state.environment.weather]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="apartment-3d-viewport"
+      data-render-mode={runtimeRenderMode}
+      data-render-pref={preference}
+      data-fallback-reason={fallbackReason ?? 'none'}
+      data-webgl-contexts={String(activeWebGLContexts)}
+      data-raf-active={rafActive ? 'true' : 'false'}
+      data-home-active={isHomeActive ? 'true' : 'false'}
+      data-scene-zoom={cameraState.zoom.toFixed(2)}
+      data-camera-mode={cameraState.mode}
+      data-device-profile={cameraState.deviceProfile}
+    >
+      <ClockRefBridge clockRef={clockRef} engineRef={engineRef} />
+
+      {runtimeRenderMode === 'webgl_recovering' && (
+        <div
+          className="scene3d-status-banner glass-panel"
+          role="status"
+          aria-live="polite"
+        >
+          <span className="scene3d-status-dot is-recovering" aria-hidden="true" />
+          <span>WebGL 上下文恢复中…若 2 秒内未恢复将自动切换至 2D 交互视图</span>
+        </div>
+      )}
+    </div>
+  );
+});

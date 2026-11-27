@@ -5,11 +5,16 @@ import {
   useState,
   type CSSProperties,
 } from 'react';
+import { Apartment3DViewport } from '../components/Apartment3DViewport';
 import { ApartmentIsoSvg } from '../components/ApartmentIsoSvg';
 import { FloatingSmartControlPanel } from '../components/FloatingSmartControlPanel';
 import { HomeIcon } from '../components/Icons';
 import { useCamera } from '../core/cameraContext';
 import { APP_STAGE_LABEL } from '../core/initialState';
+import {
+  useRenderMode,
+  type RenderFallbackReason,
+} from '../core/renderModeContext';
 import { useDormOSCore } from '../core/store';
 
 export interface SheetDragMetrics {
@@ -18,8 +23,30 @@ export interface SheetDragMetrics {
   progress: number; // 0 (collapsed) -> 1 (expanded)
 }
 
-export function HomePage() {
+export interface HomePageProps {
+  isHomeActive?: boolean;
+}
+
+const AUTO_FALLBACK_MESSAGES: Record<
+  Exclude<RenderFallbackReason, null | 'user_prefer_2d'>,
+  string
+> = {
+  webgl_unsupported: '当前环境不支持 WebGL，已自动切换至 2D 交互视图',
+  webgl_init_failed: '3D 渲染初始化失败，已自动降级至 2D 交互视图',
+  context_lost_timeout: 'WebGL 上下文恢复超时，已自动降级至 2D 交互视图',
+  context_lost_repeated: 'WebGL 上下文多次丢失，已自动降级至 2D 交互视图',
+};
+
+export function HomePage({ isHomeActive = true }: HomePageProps) {
   const { state, selectedDeviceId } = useDormOSCore();
+  const {
+    runtimeRenderMode,
+    fallbackReason,
+    webglSupported,
+    recoveryNonce,
+    retryWebGL,
+  } = useRenderMode();
+
   // Mobile portrait (<=760px) starts collapsed so the full centered apartment is hero; PC/PAD (>760px) starts expanded
   const [panelExpanded, setPanelExpanded] = useState<boolean>(() =>
     typeof window === 'undefined' ? true : window.innerWidth > 760,
@@ -63,18 +90,25 @@ export function HomePage() {
   // Mobile preserves strict Bottom Sheet zoom gate (!panelExpanded && !isDragging);
   // PC / PAD use layered floating overlays so scene zoom/pan works independently of panel state.
   // Forced overview (away / driving / sleeping) locks manual zoom to preserve full overview rule.
-  const sceneZoomEnabled = camera.forcedOverview.force
-    ? false
-    : isMobileViewport
-      ? !panelExpanded && !isDragging
-      : true;
+  const sceneZoomEnabled =
+    isHomeActive &&
+    (camera.forcedOverview.force
+      ? false
+      : isMobileViewport
+        ? !panelExpanded && !isDragging
+        : true);
+
   const zoomSliderPct =
     ((camera.cameraState.zoom - camera.profile.minZoom) /
       Math.max(0.01, camera.profile.maxZoom - camera.profile.minZoom)) *
     100;
 
-  // Prevent browser-level webpage pinch-zoom anywhere on the Home screen while keeping single-finger scroll/tap/drag intact
+  // Prevent browser-level webpage pinch-zoom ONLY while Home page is active (C-2 / Q-2 lifecycle boundary)
   useEffect(() => {
+    if (!isHomeActive) {
+      return;
+    }
+
     const blockMultiTouchPageZoom = (e: TouchEvent) => {
       if (e.touches.length >= 2) {
         e.preventDefault();
@@ -102,7 +136,7 @@ export function HomePage() {
       document.removeEventListener('gesturechange', blockGesturePageZoom);
       document.removeEventListener('wheel', blockCtrlWheelPageZoom);
     };
-  }, []);
+  }, [isHomeActive]);
 
   const workspaceStyle: CSSProperties = {
     '--sheet-settle-ms': `${settleDurationMs}ms`,
@@ -117,6 +151,15 @@ export function HomePage() {
       : {}),
   } as CSSProperties;
 
+  const isAutoFaultFallback =
+    runtimeRenderMode === 'svg_fallback' &&
+    fallbackReason !== null &&
+    fallbackReason !== 'user_prefer_2d';
+
+  const autoFallbackText = isAutoFaultFallback
+    ? AUTO_FALLBACK_MESSAGES[fallbackReason]
+    : null;
+
   return (
     <div
       ref={workspaceRef}
@@ -124,24 +167,43 @@ export function HomePage() {
       className={`home-workspace${
         panelExpanded ? ' is-panel-expanded' : ' is-panel-collapsed'
       }${isDragging ? ' is-sheet-dragging' : ''}`}
+      data-home-active={isHomeActive ? 'true' : 'false'}
     >
-      {/* Layer 1: SceneLayer — Full-bleed bottom 3D apartment canvas, unaffected by floating UI */}
+      {/* Layer 1: SceneLayer — Full-bleed bottom apartment canvas (3D WebGL or interactive 2D SVG fallback) */}
       <div className="home-hero-canvas home-scene-layer">
         <section
           className="apartment-hero-stage"
           aria-label="等距智能公寓主空间"
+          data-render-mode={runtimeRenderMode}
+          data-fallback-reason={fallbackReason ?? 'none'}
         >
-          <ApartmentIsoSvg
-            cameraState={camera.cameraState}
-            minZoom={camera.profile.minZoom}
-            maxZoom={camera.profile.maxZoom}
-            zoomEnabled={sceneZoomEnabled}
-            onLinearZoomChange={camera.applyLinearZoom}
-            onManualPanChange={camera.applyManualPan}
-            onManualInteractingChange={camera.setManualInteracting}
-            onAnimatingChange={camera.setAnimating}
-            onFocusDeviceRoom={camera.focusRoom}
-          />
+          {runtimeRenderMode === 'svg_fallback' ? (
+            <ApartmentIsoSvg
+              cameraState={camera.cameraState}
+              minZoom={camera.profile.minZoom}
+              maxZoom={camera.profile.maxZoom}
+              zoomEnabled={sceneZoomEnabled}
+              onLinearZoomChange={camera.applyLinearZoom}
+              onManualPanChange={camera.applyManualPan}
+              onManualInteractingChange={camera.setManualInteracting}
+              onAnimatingChange={camera.setAnimating}
+              onFocusDeviceRoom={camera.focusRoom}
+            />
+          ) : (
+            <Apartment3DViewport
+              key={recoveryNonce}
+              isHomeActive={isHomeActive}
+              cameraState={camera.cameraState}
+              minZoom={camera.profile.minZoom}
+              maxZoom={camera.profile.maxZoom}
+              zoomEnabled={sceneZoomEnabled}
+              onLinearZoomChange={camera.applyLinearZoom}
+              onManualPanChange={camera.applyManualPan}
+              onManualInteractingChange={camera.setManualInteracting}
+              onAnimatingChange={camera.setAnimating}
+              onFocusDeviceRoom={camera.focusRoom}
+            />
+          )}
         </section>
       </div>
 
@@ -162,6 +224,27 @@ export function HomePage() {
             </div>
           </div>
         </div>
+
+        {/* Non-blocking auto-fallback status pill with 1-click 3D recovery when supported */}
+        {autoFallbackText && (
+          <div
+            className="glass-panel scene3d-fallback-pill"
+            role="status"
+            aria-live="polite"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span className="scene3d-fallback-pill-text">{autoFallbackText}</span>
+            {webglSupported && (
+              <button
+                type="button"
+                className="camera-hud-action is-primary"
+                onClick={retryWebGL}
+              >
+                恢复 3D
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Smart Camera Status & Continuous Linear Zoom Control */}
         <div
