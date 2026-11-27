@@ -1,10 +1,15 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { CameraState, CameraViewBox } from '../core/cameraController';
 import { useRenderMode } from '../core/renderModeContext';
-import { useDormOSClock, useDormOSCore } from '../core/store';
+import {
+  useDormOSActions,
+  useDormOSClock,
+  useDormOSCore,
+} from '../core/store';
 import {
   DormScene3DEngine,
   type ClockBridgeSnapshot,
+  type CoreVisualSnapshot,
 } from '../scene3d/DormScene3DEngine';
 import type { RoomId } from '../types/dormos';
 
@@ -49,7 +54,7 @@ const ClockRefBridge = memo(function ClockRefBridge({
 
 /**
  * Thin React host for native Three.js `DormScene3DEngine` (D-1).
- * Subscribes ONLY to low-frequency `useDormOSCore()` and `useRenderMode()`.
+ * Subscribes ONLY to low-frequency `useDormOSCore()`, `useDormOSActions()`, and `useRenderMode()`.
  */
 export const Apartment3DViewport = memo(function Apartment3DViewport({
   cameraState,
@@ -61,8 +66,10 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   onManualPanChange,
   onManualInteractingChange,
   onAnimatingChange,
+  onFocusDeviceRoom,
 }: Apartment3DViewportProps) {
-  const { state, selectedRoomId } = useDormOSCore();
+  const { state, selectedRoomId, selectedDeviceId } = useDormOSCore();
+  const { setSelectedRoomId, focusDevice } = useDormOSActions();
   const {
     runtimeRenderMode,
     preference,
@@ -85,8 +92,17 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     isPageVisible: typeof document === 'undefined' ? true : !document.hidden,
   });
 
+  const currentCoreVisuals: CoreVisualSnapshot = {
+    devices: state.home.devices,
+    weather: state.environment.weather,
+    presence: state.environment.sensors.presence,
+    selectedRoomId,
+    selectedDeviceId,
+  };
+
   // Latest prop refs so the WebGL engine lifecycle never tears down on prop updates
   const latestCameraRef = useRef(cameraState);
+  const latestCoreVisualsRef = useRef(currentCoreVisuals);
   const latestBoundsRef = useRef({ minZoom, maxZoom, zoomEnabled });
   const latestHomeActiveRef = useRef(isHomeActive);
   const callbacksRef = useRef({
@@ -94,12 +110,16 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     onManualPanChange,
     onManualInteractingChange,
     onAnimatingChange,
+    onFocusDeviceRoom,
+    setSelectedRoomId,
+    focusDevice,
     reportWebGLInitFailed,
     reportWebGLContextLost,
     reportWebGLContextRestored,
   });
 
   latestCameraRef.current = cameraState;
+  latestCoreVisualsRef.current = currentCoreVisuals;
   latestBoundsRef.current = { minZoom, maxZoom, zoomEnabled };
   latestHomeActiveRef.current = isHomeActive;
   callbacksRef.current = {
@@ -107,6 +127,9 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     onManualPanChange,
     onManualInteractingChange,
     onAnimatingChange,
+    onFocusDeviceRoom,
+    setSelectedRoomId,
+    focusDevice,
     reportWebGLInitFailed,
     reportWebGLContextLost,
     reportWebGLContextRestored,
@@ -122,6 +145,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     const engine = new DormScene3DEngine({
       container,
       initialCameraState: latestCameraRef.current,
+      initialCoreVisuals: latestCoreVisualsRef.current,
       minZoom: latestBoundsRef.current.minZoom,
       maxZoom: latestBoundsRef.current.maxZoom,
       zoomEnabled: latestBoundsRef.current.zoomEnabled,
@@ -140,6 +164,13 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
         onAnimatingChange: (animating, transitionId) =>
           callbacksRef.current.onAnimatingChange?.(animating, transitionId),
         onLoopStateChange: (running) => setRafActive(running),
+        onSelectRoom: (roomId) => {
+          callbacksRef.current.setSelectedRoomId(roomId);
+        },
+        onSelectDevice: (deviceId, roomId) => {
+          callbacksRef.current.focusDevice(deviceId);
+          callbacksRef.current.onFocusDeviceRoom?.(roomId);
+        },
       },
     });
     engineRef.current = engine;
@@ -167,11 +198,20 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   }, [cameraState]);
 
   useEffect(() => {
-    engineRef.current?.syncCoreVisuals(
+    engineRef.current?.syncCoreVisuals({
+      devices: state.home.devices,
+      weather: state.environment.weather,
+      presence: state.environment.sensors.presence,
       selectedRoomId,
-      state.environment.weather,
-    );
-  }, [selectedRoomId, state.environment.weather]);
+      selectedDeviceId,
+    });
+  }, [
+    state.home.devices,
+    state.environment.weather,
+    state.environment.sensors.presence,
+    selectedRoomId,
+    selectedDeviceId,
+  ]);
 
   return (
     <div

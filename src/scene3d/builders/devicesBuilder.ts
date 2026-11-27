@@ -1,0 +1,1085 @@
+import {
+  BoxGeometry,
+  CanvasTexture,
+  CylinderGeometry,
+  DoubleSide,
+  Group,
+  Mesh,
+  MeshBasicMaterial,
+  MeshStandardMaterial,
+  Object3D,
+  PlaneGeometry,
+  PointLight,
+  RingGeometry,
+  SRGBColorSpace,
+  SphereGeometry,
+  Vector3,
+} from 'three';
+import type {
+  AirConditionerDevice,
+  RoomId,
+  SmartCurtainDevice,
+  SmartDevice,
+  SmartLightDevice,
+  SmartPlugDevice,
+  SmartTvDevice,
+  WeatherKind,
+} from '../../types/dormos';
+import {
+  boxPart,
+  mergeColoredGeometries,
+} from './geometryUtils';
+
+export interface DevicePickMeta {
+  deviceId: string;
+  roomId: RoomId;
+  worldCenter: Vector3;
+}
+
+export interface ProceduralDevicesRig {
+  root: Group;
+  devicePickMeshes: Object3D[];
+  deviceMetas: Record<string, DevicePickMeta>;
+  syncDevices: (
+    devices: Record<string, SmartDevice>,
+    presence: boolean,
+    selectedDeviceId: string | null,
+    hoveredDeviceId: string | null,
+  ) => void;
+  updateFrame: (
+    elapsedSeconds: number,
+    daylightFactor: number,
+    weather: WeatherKind,
+  ) => void;
+  disposeTextures: () => void;
+}
+
+interface LightRig {
+  deviceId: string;
+  bulbMesh: Mesh;
+  bulbMat: MeshStandardMaterial;
+  poolMesh: Mesh;
+  poolMat: MeshBasicMaterial;
+  pointLight: PointLight;
+  baseIntensity: number;
+  currentOn: boolean;
+  currentBrightness: number;
+  currentColorTemp: number;
+}
+
+interface AcRig {
+  deviceId: string;
+  bodyMat: MeshStandardMaterial;
+  ledMat: MeshBasicMaterial;
+  airflowMesh: Mesh;
+  airflowMat: MeshBasicMaterial;
+  basePos: Vector3;
+  flowDir: Vector3;
+  on: boolean;
+  mode: AirConditionerDevice['mode'];
+  runningState: AirConditionerDevice['runningState'];
+}
+
+interface CurtainRig {
+  deviceId: string;
+  panelA: Mesh;
+  panelB: Mesh;
+  sunbeamMesh: Mesh;
+  sunbeamMat: MeshBasicMaterial;
+  axis: 'x' | 'z';
+  spanStart: number;
+  spanEnd: number;
+  fixedCoord: number;
+  centerY: number;
+  targetOpenRatio: number;
+  currentOpenRatio: number;
+}
+
+function kelvinToHex(kelvin: number): number {
+  if (kelvin <= 3300) return 0xffc864; // warm golden 2700-3300K
+  if (kelvin <= 4200) return 0xffe4a0; // soft warm natural
+  if (kelvin <= 5000) return 0xfff6d6; // balanced natural daylight
+  return 0xd6f1ff; // crisp sky daylight 5400-6500K
+}
+
+function acModeColorHex(
+  mode: AirConditionerDevice['mode'],
+  on: boolean,
+): number {
+  if (!on) return 0x94a3b8;
+  if (mode === 'heat') return 0xf59e0b;
+  if (mode === 'eco') return 0x22c55e;
+  if (mode === 'fan') return 0x22c3c9;
+  return 0x0ea5e9;
+}
+
+function createRadialGlowTexture(): CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const grad = ctx.createRadialGradient(64, 64, 4, 64, 64, 62);
+  grad.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
+  grad.addColorStop(0.45, 'rgba(255, 255, 255, 0.36)');
+  grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
+
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
+  return tex;
+}
+
+function createTvChannelTexture(
+  channelKey: 'sky' | 'ocean' | 'city',
+): CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 144;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  if (channelKey === 'sky') {
+    // 晴空自然景观 — Classic Frutiger Aero sky + rolling meadow + glossy bubbles
+    const sky = ctx.createLinearGradient(0, 0, 0, 144);
+    sky.addColorStop(0, '#0284c7');
+    sky.addColorStop(0.55, '#7dd3fc');
+    sky.addColorStop(1, '#e0f7ff');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, 256, 144);
+
+    // Sun glow
+    const sun = ctx.createRadialGradient(204, 30, 4, 204, 30, 46);
+    sun.addColorStop(0, 'rgba(255,255,240,0.95)');
+    sun.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = sun;
+    ctx.fillRect(150, 0, 106, 85);
+
+    // Emerald meadow hills
+    const hill = ctx.createLinearGradient(0, 86, 0, 144);
+    hill.addColorStop(0, '#4ade80');
+    hill.addColorStop(1, '#16a34a');
+    ctx.fillStyle = hill;
+    ctx.beginPath();
+    ctx.moveTo(0, 110);
+    ctx.quadraticCurveTo(72, 72, 148, 102);
+    ctx.quadraticCurveTo(212, 82, 256, 98);
+    ctx.lineTo(256, 144);
+    ctx.lineTo(0, 144);
+    ctx.closePath();
+    ctx.fill();
+
+    // Floating Aero translucent bubbles
+    for (const [bx, by, br] of [
+      [56, 44, 15],
+      [96, 62, 10],
+      [164, 48, 12],
+    ]) {
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,255,255,0.28)';
+      ctx.fill();
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = 'rgba(255,255,255,0.82)';
+      ctx.stroke();
+    }
+  } else if (channelKey === 'ocean') {
+    // 海洋珊瑚水景 — Luminous aqua sea + caustic rays + coral silhouettes
+    const sea = ctx.createLinearGradient(0, 0, 0, 144);
+    sea.addColorStop(0, '#22d3ee');
+    sea.addColorStop(0.45, '#0284c7');
+    sea.addColorStop(1, '#0c4a6e');
+    ctx.fillStyle = sea;
+    ctx.fillRect(0, 0, 256, 144);
+
+    // Caustic shafts
+    ctx.fillStyle = 'rgba(186, 230, 253, 0.24)';
+    for (let i = 0; i < 4; i += 1) {
+      ctx.beginPath();
+      ctx.moveTo(30 + i * 54, 0);
+      ctx.lineTo(54 + i * 54, 0);
+      ctx.lineTo(20 + i * 58, 144);
+      ctx.lineTo(-4 + i * 58, 144);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Glowing coral reef silhouettes
+    ctx.fillStyle = '#2dd4bf';
+    ctx.beginPath();
+    ctx.arc(48, 134, 28, Math.PI, 0);
+    ctx.arc(118, 138, 36, Math.PI, 0);
+    ctx.arc(204, 132, 32, Math.PI, 0);
+    ctx.fill();
+
+    // Rising bubbles
+    ctx.fillStyle = 'rgba(224, 247, 255, 0.72)';
+    for (const [x, y, r] of [
+      [74, 42, 6],
+      [84, 68, 4],
+      [172, 36, 7],
+      [186, 78, 5],
+    ]) {
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // 未来生态都市 — Frutiger Aero white-glass eco skyline + cyan arcs
+    const bg = ctx.createLinearGradient(0, 0, 256, 144);
+    bg.addColorStop(0, '#0ea5e9');
+    bg.addColorStop(0.55, '#38bdf8');
+    bg.addColorStop(1, '#34d399');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 256, 144);
+
+    // Eco glass skyline towers
+    const towers = [
+      [24, 58, 28, 86],
+      [62, 36, 32, 108],
+      [104, 48, 36, 96],
+      [152, 28, 34, 116],
+      [196, 52, 34, 92],
+    ];
+    for (const [x, y, w, h] of towers) {
+      const tg = ctx.createLinearGradient(x, y, x + w, y + h);
+      tg.addColorStop(0, 'rgba(255,255,255,0.92)');
+      tg.addColorStop(1, 'rgba(186,230,253,0.58)');
+      ctx.fillStyle = tg;
+      ctx.fillRect(x, y, w, h);
+    }
+
+    // Luminous orbital arc
+    ctx.strokeStyle = 'rgba(255,255,255,0.88)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(128, 82, 110, 32, -0.14, 0, Math.PI * 1.4);
+    ctx.stroke();
+
+    // Foreground eco green ribbon
+    ctx.fillStyle = '#22c55e';
+    ctx.fillRect(0, 126, 256, 18);
+  }
+
+  // Glossy Aero top sheen
+  const sheen = ctx.createLinearGradient(0, 0, 0, 54);
+  sheen.addColorStop(0, 'rgba(255,255,255,0.34)');
+  sheen.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = sheen;
+  ctx.fillRect(0, 0, 256, 54);
+
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
+  return tex;
+}
+
+function resolveTvChannelKey(channel: string): 'sky' | 'ocean' | 'city' {
+  if (channel.includes('海洋') || channel.includes('珊瑚')) return 'ocean';
+  if (channel.includes('未来') || channel.includes('都市')) return 'city';
+  return 'sky';
+}
+
+function createInvisibleHitbox(
+  w: number,
+  h: number,
+  d: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  deviceId: string,
+  roomId: RoomId,
+  sharedInvisibleMat: MeshBasicMaterial,
+): Mesh {
+  const mesh = new Mesh(new BoxGeometry(w, h, d), sharedInvisibleMat);
+  mesh.position.set(cx, cy, cz);
+  mesh.name = `hitbox_${deviceId}`;
+  mesh.userData = {
+    pickKind: 'device',
+    deviceId,
+    roomId,
+  };
+  return mesh;
+}
+
+/**
+ * Builds all 10 interactive DormOS smart devices, entryway presence pulse ring,
+ * expanded zero-draw-call raycast hitboxes, and hover/selection highlight ring (M6.2).
+ */
+export function buildProceduralDevices(): ProceduralDevicesRig {
+  const root = new Group();
+  root.name = 'dormos_m62_devices_root';
+
+  const devicePickMeshes: Object3D[] = [];
+  const deviceMetas: Record<string, DevicePickMeta> = {};
+
+  // Shared invisible material (`visible = false`): Raycaster hits it, WebGLRenderer skips it (0 draw calls!)
+  const sharedHitboxMat = new MeshBasicMaterial({
+    visible: false,
+  });
+
+  const glowTexture = createRadialGlowTexture();
+  const tvTextures: Record<'sky' | 'ocean' | 'city', CanvasTexture | null> = {
+    sky: createTvChannelTexture('sky'),
+    ocean: createTvChannelTexture('ocean'),
+    city: createTvChannelTexture('city'),
+  };
+
+  const registerDeviceHitbox = (
+    deviceId: string,
+    roomId: RoomId,
+    w: number,
+    h: number,
+    d: number,
+    cx: number,
+    cy: number,
+    cz: number,
+  ) => {
+    const hitbox = createInvisibleHitbox(
+      w,
+      h,
+      d,
+      cx,
+      cy,
+      cz,
+      deviceId,
+      roomId,
+      sharedHitboxMat,
+    );
+    root.add(hitbox);
+    devicePickMeshes.push(hitbox);
+    deviceMetas[deviceId] = {
+      deviceId,
+      roomId,
+      worldCenter: new Vector3(cx, cy, cz),
+    };
+  };
+
+  // =========================================================================
+  // 1. FOUR SMART LIGHTS (Living, Bedroom, Study, Entryway)
+  // =========================================================================
+  const lightConfigs: Array<{
+    deviceId: string;
+    roomId: RoomId;
+    bulbPos: [number, number, number];
+    bulbRadius: number;
+    poolPos: [number, number, number];
+    poolSize: number;
+    pointLightIntensity: number;
+    pointLightDistance: number;
+    hitboxSize: [number, number, number];
+  }> = [
+    {
+      deviceId: 'light_living',
+      roomId: 'living',
+      bulbPos: [7.5, 2.75, 7.35],
+      bulbRadius: 0.32,
+      poolPos: [7.5, 0.085, 7.25],
+      poolSize: 5.4,
+      pointLightIntensity: 6.5,
+      pointLightDistance: 10.5,
+      hitboxSize: [1.05, 1.05, 1.05],
+    },
+    {
+      deviceId: 'light_bedroom',
+      roomId: 'bedroom',
+      bulbPos: [4.9, 0.94, 1.5],
+      bulbRadius: 0.24,
+      poolPos: [3.2, 0.085, 2.4],
+      poolSize: 4.4,
+      pointLightIntensity: 5.0,
+      pointLightDistance: 8.5,
+      hitboxSize: [1.3, 1.3, 1.3],
+    },
+    {
+      deviceId: 'light_study',
+      roomId: 'study',
+      bulbPos: [7.9, 1.48, 1.45],
+      bulbRadius: 0.22,
+      poolPos: [9.0, 0.085, 2.3],
+      poolSize: 4.0,
+      pointLightIntensity: 5.0,
+      pointLightDistance: 8.0,
+      hitboxSize: [1.3, 1.3, 1.3],
+    },
+    {
+      deviceId: 'light_entryway',
+      roomId: 'entryway',
+      bulbPos: [2.0, 2.28, 5.8],
+      bulbRadius: 0.24,
+      poolPos: [2.0, 0.085, 7.1],
+      poolSize: 3.4,
+      pointLightIntensity: 4.2,
+      pointLightDistance: 7.5,
+      hitboxSize: [1.3, 1.3, 1.3],
+    },
+  ];
+
+  const lightRigs: Record<string, LightRig> = {};
+
+  for (const cfg of lightConfigs) {
+    const bulbMat = new MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: 0xfff6d6,
+      emissiveIntensity: 0.8,
+      roughness: 0.16,
+      metalness: 0.1,
+    });
+    const bulbMesh = new Mesh(
+      new SphereGeometry(cfg.bulbRadius, 14, 12),
+      bulbMat,
+    );
+    bulbMesh.position.set(...cfg.bulbPos);
+    bulbMesh.name = `device_${cfg.deviceId}`;
+    bulbMesh.userData = {
+      pickKind: 'device',
+      deviceId: cfg.deviceId,
+      roomId: cfg.roomId,
+    };
+    root.add(bulbMesh);
+
+    const poolMat = new MeshBasicMaterial({
+      color: 0xfff6d6,
+      map: glowTexture ?? undefined,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    });
+    const poolMesh = new Mesh(
+      new PlaneGeometry(cfg.poolSize, cfg.poolSize),
+      poolMat,
+    );
+    poolMesh.rotation.x = -Math.PI / 2;
+    poolMesh.position.set(...cfg.poolPos);
+    poolMesh.name = `glow_pool_${cfg.deviceId}`;
+    root.add(poolMesh);
+
+    const pointLight = new PointLight(
+      0xfff6d6,
+      cfg.pointLightIntensity,
+      cfg.pointLightDistance,
+      1.7,
+    );
+    pointLight.position.set(
+      cfg.bulbPos[0],
+      Math.max(1.2, cfg.bulbPos[1] - 0.12),
+      cfg.bulbPos[2],
+    );
+    root.add(pointLight);
+
+    registerDeviceHitbox(
+      cfg.deviceId,
+      cfg.roomId,
+      cfg.hitboxSize[0],
+      cfg.hitboxSize[1],
+      cfg.hitboxSize[2],
+      cfg.bulbPos[0],
+      cfg.bulbPos[1],
+      cfg.bulbPos[2],
+    );
+
+    lightRigs[cfg.deviceId] = {
+      deviceId: cfg.deviceId,
+      bulbMesh,
+      bulbMat,
+      poolMesh,
+      poolMat,
+      pointLight,
+      baseIntensity: cfg.pointLightIntensity,
+      currentOn: true,
+      currentBrightness: 75,
+      currentColorTemp: 4500,
+    };
+  }
+
+  // =========================================================================
+  // 2. TWO SMART AIR CONDITIONERS (Living + Bedroom) with Animated Airflow
+  // =========================================================================
+  const acRigs: Record<string, AcRig> = {};
+
+  const createAcUnit = (
+    deviceId: string,
+    roomId: RoomId,
+    pos: [number, number, number],
+    size: [number, number, number],
+    flowDir: [number, number, number],
+    flowRibbonAxis: 'x' | 'z',
+  ) => {
+    const bodyMat = new MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.24,
+      metalness: 0.08,
+    });
+    const bodyMesh = new Mesh(new BoxGeometry(...size), bodyMat);
+    bodyMesh.position.set(...pos);
+    bodyMesh.name = `device_${deviceId}`;
+    root.add(bodyMesh);
+
+    const ledMat = new MeshBasicMaterial({ color: 0x0ea5e9 });
+    const ledMesh = new Mesh(new BoxGeometry(0.28, 0.08, 0.28), ledMat);
+    ledMesh.position.set(
+      pos[0] + (flowRibbonAxis === 'x' ? size[0] * 0.32 : size[0] * 0.45),
+      pos[1],
+      pos[2] + (flowRibbonAxis === 'z' ? size[2] * 0.32 : size[2] * 0.45),
+    );
+    root.add(ledMesh);
+
+    // Single merged 3-ribbon airflow geometry (1 draw call when AC is ON, 0 when OFF)
+    const ribbonParts =
+      flowRibbonAxis === 'x'
+        ? [
+            boxPart(0.45, 0.035, 0.55, -0.58, 0, 0, 0xffffff),
+            boxPart(0.45, 0.035, 0.65, 0.0, -0.08, 0.14, 0xffffff),
+            boxPart(0.45, 0.035, 0.55, 0.58, 0, 0, 0xffffff),
+          ]
+        : [
+            boxPart(0.55, 0.035, 0.45, 0, 0, -0.52, 0xffffff),
+            boxPart(0.65, 0.035, 0.45, 0.14, -0.08, 0.0, 0xffffff),
+            boxPart(0.55, 0.035, 0.45, 0, 0, 0.52, 0xffffff),
+          ];
+    const airflowGeo = mergeColoredGeometries(ribbonParts);
+    const airflowMat = new MeshBasicMaterial({
+      color: 0x0ea5e9,
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+    });
+    const airflowMesh = new Mesh(airflowGeo, airflowMat);
+    const basePos = new Vector3(
+      pos[0] + flowDir[0] * 0.48,
+      pos[1] - 0.34,
+      pos[2] + flowDir[2] * 0.48,
+    );
+    airflowMesh.position.copy(basePos);
+    airflowMesh.name = `airflow_${deviceId}`;
+    root.add(airflowMesh);
+
+    registerDeviceHitbox(
+      deviceId,
+      roomId,
+      Math.max(1.3, size[0] + 0.5),
+      Math.max(1.1, size[1] + 0.6),
+      Math.max(1.3, size[2] + 0.5),
+      pos[0],
+      pos[1],
+      pos[2],
+    );
+
+    acRigs[deviceId] = {
+      deviceId,
+      bodyMat,
+      ledMat,
+      airflowMesh,
+      airflowMat,
+      basePos,
+      flowDir: new Vector3(...flowDir),
+      on: false,
+      mode: 'cool',
+      runningState: 'idle',
+    };
+  };
+
+  createAcUnit(
+    'ac_living',
+    'living',
+    [7.35, 2.08, 5.18],
+    [2.1, 0.46, 0.32],
+    [0, -0.45, 1],
+    'x',
+  );
+  createAcUnit(
+    'ac_bedroom',
+    'bedroom',
+    [0.24, 2.52, 2.55],
+    [0.32, 0.46, 1.95],
+    [1, -0.45, 0],
+    'z',
+  );
+
+  // =========================================================================
+  // 3. TWO SMART CURTAINS (Living Panoramic + Bedroom Soft-Light) + Sunbeams
+  // =========================================================================
+  const curtainRigs: Record<string, CurtainRig> = {};
+
+  const createCurtainRig = (
+    deviceId: string,
+    roomId: RoomId,
+    axis: 'x' | 'z',
+    spanStart: number,
+    spanEnd: number,
+    fixedCoord: number,
+    centerY: number,
+    panelHeight: number,
+    sunbeamRect: { w: number; d: number; cx: number; cz: number },
+  ) => {
+    const fabricMat = new MeshStandardMaterial({
+      color: 0xf4fbff,
+      roughness: 0.62,
+      metalness: 0.02,
+      transparent: true,
+      opacity: 0.92,
+    });
+
+    // Unit-width boxes scaled dynamically along their span axis for 0..100% continuous motion
+    const panelGeo =
+      axis === 'x'
+        ? new BoxGeometry(1, panelHeight, 0.1)
+        : new BoxGeometry(0.1, panelHeight, 1);
+
+    const panelA = new Mesh(panelGeo, fabricMat);
+    const panelB = new Mesh(panelGeo, fabricMat);
+    panelA.name = `device_${deviceId}_panel_a`;
+    panelB.name = `device_${deviceId}_panel_b`;
+    root.add(panelA, panelB);
+
+    const sunbeamMat = new MeshBasicMaterial({
+      color: 0xfef3c7,
+      transparent: true,
+      opacity: 0.25,
+      depthWrite: false,
+    });
+    const sunbeamMesh = new Mesh(
+      new PlaneGeometry(sunbeamRect.w, sunbeamRect.d),
+      sunbeamMat,
+    );
+    sunbeamMesh.rotation.x = -Math.PI / 2;
+    sunbeamMesh.position.set(sunbeamRect.cx, 0.075, sunbeamRect.cz);
+    sunbeamMesh.name = `sunbeam_${deviceId}`;
+    root.add(sunbeamMesh);
+
+    const spanLen = spanEnd - spanStart;
+    const spanMid = (spanStart + spanEnd) / 2;
+    registerDeviceHitbox(
+      deviceId,
+      roomId,
+      axis === 'x' ? spanLen : 1.0,
+      panelHeight + 0.3,
+      axis === 'z' ? spanLen : 1.0,
+      axis === 'x' ? spanMid : fixedCoord,
+      centerY,
+      axis === 'z' ? spanMid : fixedCoord,
+    );
+
+    curtainRigs[deviceId] = {
+      deviceId,
+      panelA,
+      panelB,
+      sunbeamMesh,
+      sunbeamMat,
+      axis,
+      spanStart,
+      spanEnd,
+      fixedCoord,
+      centerY,
+      targetOpenRatio: 0.75,
+      currentOpenRatio: 0.75,
+    };
+  };
+
+  createCurtainRig(
+    'curtain_living',
+    'living',
+    'z',
+    5.15,
+    8.9,
+    11.82,
+    1.62,
+    2.62,
+    { w: 4.1, d: 3.1, cx: 9.7, cz: 7.02 },
+  );
+  createCurtainRig(
+    'curtain_bedroom',
+    'bedroom',
+    'x',
+    0.84,
+    4.56,
+    0.2,
+    1.82,
+    1.88,
+    { w: 3.4, d: 2.9, cx: 2.7, cz: 1.75 },
+  );
+
+  // =========================================================================
+  // 4. LIVING SMART TV (3 Procedural CanvasTexture Channels + Play/Pause/Off)
+  // =========================================================================
+  const tvBezelMat = new MeshStandardMaterial({
+    color: 0xe2eef8,
+    roughness: 0.22,
+    metalness: 0.35,
+  });
+  const tvBezel = new Mesh(new BoxGeometry(0.1, 1.24, 2.02), tvBezelMat);
+  tvBezel.position.set(9.98, 1.24, 7.4);
+  tvBezel.name = 'device_tv_living_bezel';
+  root.add(tvBezel);
+
+  const tvScreenMat = new MeshStandardMaterial({
+    color: 0xffffff,
+    map: tvTextures.sky ?? undefined,
+    emissive: 0xffffff,
+    emissiveMap: tvTextures.sky ?? undefined,
+    emissiveIntensity: 0.85,
+    roughness: 0.14,
+    metalness: 0.05,
+    side: DoubleSide,
+  });
+  const tvScreen = new Mesh(new PlaneGeometry(1.9, 1.12), tvScreenMat);
+  tvScreen.rotation.y = -Math.PI / 2;
+  tvScreen.position.set(9.91, 1.24, 7.4);
+  tvScreen.name = 'device_tv_living_screen';
+  root.add(tvScreen);
+
+  // Also place a thin matching display face on the camera-facing side of the glass TV frame
+  // so viewers immediately observe live 3-channel changes from the default oblique camera angle!
+  const tvScreenFront = new Mesh(new PlaneGeometry(1.9, 1.12), tvScreenMat);
+  tvScreenFront.rotation.y = Math.PI / 2;
+  tvScreenFront.position.set(10.05, 1.24, 7.4);
+  tvScreenFront.name = 'device_tv_living_screen_front';
+  root.add(tvScreenFront);
+
+  registerDeviceHitbox('tv_living', 'living', 1.15, 1.65, 2.35, 9.96, 1.22, 7.4);
+
+  // =========================================================================
+  // 5. STUDY SMART PLUG (Power Indicator) + LIVE STUDY DESKTOP MONITOR
+  // =========================================================================
+  const plugBodyMat = new MeshStandardMaterial({
+    color: 0xffffff,
+    emissive: 0x22c55e,
+    emissiveIntensity: 0.45,
+    roughness: 0.25,
+    metalness: 0.12,
+  });
+  const plugBody = new Mesh(
+    new CylinderGeometry(0.24, 0.24, 0.18, 14),
+    plugBodyMat,
+  );
+  plugBody.position.set(11.0, 1.02, 1.9);
+  plugBody.name = 'device_plug_study';
+  root.add(plugBody);
+
+  const studyMonitorMat = new MeshStandardMaterial({
+    color: 0xffffff,
+    map: tvTextures.sky ?? undefined,
+    emissive: 0x7dd3fc,
+    emissiveMap: tvTextures.sky ?? undefined,
+    emissiveIntensity: 0.65,
+    roughness: 0.16,
+    metalness: 0.08,
+  });
+  const studyMonitorScreen = new Mesh(
+    new PlaneGeometry(1.44, 0.84),
+    studyMonitorMat,
+  );
+  studyMonitorScreen.position.set(9.1, 1.66, 1.255);
+  studyMonitorScreen.name = 'study_monitor_screen';
+  root.add(studyMonitorScreen);
+
+  registerDeviceHitbox('plug_study', 'study', 1.3, 1.3, 1.3, 11.0, 1.05, 1.9);
+
+  // =========================================================================
+  // 6. ENTRYWAY HUMAN PRESENCE SENSOR & ANIMATED PULSE RING
+  // =========================================================================
+  const presenceCoreMat = new MeshBasicMaterial({ color: 0x22c55e });
+  const presenceCore = new Mesh(
+    new CylinderGeometry(0.14, 0.14, 0.06, 14),
+    presenceCoreMat,
+  );
+  presenceCore.position.set(3.1, 0.09, 8.8);
+  presenceCore.name = 'sensor_presence_core';
+  root.add(presenceCore);
+
+  const presenceRingMat = new MeshBasicMaterial({
+    color: 0x22c55e,
+    transparent: true,
+    opacity: 0.65,
+    side: DoubleSide,
+    depthWrite: false,
+  });
+  const presenceRing = new Mesh(new RingGeometry(0.22, 0.34, 24), presenceRingMat);
+  presenceRing.rotation.x = -Math.PI / 2;
+  presenceRing.position.set(3.1, 0.1, 8.8);
+  presenceRing.name = 'sensor_presence_pulse';
+  root.add(presenceRing);
+
+  // =========================================================================
+  // 7. REUSABLE HOVER / SELECTION HIGHLIGHT RING (0-1 draw call)
+  // =========================================================================
+  const highlightRingMat = new MeshBasicMaterial({
+    color: 0x0ea5e9,
+    transparent: true,
+    opacity: 0.9,
+    side: DoubleSide,
+    depthWrite: false,
+  });
+  const highlightRing = new Mesh(
+    new RingGeometry(0.46, 0.62, 24),
+    highlightRingMat,
+  );
+  highlightRing.rotation.x = -Math.PI / 2;
+  highlightRing.visible = false;
+  highlightRing.name = 'device_highlight_ring';
+  root.add(highlightRing);
+
+  // Cached runtime state for frame animation
+  let presenceActive = true;
+  let plugPowerWatts = 42;
+  let plugOn = true;
+  let activeHighlightId: string | null = null;
+  let activeHighlightIsSelected = false;
+
+  const updateCurtainGeometry = (rig: CurtainRig, openRatio: number) => {
+    const clamped = Math.max(0, Math.min(1, openRatio));
+    const halfSpan = (rig.spanEnd - rig.spanStart) / 2;
+    // Keep a slim folded stack (0.14) even at 100% open so curtains remain readable
+    const panelSpan = Math.max(0.14, halfSpan * (1 - clamped * 0.9));
+
+    if (rig.axis === 'x') {
+      rig.panelA.scale.set(panelSpan, 1, 1);
+      rig.panelA.position.set(
+        rig.spanStart + panelSpan / 2,
+        rig.centerY,
+        rig.fixedCoord,
+      );
+      rig.panelB.scale.set(panelSpan, 1, 1);
+      rig.panelB.position.set(
+        rig.spanEnd - panelSpan / 2,
+        rig.centerY,
+        rig.fixedCoord,
+      );
+    } else {
+      rig.panelA.scale.set(1, 1, panelSpan);
+      rig.panelA.position.set(
+        rig.fixedCoord,
+        rig.centerY,
+        rig.spanStart + panelSpan / 2,
+      );
+      rig.panelB.scale.set(1, 1, panelSpan);
+      rig.panelB.position.set(
+        rig.fixedCoord,
+        rig.centerY,
+        rig.spanEnd - panelSpan / 2,
+      );
+    }
+  };
+
+  // Initialize curtains cleanly on construction
+  for (const rig of Object.values(curtainRigs)) {
+    updateCurtainGeometry(rig, rig.currentOpenRatio);
+  }
+
+  const syncDevices = (
+    devices: Record<string, SmartDevice>,
+    presence: boolean,
+    selectedDeviceId: string | null,
+    hoveredDeviceId: string | null,
+  ) => {
+    presenceActive = presence;
+    presenceCoreMat.color.setHex(presence ? 0x22c55e : 0x94a3b8);
+    presenceRing.visible = presence;
+
+    // 1. Sync 4 Lights
+    for (const [id, rig] of Object.entries(lightRigs)) {
+      const dev = devices[id] as SmartLightDevice | undefined;
+      if (!dev || dev.kind !== 'light') continue;
+      rig.currentOn = dev.on;
+      rig.currentBrightness = dev.brightness;
+      rig.currentColorTemp = dev.colorTemp;
+
+      const hex = kelvinToHex(dev.colorTemp);
+      const ratio = dev.on ? Math.max(0.12, dev.brightness / 100) : 0;
+
+      if (dev.on) {
+        rig.bulbMat.color.setHex(0xffffff);
+        rig.bulbMat.emissive.setHex(hex);
+        rig.bulbMat.emissiveIntensity = 0.35 + ratio * 1.15;
+        rig.poolMesh.visible = true;
+        rig.poolMat.color.setHex(hex);
+        rig.poolMat.opacity = 0.16 + ratio * 0.44;
+        const poolScale = 0.72 + ratio * 0.38;
+        rig.poolMesh.scale.set(poolScale, poolScale, 1);
+        rig.pointLight.color.setHex(hex);
+        rig.pointLight.intensity = rig.baseIntensity * ratio;
+      } else {
+        rig.bulbMat.color.setHex(0xcbd5e1);
+        rig.bulbMat.emissive.setHex(0x000000);
+        rig.bulbMat.emissiveIntensity = 0;
+        rig.poolMesh.visible = false;
+        rig.pointLight.intensity = 0;
+      }
+    }
+
+    // 2. Sync 2 Air Conditioners
+    for (const [id, rig] of Object.entries(acRigs)) {
+      const dev = devices[id] as AirConditionerDevice | undefined;
+      if (!dev || dev.kind !== 'ac') continue;
+      rig.on = dev.on;
+      rig.mode = dev.mode;
+      rig.runningState = dev.runningState;
+
+      const accent = acModeColorHex(dev.mode, dev.on);
+      rig.ledMat.color.setHex(accent);
+      rig.airflowMesh.visible = dev.on;
+      rig.airflowMat.color.setHex(accent);
+      rig.bodyMat.emissive.setHex(dev.on ? accent : 0x000000);
+      rig.bodyMat.emissiveIntensity = dev.on ? 0.08 : 0;
+    }
+
+    // 3. Sync 2 Smart Curtains
+    for (const [id, rig] of Object.entries(curtainRigs)) {
+      const dev = devices[id] as SmartCurtainDevice | undefined;
+      if (!dev || dev.kind !== 'curtain') continue;
+      rig.targetOpenRatio = Math.max(0, Math.min(1, dev.openPercent / 100));
+      rig.currentOpenRatio = rig.targetOpenRatio;
+      updateCurtainGeometry(rig, rig.currentOpenRatio);
+    }
+
+    // 4. Sync Smart TV (3 procedural CanvasTexture channels + play/pause/off)
+    const tv = devices.tv_living as SmartTvDevice | undefined;
+    if (tv && tv.kind === 'tv') {
+      if (!tv.on) {
+        tvScreenMat.map = null;
+        tvScreenMat.emissiveMap = null;
+        tvScreenMat.color.setHex(0x1e293b);
+        tvScreenMat.emissive.setHex(0x000000);
+        tvScreenMat.emissiveIntensity = 0;
+        tvScreenMat.needsUpdate = true;
+      } else {
+        const chKey = resolveTvChannelKey(tv.channel);
+        const tex = tvTextures[chKey];
+        tvScreenMat.map = tex;
+        tvScreenMat.emissiveMap = tex;
+        tvScreenMat.color.setHex(tv.playing ? 0xffffff : 0x94a3b8);
+        tvScreenMat.emissive.setHex(tv.playing ? 0xffffff : 0x38bdf8);
+        tvScreenMat.emissiveIntensity = tv.playing ? 0.92 : 0.35;
+        tvScreenMat.needsUpdate = true;
+      }
+    }
+
+    // 5. Sync Smart Plug & Study Desktop Monitor
+    const plug = devices.plug_study as SmartPlugDevice | undefined;
+    if (plug && plug.kind === 'plug') {
+      plugOn = plug.on;
+      plugPowerWatts = plug.on ? plug.powerWatts : 0;
+      const plugAccent = !plug.on
+        ? 0x94a3b8
+        : plug.powerWatts >= 100
+          ? 0xf59e0b
+          : plug.powerWatts >= 35
+            ? 0x22c55e
+            : 0x38bdf8;
+      plugBodyMat.color.setHex(plug.on ? 0xffffff : 0xcbd5e1);
+      plugBodyMat.emissive.setHex(plug.on ? plugAccent : 0x000000);
+      plugBodyMat.emissiveIntensity = plug.on
+        ? 0.35 + Math.min(1, plug.powerWatts / 128) * 0.75
+        : 0;
+
+      if (plug.on) {
+        studyMonitorMat.map = tvTextures.sky;
+        studyMonitorMat.emissiveMap = tvTextures.sky;
+        studyMonitorMat.color.setHex(0xffffff);
+        studyMonitorMat.emissive.setHex(0x7dd3fc);
+        studyMonitorMat.emissiveIntensity = 0.68;
+      } else {
+        studyMonitorMat.map = null;
+        studyMonitorMat.emissiveMap = null;
+        studyMonitorMat.color.setHex(0x1e293b);
+        studyMonitorMat.emissive.setHex(0x000000);
+        studyMonitorMat.emissiveIntensity = 0;
+      }
+      studyMonitorMat.needsUpdate = true;
+    }
+
+    // 6. Sync Hover / Selection Highlight Ring
+    const targetId = hoveredDeviceId ?? selectedDeviceId;
+    activeHighlightId = targetId && deviceMetas[targetId] ? targetId : null;
+    activeHighlightIsSelected =
+      activeHighlightId !== null && activeHighlightId === selectedDeviceId;
+    if (activeHighlightId) {
+      const meta = deviceMetas[activeHighlightId];
+      highlightRing.visible = true;
+      highlightRing.position.set(meta.worldCenter.x, 0.13, meta.worldCenter.z);
+      highlightRingMat.color.setHex(
+        activeHighlightIsSelected ? 0x0284c7 : 0x38bdf8,
+      );
+    } else {
+      highlightRing.visible = false;
+    }
+  };
+
+  const updateFrame = (
+    elapsedSeconds: number,
+    daylightFactor: number,
+    weather: WeatherKind,
+  ) => {
+    const weatherSunMult =
+      weather === 'sunny' ? 1.0 : weather === 'cloudy' ? 0.52 : 0.22;
+
+    // 1. Animate AC airflow ribbons
+    for (const rig of Object.values(acRigs)) {
+      if (!rig.on) continue;
+      const speed = rig.runningState === 'idle' ? 1.4 : 2.3;
+      const phase = (elapsedSeconds * speed) % 1;
+      rig.airflowMesh.position
+        .copy(rig.basePos)
+        .addScaledVector(rig.flowDir, phase * 0.72);
+      rig.airflowMat.opacity = Math.sin(phase * Math.PI) * 0.58;
+    }
+
+    // 2. Sync curtain sunbeam intensity with daylightFactor, weather, and curtain openness
+    const beamTint =
+      weather === 'sunny'
+        ? 0xfef3c7
+        : weather === 'cloudy'
+          ? 0xe0f2fe
+          : 0xbae6fd;
+    for (const rig of Object.values(curtainRigs)) {
+      const opacity = rig.currentOpenRatio * daylightFactor * weatherSunMult * 0.42;
+      rig.sunbeamMesh.visible = opacity > 0.025;
+      rig.sunbeamMat.color.setHex(beamTint);
+      rig.sunbeamMat.opacity = opacity;
+    }
+
+    // 3. Subtle smart plug wattage pulse when energized
+    if (plugOn && plugPowerWatts > 0) {
+      const loadFactor = Math.min(1, plugPowerWatts / 128);
+      plugBodyMat.emissiveIntensity =
+        0.35 +
+        loadFactor * 0.55 +
+        Math.sin(elapsedSeconds * (2.2 + loadFactor * 3.0)) * 0.16;
+    }
+
+    // 4. Entryway presence pulse ring
+    if (presenceActive) {
+      const p = (elapsedSeconds * 0.75) % 1;
+      const s = 0.75 + p * 1.45;
+      presenceRing.scale.set(s, s, 1);
+      presenceRingMat.opacity = (1 - p) * 0.72;
+    }
+
+    // 5. Gentle breathing on hover/selection highlight ring
+    if (activeHighlightId) {
+      const pulse = 1 + Math.sin(elapsedSeconds * 4.2) * 0.1;
+      highlightRing.scale.set(pulse, pulse, 1);
+      highlightRingMat.opacity = activeHighlightIsSelected ? 0.92 : 0.72;
+    }
+  };
+
+  const disposeTextures = () => {
+    glowTexture?.dispose();
+    tvTextures.sky?.dispose();
+    tvTextures.ocean?.dispose();
+    tvTextures.city?.dispose();
+    sharedHitboxMat.dispose();
+  };
+
+  return {
+    root,
+    devicePickMeshes,
+    deviceMetas,
+    syncDevices,
+    updateFrame,
+    disposeTextures,
+  };
+}

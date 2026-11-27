@@ -1,0 +1,640 @@
+import {
+  AmbientLight,
+  BoxGeometry,
+  BufferAttribute,
+  BufferGeometry,
+  Color,
+  DirectionalLight,
+  EdgesGeometry,
+  Group,
+  HemisphereLight,
+  LineBasicMaterial,
+  LineSegments,
+  Mesh,
+  MeshPhysicalMaterial,
+  MeshStandardMaterial,
+  Object3D,
+  PlaneGeometry,
+} from 'three';
+import type { RoomId, WeatherKind } from '../../types/dormos';
+import {
+  boxPart,
+  cylinderPart,
+  mergeColoredGeometries,
+  spherePart,
+  type ColoredGeometryPart,
+} from './geometryUtils';
+
+export interface RoomFloorTarget {
+  roomId: RoomId;
+  mesh: Mesh;
+  material: MeshStandardMaterial;
+  baseColor: Color;
+  selectedColor: Color;
+  hoverColor: Color;
+}
+
+export interface ApartmentEnvironmentState {
+  daylightFactor: number;
+  sunElevationDeg: number;
+  skyTintHex: string;
+  weather: WeatherKind;
+}
+
+export interface ProceduralApartmentRig {
+  root: Group;
+  roomFloorTargets: RoomFloorTarget[];
+  roomPickMeshes: Object3D[];
+  updateSelection: (selectedRoomId: RoomId, hoveredRoomId: RoomId | null) => void;
+  updateEnvironment: (
+    simMinutes: number,
+    weather: WeatherKind,
+    dtSeconds: number,
+  ) => ApartmentEnvironmentState;
+}
+
+// 5-room logical grid coordinates aligned 1-to-1 with ApartmentIsoSvg.tsx
+const ROOM_FLOOR_SPECS: Array<{
+  roomId: RoomId;
+  x0: number;
+  z0: number;
+  x1: number;
+  z1: number;
+  baseHex: number;
+  selectedHex: number;
+  hoverHex: number;
+}> = [
+  {
+    roomId: 'bedroom',
+    x0: 0.08,
+    z0: 0.08,
+    x1: 5.95,
+    z1: 4.96,
+    baseHex: 0xf4faff,
+    selectedHex: 0xd9f0ff,
+    hoverHex: 0xe6f6ff,
+  },
+  {
+    roomId: 'study',
+    x0: 6.05,
+    z0: 0.08,
+    x1: 11.92,
+    z1: 4.96,
+    baseHex: 0xf1fdf7,
+    selectedHex: 0xd4fae6,
+    hoverHex: 0xe3fcef,
+  },
+  {
+    roomId: 'entryway',
+    x0: 0.08,
+    z0: 5.04,
+    x1: 4.02,
+    z1: 9.95,
+    baseHex: 0xedf8ff,
+    selectedHex: 0xd3eeff,
+    hoverHex: 0xe1f4ff,
+  },
+  {
+    roomId: 'living',
+    x0: 4.08,
+    z0: 5.04,
+    x1: 11.92,
+    z1: 9.1,
+    baseHex: 0xfbfdff,
+    selectedHex: 0xdcf2ff,
+    hoverHex: 0xecf8ff,
+  },
+  {
+    roomId: 'garage',
+    x0: 5.0,
+    z0: 9.2,
+    x1: 11.95,
+    z1: 12.95,
+    baseHex: 0xecfdf5,
+    selectedHex: 0xcffae4,
+    hoverHex: 0xdefceb,
+  },
+];
+
+function createDashedBayLines(): LineSegments {
+  // Dashed empty parking bay guide (x=6.2..10.0, z=10.4..12.0, y=0.06)
+  const pts: number[] = [];
+  const y = 0.065;
+  const addDashedEdge = (
+    x0: number,
+    z0: number,
+    x1: number,
+    z1: number,
+    dashes: number,
+  ) => {
+    for (let i = 0; i < dashes; i += 1) {
+      const t0 = i / dashes;
+      const t1 = Math.min(1, (i + 0.56) / dashes);
+      pts.push(
+        x0 + (x1 - x0) * t0,
+        y,
+        z0 + (z1 - z0) * t0,
+        x0 + (x1 - x0) * t1,
+        y,
+        z0 + (z1 - z0) * t1,
+      );
+    }
+  };
+  addDashedEdge(6.2, 10.4, 10.0, 10.4, 7);
+  addDashedEdge(10.0, 10.4, 10.0, 12.0, 4);
+  addDashedEdge(10.0, 12.0, 6.2, 12.0, 7);
+  addDashedEdge(6.2, 12.0, 6.2, 10.4, 4);
+
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new BufferAttribute(new Float32Array(pts), 3));
+  return new LineSegments(
+    geo,
+    new LineBasicMaterial({
+      color: 0x22c55e,
+      transparent: true,
+      opacity: 0.72,
+    }),
+  );
+}
+
+function createRainStreaks(): {
+  lines: LineSegments;
+  positions: Float32Array;
+  speeds: Float32Array;
+  count: number;
+} {
+  const count = 90;
+  const positions = new Float32Array(count * 6);
+  const speeds = new Float32Array(count);
+
+  for (let i = 0; i < count; i += 1) {
+    // Deterministic pseudo-random distribution across apartment volume
+    const s1 = Math.sin(i * 12.9898 + 1.23) * 43758.5453;
+    const s2 = Math.sin(i * 78.233 + 4.56) * 43758.5453;
+    const s3 = Math.sin(i * 39.425 + 7.89) * 43758.5453;
+    const rx = s1 - Math.floor(s1);
+    const ry = s2 - Math.floor(s2);
+    const rz = s3 - Math.floor(s3);
+
+    const x = -0.8 + rx * 14.2;
+    const y = 0.6 + ry * 7.8;
+    const z = -0.6 + rz * 14.8;
+    const len = 0.52;
+
+    positions[i * 6] = x;
+    positions[i * 6 + 1] = y;
+    positions[i * 6 + 2] = z;
+    positions[i * 6 + 3] = x - 0.08;
+    positions[i * 6 + 4] = y - len;
+    positions[i * 6 + 5] = z + 0.05;
+
+    speeds[i] = 7.5 + (i % 5) * 1.1;
+  }
+
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new BufferAttribute(positions, 3));
+  const mat = new LineBasicMaterial({
+    color: 0x93c5fd,
+    transparent: true,
+    opacity: 0.45,
+  });
+  const lines = new LineSegments(geo, mat);
+  lines.visible = false;
+  lines.name = 'weather_rain_streaks';
+  return { lines, positions, speeds, count };
+}
+
+/**
+ * Builds the 12x13 Frutiger Aero cutaway 3D smart apartment, base plinth,
+ * low-profile walls, panoramic glass windows, procedural furniture, eco water
+ * terrace, and dynamic day/night + 3-weather lighting controller (M6.2).
+ *
+ * Engineered to stay under ~14 draw calls for the entire architectural &
+ * furniture shell via vertex-colored geometry merging.
+ */
+export function buildProceduralApartment(): ProceduralApartmentRig {
+  const root = new Group();
+  root.name = 'dormos_m62_apartment_root';
+
+  // === 1. Dynamic Day/Night & 3-Weather Lighting Rig (0 draw calls) ===
+  const hemiLight = new HemisphereLight(0xdff5ff, 0xa7f3d0, 1.1);
+  hemiLight.position.set(6, 20, 6.5);
+  root.add(hemiLight);
+
+  const ambientLight = new AmbientLight(0xffffff, 0.36);
+  root.add(ambientLight);
+
+  const sunLight = new DirectionalLight(0xfffbeb, 1.35);
+  sunLight.position.set(16, 20, 10);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.width = 1024;
+  sunLight.shadow.mapSize.height = 1024;
+  sunLight.shadow.camera.near = 2;
+  sunLight.shadow.camera.far = 58;
+  sunLight.shadow.bias = -0.0005;
+  const shadowExtent = 13.5;
+  sunLight.shadow.camera.left = -shadowExtent;
+  sunLight.shadow.camera.right = shadowExtent;
+  sunLight.shadow.camera.top = shadowExtent;
+  sunLight.shadow.camera.bottom = -shadowExtent;
+  root.add(sunLight);
+
+  const fillLight = new DirectionalLight(0xbae6fd, 0.35);
+  fillLight.position.set(-10, 10, -8);
+  root.add(fillLight);
+
+  // === 2. Architectural Plinth & Structural Cutaway Shell (Merged: 1 draw call + shadow) ===
+  const archParts: ColoredGeometryPart[] = [
+    // Two-tone Aero plinth base
+    boxPart(12.5, 0.56, 13.5, 6.0, -0.32, 6.5, 0x8bd8fd),
+    boxPart(12.2, 0.14, 13.2, 6.0, -0.02, 6.5, 0xe8f7ff),
+    // Eco mint accent trim under garage side
+    boxPart(7.2, 0.58, 4.1, 8.55, -0.32, 11.15, 0x6ee7b7),
+
+    // Back-left North Wall (z=0, x=0..12, h=3.2) split around bedroom & study windows
+    // Left pier (x=0..0.8)
+    boxPart(0.84, 3.2, 0.22, 0.4, 1.6, 0.0, 0xf8fcff),
+    // Bedroom window sill & header (x=0.8..4.6)
+    boxPart(3.8, 0.85, 0.22, 2.7, 0.425, 0.0, 0xf5fbff),
+    boxPart(3.8, 0.42, 0.22, 2.7, 2.99, 0.0, 0xf8fcff),
+    // Middle pier between bedroom & study windows (x=4.6..7.4)
+    boxPart(2.8, 3.2, 0.22, 6.0, 1.6, 0.0, 0xf8fcff),
+    // Study window sill & header (x=7.4..10.8)
+    boxPart(3.4, 0.9, 0.22, 9.1, 0.45, 0.0, 0xf5fbff),
+    boxPart(3.4, 0.42, 0.22, 9.1, 2.99, 0.0, 0xf8fcff),
+    // North-East corner pier (x=10.8..12.0)
+    boxPart(1.24, 3.2, 0.22, 11.4, 1.6, 0.0, 0xf8fcff),
+
+    // Back-right West Wall (x=0, z=0..10, h=3.2) with cutaway step near entryway
+    boxPart(0.22, 3.2, 6.1, 0.0, 1.6, 3.05, 0xeef8ff),
+    // Entryway smart door frame (x=0, z=6.1..8.4)
+    boxPart(0.22, 0.6, 2.3, 0.0, 2.9, 7.25, 0xeef8ff),
+    boxPart(0.22, 3.2, 1.7, 0.0, 1.6, 9.25, 0xeef8ff),
+    // Entryway smart door leaf
+    boxPart(0.14, 2.55, 2.0, 0.04, 1.28, 7.25, 0xffffff),
+    boxPart(0.18, 0.14, 0.34, 0.1, 1.22, 7.95, 0x38bdf8),
+
+    // Low cutaway partition wall between Bedroom & Entryway (z=5, x=0..4.0, low height 1.55 for visibility)
+    boxPart(3.6, 1.5, 0.16, 1.8, 0.75, 5.0, 0xf4faff),
+    // Low cutaway wall behind Living AC (z=5, x=5.5..9.2, h=2.55)
+    boxPart(3.7, 2.55, 0.16, 7.35, 1.28, 5.0, 0xf8fcff),
+
+    // Panoramic East Window mullions (x=12, z=0..9)
+    boxPart(0.18, 3.2, 0.22, 12.0, 1.6, 4.95, 0xf8fcff),
+    boxPart(0.18, 0.32, 4.1, 12.0, 0.16, 7.05, 0xf4faff),
+    boxPart(0.18, 0.26, 4.1, 12.0, 3.07, 7.05, 0xf8fcff),
+    boxPart(0.18, 3.2, 0.22, 12.0, 1.6, 9.05, 0xf8fcff),
+
+    // Home Wallbox EV Charger Pedestal on garage back wall (x=11.35, z=9.45)
+    boxPart(0.54, 1.35, 0.24, 11.35, 0.68, 9.45, 0xffffff),
+    boxPart(0.42, 0.48, 0.26, 11.35, 0.9, 9.45, 0x22c55e),
+
+    // Entryway welcome mat
+    boxPart(1.35, 0.04, 1.45, 1.4, 0.06, 7.25, 0x86efac),
+    // Living room soft area rug
+    boxPart(4.3, 0.03, 2.6, 7.35, 0.055, 7.2, 0xe7f6ff),
+  ];
+
+  const archGeo = mergeColoredGeometries(archParts);
+  const archMat = new MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.34,
+    metalness: 0.06,
+  });
+  const archMesh = new Mesh(archGeo, archMat);
+  archMesh.castShadow = true;
+  archMesh.receiveShadow = true;
+  archMesh.name = 'apartment_architecture_shell';
+  root.add(archMesh);
+
+  // Subtle architectural edge accent on plinth
+  const plinthFrame = new LineSegments(
+    new EdgesGeometry(new BoxGeometry(12.52, 0.58, 13.52)),
+    new LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.65 }),
+  );
+  plinthFrame.position.set(6.0, -0.32, 6.5);
+  root.add(plinthFrame);
+
+  // === 3. Translucent Glass Windows & Interior Dividers (Merged: 1 draw call) ===
+  const glassParts: ColoredGeometryPart[] = [
+    // Bedroom window glass (z=0, x=0.8..4.6, y=0.85..2.78)
+    boxPart(3.76, 1.9, 0.05, 2.7, 1.82, 0.0, 0x93dcff),
+    // Study window glass (z=0, x=7.4..10.8, y=0.9..2.78)
+    boxPart(3.36, 1.85, 0.05, 9.1, 1.84, 0.0, 0x93dcff),
+    // Study east glass wall (x=12, z=0.2..4.8)
+    boxPart(0.06, 2.7, 4.6, 12.0, 1.55, 2.5, 0xbce8ff),
+    // Living panoramic floor-to-ceiling window (x=12, z=5.1..8.95)
+    boxPart(0.06, 2.68, 3.85, 12.0, 1.62, 7.02, 0x8dd9ff),
+    // Interior frosted glass divider between Bedroom & Study (x=6, z=0.15..4.85)
+    boxPart(0.08, 1.9, 4.65, 6.0, 0.98, 2.5, 0xdff5ff),
+    // Entryway smart door upper glass inset
+    boxPart(0.16, 1.15, 1.25, 0.04, 1.8, 7.25, 0x7dd3fc),
+    // Glass coffee table top in Living room
+    boxPart(1.75, 0.06, 0.92, 7.7, 0.52, 7.55, 0xbae6fd),
+    // Glass desk top in Study
+    boxPart(3.05, 0.07, 1.32, 9.05, 0.94, 1.55, 0xbce9ff),
+  ];
+
+  const glassGeo = mergeColoredGeometries(glassParts);
+  const glassMat = new MeshPhysicalMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.42,
+    roughness: 0.08,
+    metalness: 0.05,
+    reflectivity: 0.85,
+  });
+  const glassMesh = new Mesh(glassGeo, glassMat);
+  glassMesh.name = 'apartment_glass_panels';
+  root.add(glassMesh);
+
+  // === 4. Procedural Frutiger Aero Furniture & Eco Terrace (Merged: 1 draw call + shadow) ===
+  const furnitureParts: ColoredGeometryPart[] = [
+    // --- BEDROOM: Cozy Bed + Sky Duvet + Pillows + Nightstand ---
+    boxPart(3.05, 0.36, 2.55, 2.7, 0.22, 2.35, 0xdbeafe), // bed base
+    boxPart(3.05, 0.95, 0.16, 2.7, 0.68, 1.12, 0xffffff), // headboard
+    boxPart(2.92, 0.22, 2.36, 2.7, 0.5, 2.35, 0xffffff), // mattress
+    boxPart(2.96, 0.2, 1.52, 2.7, 0.62, 2.78, 0x38bdf8), // Aero sky duvet
+    boxPart(0.92, 0.16, 0.55, 2.02, 0.68, 1.52, 0xe0f2fe), // pillow L
+    boxPart(0.92, 0.16, 0.55, 3.38, 0.68, 1.52, 0xe0f2fe), // pillow R
+    boxPart(0.76, 0.62, 0.72, 4.9, 0.34, 1.5, 0xffffff), // nightstand
+    boxPart(0.66, 0.18, 0.06, 4.9, 0.42, 1.87, 0xbae6fd), // drawer accent
+
+    // --- STUDY: Desk Legs + Ergonomic Chair + Monitor Stand ---
+    boxPart(0.1, 0.9, 1.15, 7.62, 0.46, 1.55, 0x93c5fd), // desk leg L
+    boxPart(0.1, 0.9, 1.15, 10.48, 0.46, 1.55, 0x93c5fd), // desk leg R
+    boxPart(0.55, 0.06, 0.36, 9.1, 0.99, 1.25, 0xe2e8f0), // monitor foot
+    boxPart(0.12, 0.32, 0.1, 9.1, 1.14, 1.2, 0xcbd5e1), // monitor neck
+    boxPart(1.56, 0.96, 0.08, 9.1, 1.66, 1.2, 0xffffff), // monitor bezel
+    // Ergonomic chair
+    cylinderPart(0.36, 0.38, 0.1, 12, 9.1, 0.52, 2.95, 0x38bdf8), // seat
+    cylinderPart(0.06, 0.06, 0.45, 8, 9.1, 0.26, 2.95, 0x94a3b8), // stem
+    cylinderPart(0.34, 0.38, 0.05, 10, 9.1, 0.06, 2.95, 0xcbd5e1), // base
+    boxPart(0.68, 0.64, 0.1, 9.1, 0.9, 3.28, 0x0ea5e9), // backrest
+
+    // --- LIVING ROOM: Glossy Frutiger Aero L-Sofa + Coffee Table Legs + TV Console ---
+    boxPart(3.15, 0.44, 0.92, 6.55, 0.26, 5.92, 0x0ea5e9), // main sofa base
+    boxPart(3.15, 0.48, 0.24, 6.55, 0.7, 5.58, 0x38bdf8), // main backrest
+    boxPart(0.95, 0.44, 1.4, 5.45, 0.26, 7.05, 0x0ea5e9), // L-chaise base
+    boxPart(0.24, 0.48, 2.1, 5.1, 0.7, 6.65, 0x38bdf8), // left armrest/back
+    boxPart(0.55, 0.28, 0.18, 5.9, 0.62, 5.82, 0xe0f2fe), // throw cushion 1
+    boxPart(0.55, 0.28, 0.18, 7.25, 0.62, 5.82, 0xbbf7d0), // throw cushion 2
+    // Coffee table legs
+    boxPart(0.08, 0.46, 0.08, 6.95, 0.24, 7.2, 0x7dd3fc),
+    boxPart(0.08, 0.46, 0.08, 8.45, 0.24, 7.2, 0x7dd3fc),
+    boxPart(0.08, 0.46, 0.08, 6.95, 0.24, 7.9, 0x7dd3fc),
+    boxPart(0.08, 0.46, 0.08, 8.45, 0.24, 7.9, 0x7dd3fc),
+    // TV Media Console
+    boxPart(0.86, 0.44, 2.15, 9.95, 0.25, 7.4, 0xffffff),
+    boxPart(0.88, 0.08, 2.18, 9.95, 0.48, 7.4, 0xdbeafe),
+
+    // --- POTTED GREENERY & ECO MEADOW TERRACE (Front-Left Frutiger Aero Accent) ---
+    // Living corner planter + foliage
+    cylinderPart(0.26, 0.2, 0.38, 10, 4.55, 0.22, 8.45, 0xffffff),
+    spherePart(0.36, 10, 8, 4.55, 0.62, 8.45, 0x4ade80),
+    spherePart(0.24, 10, 8, 4.72, 0.85, 8.32, 0x22c55e),
+
+    // Eco terrace lawn pad (x=0.1..4.75, z=10.1..12.85)
+    boxPart(4.65, 0.14, 2.75, 2.42, 0.08, 11.48, 0x86efac),
+    // Terrace rounded Aero shrubs
+    spherePart(0.46, 10, 8, 0.95, 0.46, 10.65, 0x4ade80),
+    spherePart(0.34, 10, 8, 1.48, 0.42, 10.88, 0x22c55e),
+    spherePart(0.32, 10, 8, 0.72, 0.36, 11.9, 0x34d399),
+  ];
+
+  const furnitureGeo = mergeColoredGeometries(furnitureParts);
+  const furnitureMat = new MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.36,
+    metalness: 0.08,
+  });
+  const furnitureMesh = new Mesh(furnitureGeo, furnitureMat);
+  furnitureMesh.castShadow = true;
+  furnitureMesh.receiveShadow = true;
+  furnitureMesh.name = 'apartment_furniture_and_terrace';
+  root.add(furnitureMesh);
+
+  // === 5. Eco Water Reflection Pond (1 animated shimmering Aero water mesh) ===
+  const pondGeo = new PlaneGeometry(2.7, 1.55);
+  const pondMat = new MeshPhysicalMaterial({
+    color: 0x38bdf8,
+    emissive: 0x0ea5e9,
+    emissiveIntensity: 0.14,
+    roughness: 0.08,
+    metalness: 0.12,
+    transparent: true,
+    opacity: 0.84,
+  });
+  const pondMesh = new Mesh(pondGeo, pondMat);
+  pondMesh.rotation.x = -Math.PI / 2;
+  pondMesh.position.set(2.95, 0.165, 11.52);
+  pondMesh.receiveShadow = true;
+  pondMesh.name = 'eco_water_pond';
+  root.add(pondMesh);
+
+  // === 6. Dashed Empty EV Parking Bay Outline (1 draw call) ===
+  const bayLines = createDashedBayLines();
+  bayLines.name = 'garage_parking_bay_outline';
+  root.add(bayLines);
+
+  // === 7. Five Clickable Room Floor Slabs (5 draw calls, Raycastable!) ===
+  const roomFloorTargets: RoomFloorTarget[] = [];
+  const roomPickMeshes: Object3D[] = [];
+
+  for (const spec of ROOM_FLOOR_SPECS) {
+    const w = spec.x1 - spec.x0;
+    const d = spec.z1 - spec.z0;
+    const cx = (spec.x0 + spec.x1) / 2;
+    const cz = (spec.z0 + spec.z1) / 2;
+
+    const geo = new BoxGeometry(w, 0.08, d);
+    const baseColor = new Color(spec.baseHex);
+    const selectedColor = new Color(spec.selectedHex);
+    const hoverColor = new Color(spec.hoverHex);
+
+    const mat = new MeshStandardMaterial({
+      color: baseColor.clone(),
+      roughness: 0.44,
+      metalness: 0.04,
+    });
+    const mesh = new Mesh(geo, mat);
+    mesh.position.set(cx, 0.01, cz);
+    mesh.receiveShadow = true;
+    mesh.name = `room_floor_${spec.roomId}`;
+    mesh.userData = {
+      pickKind: 'room',
+      roomId: spec.roomId,
+    };
+    root.add(mesh);
+
+    roomFloorTargets.push({
+      roomId: spec.roomId,
+      mesh,
+      material: mat,
+      baseColor,
+      selectedColor,
+      hoverColor,
+    });
+    roomPickMeshes.push(mesh);
+  }
+
+  // === 8. Weather Rain Streaks (0 draw calls when sunny/cloudy, 1 draw call when rainy) ===
+  const rain = createRainStreaks();
+  root.add(rain.lines);
+
+  let pondClock = 0;
+
+  // Reusable scratch colors to prevent per-frame GC allocation
+  const skyColor = new Color();
+  const groundColor = new Color();
+  const sunColor = new Color();
+
+  const updateSelection = (
+    selectedRoomId: RoomId,
+    hoveredRoomId: RoomId | null,
+  ) => {
+    for (const target of roomFloorTargets) {
+      const isSelected = target.roomId === selectedRoomId;
+      const isHovered = target.roomId === hoveredRoomId;
+      if (isSelected) {
+        target.material.color.copy(target.selectedColor);
+        target.material.emissive.setHex(
+          target.roomId === 'garage' ? 0x22c55e : 0x38bdf8,
+        );
+        target.material.emissiveIntensity = 0.1;
+      } else if (isHovered) {
+        target.material.color.copy(target.hoverColor);
+        target.material.emissive.setHex(0x7dd3fc);
+        target.material.emissiveIntensity = 0.06;
+      } else {
+        target.material.color.copy(target.baseColor);
+        target.material.emissive.setHex(0x000000);
+        target.material.emissiveIntensity = 0;
+      }
+    }
+  };
+
+  const updateEnvironment = (
+    simMinutes: number,
+    weather: WeatherKind,
+    dtSeconds: number,
+  ): ApartmentEnvironmentState => {
+    const normMin = ((simMinutes % 1440) + 1440) % 1440;
+    const hour = normMin / 60;
+
+    // Smooth solar arc from 06:00 (east) to 18:00 (west)
+    const isDay = hour >= 5.5 && hour <= 19.0;
+    const dayProgress = Math.max(0, Math.min(1, (hour - 6) / 12));
+    const solarSin = isDay ? Math.max(0, Math.sin(dayProgress * Math.PI)) : 0;
+    const isTwilight =
+      (hour >= 5.5 && hour < 7.5) || (hour > 17.0 && hour <= 19.2);
+    const daylightFactor = Math.max(0.08, solarSin);
+
+    const weatherLightMult =
+      weather === 'sunny' ? 1.0 : weather === 'cloudy' ? 0.68 : 0.46;
+
+    // Position sun/moon light along realistic east-to-west sky arc
+    if (solarSin > 0.02) {
+      const arcAngle = dayProgress * Math.PI;
+      const sx = 6 + Math.cos(arcAngle) * 18;
+      const sy = 5 + solarSin * 18;
+      const sz = 11 - solarSin * 4;
+      sunLight.position.set(sx, sy, sz);
+    } else {
+      // Soft moonlight angle at night
+      sunLight.position.set(-10, 15, 14);
+    }
+
+    // Dynamic color temperature across morning (07:05), afternoon (15:05), and night (22:40)
+    if (solarSin <= 0.04) {
+      // Night: cool serene sapphire moonlight so indoor smart lights stand out dramatically
+      sunColor.setHex(0x93c5fd);
+      skyColor.setHex(weather === 'rainy' ? 0x1e293b : 0x1e3a5f);
+      groundColor.setHex(0x0f2942);
+      sunLight.intensity = 0.28 * weatherLightMult;
+      hemiLight.intensity = 0.36 * weatherLightMult;
+      ambientLight.intensity = 0.18;
+      fillLight.intensity = 0.14;
+    } else if (isTwilight) {
+      // Warm golden sunrise / sunset glow (07:05 / 18:10)
+      sunColor.setHex(weather === 'sunny' ? 0xfed7aa : 0xdbeafe);
+      skyColor.setHex(
+        weather === 'sunny'
+          ? 0xfef3c7
+          : weather === 'cloudy'
+            ? 0xcbd5e1
+            : 0x94a3b8,
+      );
+      groundColor.setHex(0xa7f3d0);
+      sunLight.intensity = (0.72 + 0.65 * solarSin) * weatherLightMult;
+      hemiLight.intensity = (0.68 + 0.42 * solarSin) * weatherLightMult;
+      ambientLight.intensity = 0.28 * weatherLightMult + 0.1;
+      fillLight.intensity = 0.26 * weatherLightMult;
+    } else {
+      // Bright daytime (15:05 sunny vs cloudy vs rainy)
+      sunColor.setHex(
+        weather === 'sunny'
+          ? 0xfffdf2
+          : weather === 'cloudy'
+            ? 0xe2e8f0
+            : 0xbfd7ed,
+      );
+      skyColor.setHex(
+        weather === 'sunny'
+          ? 0xbae6fd
+          : weather === 'cloudy'
+            ? 0xcbd5e1
+            : 0x7c97b3,
+      );
+      groundColor.setHex(weather === 'rainy' ? 0x64748b : 0xa7f3d0);
+      sunLight.intensity = (0.85 + 0.65 * solarSin) * weatherLightMult;
+      hemiLight.intensity = (0.75 + 0.48 * solarSin) * weatherLightMult;
+      ambientLight.intensity = 0.32 * weatherLightMult + 0.1;
+      fillLight.intensity = 0.32 * weatherLightMult;
+    }
+
+    sunLight.color.copy(sunColor);
+    hemiLight.color.copy(skyColor);
+    hemiLight.groundColor.copy(groundColor);
+
+    // Subtle animated shimmer on eco reflection pond
+    pondClock += dtSeconds;
+    pondMat.emissiveIntensity =
+      (weather === 'rainy' ? 0.08 : 0.14) +
+      Math.sin(pondClock * 2.1) * 0.04 * daylightFactor;
+
+    // Animate falling rain streaks ONLY when weather === 'rainy'
+    rain.lines.visible = weather === 'rainy';
+    if (weather === 'rainy' && dtSeconds > 0) {
+      const posAttr = rain.lines.geometry.getAttribute('position') as BufferAttribute;
+      for (let i = 0; i < rain.count; i += 1) {
+        const drop = rain.speeds[i] * dtSeconds;
+        let y0 = rain.positions[i * 6 + 1] - drop;
+        let y1 = rain.positions[i * 6 + 4] - drop;
+        if (y0 < 0.2) {
+          y0 += 7.8;
+          y1 += 7.8;
+        }
+        rain.positions[i * 6 + 1] = y0;
+        rain.positions[i * 6 + 4] = y1;
+      }
+      posAttr.needsUpdate = true;
+    }
+
+    const sunElevationDeg = Number((solarSin * 72).toFixed(1));
+    return {
+      daylightFactor: Number(daylightFactor.toFixed(2)),
+      sunElevationDeg,
+      skyTintHex: `#${skyColor.getHexString()}`,
+      weather,
+    };
+  };
+
+  return {
+    root,
+    roomFloorTargets,
+    roomPickMeshes,
+    updateSelection,
+    updateEnvironment,
+  };
+}

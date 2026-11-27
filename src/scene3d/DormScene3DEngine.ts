@@ -1,21 +1,9 @@
 import {
-  AmbientLight,
-  BoxGeometry,
-  Color,
-  DirectionalLight,
-  EdgesGeometry,
-  GridHelper,
-  Group,
-  HemisphereLight,
-  LineBasicMaterial,
-  LineSegments,
   Material,
   Mesh,
-  MeshStandardMaterial,
   Object3D,
   PCFShadowMap,
   PerspectiveCamera,
-  PlaneGeometry,
   SRGBColorSpace,
   Scene,
   Texture,
@@ -35,7 +23,19 @@ import {
   registerWebGLContextRelease,
   subscribeWebGLContextCount,
 } from '../core/renderModeContext';
-import type { RoomId, WeatherKind } from '../types/dormos';
+import type { RoomId, SmartDevice, WeatherKind } from '../types/dormos';
+import {
+  buildProceduralApartment,
+  type ProceduralApartmentRig,
+} from './builders/apartmentBuilder';
+import {
+  buildProceduralDevices,
+  type ProceduralDevicesRig,
+} from './builders/devicesBuilder';
+import {
+  Scene3DInputController,
+  type PickedTarget,
+} from './input/scene3DInputController';
 
 export { getActiveWebGLContextCount, subscribeWebGLContextCount };
 
@@ -45,6 +45,14 @@ export interface ClockBridgeSnapshot {
   timeScale: 1 | 5 | 15;
   isClockRunning: boolean;
   isPageVisible: boolean;
+}
+
+export interface CoreVisualSnapshot {
+  devices: Record<string, SmartDevice>;
+  weather: WeatherKind;
+  presence: boolean;
+  selectedRoomId: RoomId;
+  selectedDeviceId: string | null;
 }
 
 export interface DormScene3DEngineCallbacks {
@@ -59,11 +67,14 @@ export interface DormScene3DEngineCallbacks {
   onManualInteractingChange?: (interacting: boolean) => void;
   onAnimatingChange?: (isAnimating: boolean, transitionId?: number) => void;
   onLoopStateChange?: (running: boolean) => void;
+  onSelectRoom?: (roomId: RoomId) => void;
+  onSelectDevice?: (deviceId: string, roomId: RoomId) => void;
 }
 
 export interface DormScene3DEngineOptions {
   container: HTMLElement;
   initialCameraState: CameraState;
+  initialCoreVisuals: CoreVisualSnapshot;
   minZoom: number;
   maxZoom: number;
   zoomEnabled: boolean;
@@ -71,77 +82,6 @@ export interface DormScene3DEngineOptions {
   clockRef: { current: ClockBridgeSnapshot };
   callbacks?: DormScene3DEngineCallbacks;
 }
-
-interface RoomZoneMeshEntry {
-  roomId: RoomId;
-  material: MeshStandardMaterial;
-  baseColor: Color;
-  selectedColor: Color;
-  borderMaterial: LineBasicMaterial;
-}
-
-// Logical 12x13 room floor footprints matching ApartmentIsoSvg.tsx exactly
-const ROOM_ZONES: Array<{
-  roomId: RoomId;
-  x0: number;
-  z0: number;
-  x1: number;
-  z1: number;
-  baseHex: number;
-  selectedHex: number;
-  borderHex: number;
-}> = [
-  {
-    roomId: 'bedroom',
-    x0: 0,
-    z0: 0,
-    x1: 6,
-    z1: 5,
-    baseHex: 0xf2f9ff,
-    selectedHex: 0xd9f0ff,
-    borderHex: 0x7dd3fc,
-  },
-  {
-    roomId: 'study',
-    x0: 6,
-    z0: 0,
-    x1: 12,
-    z1: 5,
-    baseHex: 0xedf7ff,
-    selectedHex: 0xd3ecff,
-    borderHex: 0x7dd3fc,
-  },
-  {
-    roomId: 'entryway',
-    x0: 0,
-    z0: 5,
-    x1: 5,
-    z1: 10,
-    baseHex: 0xeafcff,
-    selectedHex: 0xcffafe,
-    borderHex: 0x67e8f9,
-  },
-  {
-    roomId: 'living',
-    x0: 5,
-    z0: 5,
-    x1: 12,
-    z1: 9.2,
-    baseHex: 0xf7fbff,
-    selectedHex: 0xdbf1ff,
-    borderHex: 0x38bdf8,
-  },
-  {
-    roomId: 'garage',
-    x0: 5,
-    z0: 9.2,
-    x1: 12,
-    z1: 13,
-    baseHex: 0xeefdf5,
-    selectedHex: 0xd1fae5,
-    borderHex: 0x4ade80,
-  },
-];
 
 function disposeMaterial(mat: Material): void {
   const anyMat = mat as unknown as Record<string, unknown>;
@@ -188,14 +128,14 @@ function prefersReducedMotion(): boolean {
 }
 
 /**
- * Pure TypeScript Three.js WebGL lifecycle controller (D-1).
+ * Pure TypeScript Three.js WebGL lifecycle & M6.2 procedural scene controller (D-1).
  *
- * M6.1 scope:
- * - Explicit WebGLRenderer creation, ResizeObserver, DPR capping, rAF governance
+ * Manages:
+ * - Explicit WebGLRenderer lifecycle, ResizeObserver, DPR capping (<= 2), rAF governance
  * - Cross-page keep-alive (`setActive`) & visibility pause (`document.hidden` -> 0 rAF/s)
- * - `webglcontextlost` / `webglcontextrestored` handling
- * - StrictMode-safe idempotent `dispose()` with GPU geometry/material/context release
- * - Minimal Frutiger Aero architectural plinth & 5-room zone footprint placeholder
+ * - `webglcontextlost` / `webglcontextrestored` & StrictMode-safe idempotent `dispose()`
+ * - M6.2 procedural 12x13 Frutiger Aero apartment, 10 interactive devices, day/night +
+ *   3-weather dynamic lighting, and priority Raycasting (`device > vehicle > room`)
  */
 export class DormScene3DEngine {
   private readonly container: HTMLElement;
@@ -206,16 +146,15 @@ export class DormScene3DEngine {
   private canvas: HTMLCanvasElement | null = null;
   private scene: Scene | null = null;
   private camera: PerspectiveCamera | null = null;
-  private sunLight: DirectionalLight | null = null;
-  private hemiLight: HemisphereLight | null = null;
-  private ambientLight: AmbientLight | null = null;
-  private beaconMesh: Mesh | null = null;
-  private roomZones: RoomZoneMeshEntry[] = [];
+  private apartmentRig: ProceduralApartmentRig | null = null;
+  private devicesRig: ProceduralDevicesRig | null = null;
+  private inputController: Scene3DInputController | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
   private rafId: number | null = null;
   private lastFrameTimeMs = 0;
   private elapsedSeconds = 0;
+  private lastTelemetryWriteMs = 0;
 
   private isHomeActive: boolean;
   private isPageVisible: boolean;
@@ -226,8 +165,9 @@ export class DormScene3DEngine {
   private minZoom: number;
   private maxZoom: number;
   private zoomEnabled: boolean;
-  private selectedRoomId: RoomId = 'living';
-  private weather: WeatherKind = 'sunny';
+  private coreVisuals: CoreVisualSnapshot;
+  private hoveredRoomId: RoomId | null = null;
+  private hoveredDeviceId: string | null = null;
 
   // Camera pose interpolation state
   private currentTarget = new Vector3(6, 0.6, 6.5);
@@ -243,22 +183,9 @@ export class DormScene3DEngine {
   private transitionStartTarget = new Vector3(6, 0.6, 6.5);
   private transitionStartDistance = 25;
 
-  // Basic M6.1 drag-pan state (synced to CameraState via pose3DToCameraViewBox)
-  private dragPanActive = false;
-  private dragPointerId: number | null = null;
-  private dragStartX = 0;
-  private dragStartY = 0;
-  private dragStartTarget = new Vector3();
-  private dragMoved = false;
-
-  // Bound event listeners for clean teardown
   private readonly handleContextLostBound: (e: Event) => void;
   private readonly handleContextRestoredBound: () => void;
   private readonly handleVisibilityChangeBound: () => void;
-  private readonly handleWheelBound: (e: WheelEvent) => void;
-  private readonly handlePointerDownBound: (e: PointerEvent) => void;
-  private readonly handlePointerMoveBound: (e: PointerEvent) => void;
-  private readonly handlePointerUpBound: (e: Event) => void;
 
   constructor(options: DormScene3DEngineOptions) {
     this.container = options.container;
@@ -268,6 +195,7 @@ export class DormScene3DEngine {
     this.maxZoom = options.maxZoom;
     this.zoomEnabled = options.zoomEnabled;
     this.isHomeActive = options.isHomeActive;
+    this.coreVisuals = options.initialCoreVisuals;
     this.isPageVisible =
       typeof document === 'undefined' ? true : !document.hidden;
 
@@ -278,10 +206,6 @@ export class DormScene3DEngine {
         typeof document === 'undefined' ? true : !document.hidden,
       );
     };
-    this.handleWheelBound = (e: WheelEvent) => this.onWheel(e);
-    this.handlePointerDownBound = (e: PointerEvent) => this.onPointerDown(e);
-    this.handlePointerMoveBound = (e: PointerEvent) => this.onPointerMove(e);
-    this.handlePointerUpBound = (e: Event) => this.onPointerUp(e);
 
     this.init(options.initialCameraState);
   }
@@ -300,7 +224,10 @@ export class DormScene3DEngine {
       }
 
       renderer.setPixelRatio(
-        Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2),
+        Math.min(
+          typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+          2,
+        ),
       );
       renderer.outputColorSpace = SRGBColorSpace;
       renderer.shadowMap.enabled = true;
@@ -331,13 +258,18 @@ export class DormScene3DEngine {
         180,
       );
 
-      this.buildPlaceholderScene(this.scene);
+      // Build M6.2 procedural apartment & 10 interactive smart devices
+      this.apartmentRig = buildProceduralApartment();
+      this.devicesRig = buildProceduralDevices();
+      this.scene.add(this.apartmentRig.root);
+      this.scene.add(this.devicesRig.root);
+
+      this.applyVisualState();
       this.snapCameraToState(initialCameraState);
       this.lastTransitionId = initialCameraState.transitionId;
       this.resize();
       this.bindListeners();
 
-      // Render one immediate frame when active & visible so first paint is never blank
       if (this.shouldRunLoop()) {
         this.renderSingleFrame(0);
       }
@@ -346,143 +278,6 @@ export class DormScene3DEngine {
       this.dispose({ releaseContext: true });
       this.callbacks.onInitFailed?.(err);
     }
-  }
-
-  private buildPlaceholderScene(scene: Scene): void {
-    const hemi = new HemisphereLight(0xe0f5ff, 0xa7f3d0, 1.15);
-    hemi.position.set(6, 18, 6.5);
-    scene.add(hemi);
-    this.hemiLight = hemi;
-
-    const ambient = new AmbientLight(0xffffff, 0.42);
-    scene.add(ambient);
-    this.ambientLight = ambient;
-
-    const sun = new DirectionalLight(0xfffdf2, 1.25);
-    sun.position.set(16, 22, 12);
-    sun.castShadow = true;
-    sun.shadow.mapSize.width = 1024;
-    sun.shadow.mapSize.height = 1024;
-    sun.shadow.camera.near = 2;
-    sun.shadow.camera.far = 60;
-    const d = 14;
-    sun.shadow.camera.left = -d;
-    sun.shadow.camera.right = d;
-    sun.shadow.camera.top = d;
-    sun.shadow.camera.bottom = -d;
-    scene.add(sun);
-    this.sunLight = sun;
-
-    const root = new Group();
-    root.name = 'dormos_m61_plinth_root';
-
-    // Outer architectural Aero plinth slab (spans logical 12x13 footprint)
-    const plinthGeo = new BoxGeometry(12.6, 0.72, 13.6);
-    const plinthMat = new MeshStandardMaterial({
-      color: 0xb9e8ff,
-      roughness: 0.34,
-      metalness: 0.08,
-    });
-    const plinthMesh = new Mesh(plinthGeo, plinthMat);
-    plinthMesh.position.set(6.0, -0.4, 6.5);
-    plinthMesh.receiveShadow = true;
-    root.add(plinthMesh);
-
-    const plinthEdge = new LineSegments(
-      new EdgesGeometry(plinthGeo),
-      new LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.78 }),
-    );
-    plinthEdge.position.copy(plinthMesh.position);
-    root.add(plinthEdge);
-
-    // 5 room zone floor plates matching the 12x13 logical grid
-    this.roomZones = [];
-    for (const zone of ROOM_ZONES) {
-      const w = zone.x1 - zone.x0;
-      const depth = zone.z1 - zone.z0;
-      const cx = (zone.x0 + zone.x1) / 2;
-      const cz = (zone.z0 + zone.z1) / 2;
-
-      const floorGeo = new BoxGeometry(w - 0.14, 0.14, depth - 0.14);
-      const baseColor = new Color(zone.baseHex);
-      const selectedColor = new Color(zone.selectedHex);
-      const floorMat = new MeshStandardMaterial({
-        color: baseColor.clone(),
-        roughness: 0.42,
-        metalness: 0.05,
-      });
-      const floorMesh = new Mesh(floorGeo, floorMat);
-      floorMesh.position.set(cx, 0.03, cz);
-      floorMesh.receiveShadow = true;
-      floorMesh.castShadow = false;
-      floorMesh.name = `zone_floor_${zone.roomId}`;
-      root.add(floorMesh);
-
-      const borderMat = new LineBasicMaterial({
-        color: zone.borderHex,
-        transparent: true,
-        opacity: 0.85,
-      });
-      const borderLines = new LineSegments(
-        new EdgesGeometry(floorGeo),
-        borderMat,
-      );
-      borderLines.position.copy(floorMesh.position);
-      root.add(borderLines);
-
-      this.roomZones.push({
-        roomId: zone.roomId,
-        material: floorMat,
-        baseColor,
-        selectedColor,
-        borderMaterial: borderMat,
-      });
-    }
-
-    // Subtle spatial guide grid & eco-meadow accent strip along south terrace
-    const grid = new GridHelper(12, 12, 0x38bdf8, 0xbae6fd);
-    grid.position.set(6, 0.11, 6);
-    const gridMaterials = Array.isArray(grid.material)
-      ? grid.material
-      : [grid.material];
-    for (const gm of gridMaterials) {
-      gm.transparent = true;
-      gm.opacity = 0.28;
-    }
-    root.add(grid);
-
-    // Minimal M6.1 Aero core beacon orb (verifies live rAF & pauses cleanly when hidden/off-page)
-    const beaconGeo = new BoxGeometry(0.68, 0.68, 0.68);
-    const beaconMat = new MeshStandardMaterial({
-      color: 0x38bdf8,
-      emissive: 0x0ea5e9,
-      emissiveIntensity: 0.28,
-      roughness: 0.2,
-      metalness: 0.2,
-    });
-    const beacon = new Mesh(beaconGeo, beaconMat);
-    beacon.position.set(6.0, 0.85, 6.5);
-    beacon.castShadow = true;
-    root.add(beacon);
-    this.beaconMesh = beacon;
-
-    // Soft sky shadow catcher plane below plinth
-    const shadowPlane = new Mesh(
-      new PlaneGeometry(26, 26),
-      new MeshStandardMaterial({
-        color: 0xbae6fd,
-        transparent: true,
-        opacity: 0.12,
-        roughness: 1,
-      }),
-    );
-    shadowPlane.rotation.x = -Math.PI / 2;
-    shadowPlane.position.set(6, -0.78, 6.5);
-    shadowPlane.receiveShadow = true;
-    root.add(shadowPlane);
-
-    scene.add(root);
-    this.applySelectedRoomHighlight();
   }
 
   private bindListeners(): void {
@@ -500,17 +295,72 @@ export class DormScene3DEngine {
       this.handleContextRestoredBound,
       false,
     );
-    this.canvas.addEventListener('wheel', this.handleWheelBound, {
-      passive: false,
-    });
-    this.canvas.addEventListener('pointerdown', this.handlePointerDownBound);
 
-    if (typeof window !== 'undefined') {
-      window.addEventListener('pointermove', this.handlePointerMoveBound);
-      window.addEventListener('pointerup', this.handlePointerUpBound);
-      window.addEventListener('pointercancel', this.handlePointerUpBound);
-      window.addEventListener('blur', this.handlePointerUpBound);
-    }
+    this.inputController = new Scene3DInputController({
+      canvas: this.canvas,
+      getCamera: () => this.camera,
+      getPickLayers: () => ({
+        devices: this.devicesRig?.devicePickMeshes ?? [],
+        vehicles: [],
+        rooms: this.apartmentRig?.roomPickMeshes ?? [],
+      }),
+      getZoomState: () => {
+        const cur = pose3DToCameraViewBox(
+          { target: this.currentTarget, distance: this.currentDistance },
+          { minZoom: this.minZoom, maxZoom: this.maxZoom },
+        );
+        return { zoom: cur.zoom, minZoom: this.minZoom, maxZoom: this.maxZoom };
+      },
+      getPanStartTarget: () => this.currentTarget,
+      getPanScale: () => (this.currentDistance / 25) * 0.018,
+      onWheelZoom: (deltaY) => {
+        const curPose = pose3DToCameraViewBox(
+          { target: this.currentTarget, distance: this.currentDistance },
+          { minZoom: this.minZoom, maxZoom: this.maxZoom },
+        );
+        const factor = Math.exp(-deltaY * 0.0014);
+        const nextZoom = Math.min(
+          this.maxZoom,
+          Math.max(this.minZoom, curPose.zoom * factor),
+        );
+        this.callbacks.onLinearZoomChange?.(nextZoom, { immediate: true });
+      },
+      onPanDelta: (startTarget, dx, dy, scale) => {
+        const worldDx = (-dx - dy) * scale;
+        const worldDz = (dx - dy) * scale;
+        const nextTarget = {
+          x: startTarget.x + worldDx,
+          y: startTarget.y,
+          z: startTarget.z + worldDz,
+        };
+        const mapped = pose3DToCameraViewBox(
+          { target: nextTarget, distance: this.currentDistance },
+          { minZoom: this.minZoom, maxZoom: this.maxZoom },
+        );
+        const clampedPose = cameraStateTo3DPose(
+          {
+            zoom: mapped.zoom,
+            centerX: mapped.centerX,
+            centerY: mapped.centerY,
+            deviceProfile: 'pc',
+          },
+          { minZoom: this.minZoom, maxZoom: this.maxZoom },
+        );
+        this.applyPoseImmediate(clampedPose);
+        this.callbacks.onManualPanChange?.(mapped.viewBox, mapped.zoom);
+      },
+      onManualInteractingChange: (interacting) => {
+        this.callbacks.onManualInteractingChange?.(interacting);
+      },
+      onHoverChange: (target) => this.handleHoverChange(target),
+      onSelectDevice: (deviceId, roomId) => {
+        this.callbacks.onSelectDevice?.(deviceId, roomId);
+      },
+      onSelectRoom: (roomId) => {
+        this.callbacks.onSelectRoom?.(roomId);
+      },
+    });
+    this.inputController.setState(this.isHomeActive, this.zoomEnabled);
 
     if (typeof document !== 'undefined') {
       document.addEventListener(
@@ -527,6 +377,27 @@ export class DormScene3DEngine {
       });
       this.resizeObserver.observe(this.container);
     }
+  }
+
+  private handleHoverChange(target: PickedTarget): void {
+    const nextDevice = target?.kind === 'device' ? target.deviceId : null;
+    const nextRoom = target?.kind === 'room' ? target.roomId : null;
+    if (
+      nextDevice === this.hoveredDeviceId &&
+      nextRoom === this.hoveredRoomId
+    ) {
+      return;
+    }
+    this.hoveredDeviceId = nextDevice;
+    this.hoveredRoomId = nextRoom;
+    if (this.canvas) {
+      this.canvas.dataset.hoveredTarget = nextDevice
+        ? `device:${nextDevice}`
+        : nextRoom
+          ? `room:${nextRoom}`
+          : 'none';
+    }
+    this.applyVisualState();
   }
 
   public isDisposed(): boolean {
@@ -546,8 +417,8 @@ export class DormScene3DEngine {
       return;
     }
     this.isHomeActive = active;
+    this.inputController?.setState(this.isHomeActive, this.zoomEnabled);
     if (!active) {
-      this.cancelActiveDrag();
       this.stopLoop();
     } else {
       this.resize();
@@ -561,7 +432,7 @@ export class DormScene3DEngine {
     }
     this.isPageVisible = visible;
     if (!visible) {
-      this.cancelActiveDrag();
+      this.inputController?.cancelActiveSession();
       this.stopLoop();
     } else {
       this.lastFrameTimeMs = 0;
@@ -577,23 +448,28 @@ export class DormScene3DEngine {
     this.minZoom = minZoom;
     this.maxZoom = maxZoom;
     this.zoomEnabled = zoomEnabled;
-    if (!zoomEnabled) {
-      this.cancelActiveDrag();
-    }
+    this.inputController?.setState(this.isHomeActive, this.zoomEnabled);
   }
 
-  public syncCoreVisuals(selectedRoomId: RoomId, weather: WeatherKind): void {
+  public syncCoreVisuals(next: CoreVisualSnapshot): void {
     if (this.disposed) {
       return;
     }
-    if (this.selectedRoomId !== selectedRoomId) {
-      this.selectedRoomId = selectedRoomId;
-      this.applySelectedRoomHighlight();
-    }
-    if (this.weather !== weather) {
-      this.weather = weather;
-      this.applyEnvironmentLighting();
-    }
+    this.coreVisuals = next;
+    this.applyVisualState();
+  }
+
+  private applyVisualState(): void {
+    this.apartmentRig?.updateSelection(
+      this.coreVisuals.selectedRoomId,
+      this.hoveredRoomId,
+    );
+    this.devicesRig?.syncDevices(
+      this.coreVisuals.devices,
+      this.coreVisuals.presence,
+      this.coreVisuals.selectedDeviceId,
+      this.hoveredDeviceId,
+    );
   }
 
   public syncCameraState(cameraState: CameraState): void {
@@ -667,43 +543,6 @@ export class DormScene3DEngine {
       this.currentTarget.z + horiz * Math.cos(yawRad),
     );
     this.camera.lookAt(this.currentTarget);
-  }
-
-  private applySelectedRoomHighlight(): void {
-    for (const entry of this.roomZones) {
-      const isSelected = entry.roomId === this.selectedRoomId;
-      entry.material.color.copy(
-        isSelected ? entry.selectedColor : entry.baseColor,
-      );
-      entry.material.emissive.setHex(isSelected ? 0x38bdf8 : 0x000000);
-      entry.material.emissiveIntensity = isSelected ? 0.14 : 0;
-      entry.borderMaterial.opacity = isSelected ? 1 : 0.72;
-    }
-  }
-
-  private applyEnvironmentLighting(): void {
-    if (!this.sunLight || !this.hemiLight || !this.ambientLight) {
-      return;
-    }
-    const simMinutes = this.clockRef.current.simMinutes;
-    const hour = ((simMinutes % 1440) + 1440) % 1440 / 60;
-    const daylight =
-      hour >= 6 && hour <= 18
-        ? Math.sin(((hour - 6) / 12) * Math.PI)
-        : 0.14;
-    const weatherMult =
-      this.weather === 'sunny' ? 1 : this.weather === 'cloudy' ? 0.78 : 0.62;
-
-    this.sunLight.intensity = 0.45 + 0.95 * daylight * weatherMult;
-    this.hemiLight.intensity = 0.62 + 0.58 * daylight * weatherMult;
-    this.ambientLight.intensity = 0.34 + 0.16 * daylight;
-
-    const sunAngle = ((Math.max(6, Math.min(18, hour)) - 6) / 12) * Math.PI;
-    this.sunLight.position.set(
-      6 + Math.cos(sunAngle) * 14,
-      10 + Math.sin(sunAngle) * 14,
-      12,
-    );
   }
 
   public resize(): void {
@@ -780,13 +619,18 @@ export class DormScene3DEngine {
   }
 
   private renderSingleFrame(dtSeconds: number, nowMs = performance.now()): void {
-    if (this.disposed || this.contextLost || !this.renderer || !this.scene || !this.camera) {
+    if (
+      this.disposed ||
+      this.contextLost ||
+      !this.renderer ||
+      !this.scene ||
+      !this.camera
+    ) {
       return;
     }
 
     this.elapsedSeconds += dtSeconds;
 
-    // Step smooth camera transition if active
     if (this.transitionDurationMs > 0) {
       const rawT = Math.min(
         1,
@@ -813,16 +657,42 @@ export class DormScene3DEngine {
       }
     }
 
-    // Sync daylight from ClockRefBridge with zero React re-renders
-    this.applyEnvironmentLighting();
+    // Read 1Hz simMinutes from ClockRefBridge (0 React re-renders)
+    const simMinutes = this.clockRef.current.simMinutes;
+    const weather = this.coreVisuals.weather;
+    const envState = this.apartmentRig?.updateEnvironment(
+      simMinutes,
+      weather,
+      dtSeconds,
+    );
 
-    // Subtle Aero floating beacon motion
-    if (this.beaconMesh) {
-      this.beaconMesh.rotation.y = this.elapsedSeconds * 0.65;
-      this.beaconMesh.position.y = 0.85 + Math.sin(this.elapsedSeconds * 1.8) * 0.12;
+    if (envState) {
+      this.devicesRig?.updateFrame(
+        this.elapsedSeconds,
+        envState.daylightFactor,
+        weather,
+      );
     }
 
     this.renderer.render(this.scene, this.camera);
+
+    // Lightweight throttled DOM telemetry (zero React renders)
+    if (
+      this.canvas &&
+      (this.lastTelemetryWriteMs === 0 || nowMs - this.lastTelemetryWriteMs >= 250)
+    ) {
+      this.lastTelemetryWriteMs = nowMs;
+      this.canvas.dataset.drawCalls = String(this.renderer.info.render.calls);
+      this.canvas.dataset.triangles = String(
+        this.renderer.info.render.triangles,
+      );
+      if (envState) {
+        this.canvas.dataset.daylight = String(envState.daylightFactor);
+        this.canvas.dataset.sunElevation = String(envState.sunElevationDeg);
+        this.canvas.dataset.skyTint = envState.skyTintHex;
+        this.canvas.dataset.weather = envState.weather;
+      }
+    }
   }
 
   private onContextLost(e: Event): void {
@@ -831,7 +701,7 @@ export class DormScene3DEngine {
     }
     e.preventDefault();
     this.contextLost = true;
-    this.cancelActiveDrag();
+    this.inputController?.cancelActiveSession();
     this.stopLoop();
     this.callbacks.onContextLost?.();
   }
@@ -846,134 +716,18 @@ export class DormScene3DEngine {
     this.syncLoopState();
   }
 
-  private onWheel(e: WheelEvent): void {
-    if (!this.isHomeActive || !this.zoomEnabled || this.disposed) {
-      return;
-    }
-    e.preventDefault();
-    const curPose = pose3DToCameraViewBox(
-      { target: this.currentTarget, distance: this.currentDistance },
-      { minZoom: this.minZoom, maxZoom: this.maxZoom },
-    );
-    const factor = Math.exp(-e.deltaY * 0.0014);
-    const nextZoom = Math.min(
-      this.maxZoom,
-      Math.max(this.minZoom, curPose.zoom * factor),
-    );
-    this.callbacks.onLinearZoomChange?.(nextZoom, { immediate: true });
-  }
-
-  private onPointerDown(e: PointerEvent): void {
-    if (
-      !this.isHomeActive ||
-      !this.zoomEnabled ||
-      this.disposed ||
-      e.button !== 0
-    ) {
-      return;
-    }
-    const cur = pose3DToCameraViewBox(
-      { target: this.currentTarget, distance: this.currentDistance },
-      { minZoom: this.minZoom, maxZoom: this.maxZoom },
-    );
-    if (cur.zoom <= this.minZoom + 0.02) {
-      return;
-    }
-    this.dragPanActive = true;
-    this.dragPointerId = e.pointerId;
-    this.dragStartX = e.clientX;
-    this.dragStartY = e.clientY;
-    this.dragStartTarget.copy(this.currentTarget);
-    this.dragMoved = false;
-  }
-
-  private onPointerMove(e: PointerEvent): void {
-    if (
-      !this.dragPanActive ||
-      e.pointerId !== this.dragPointerId ||
-      !this.isHomeActive ||
-      !this.zoomEnabled
-    ) {
-      return;
-    }
-    const dx = e.clientX - this.dragStartX;
-    const dy = e.clientY - this.dragStartY;
-    if (!this.dragMoved && Math.hypot(dx, dy) < 6) {
-      return;
-    }
-    if (!this.dragMoved) {
-      this.dragMoved = true;
-      this.callbacks.onManualInteractingChange?.(true);
-    }
-
-    const scale = (this.currentDistance / 25) * 0.018;
-    // Screen right aligns with (+X, -Z), screen down aligns with (+X, +Z)
-    const worldDx = (-dx - dy) * scale;
-    const worldDz = (dx - dy) * scale;
-    const nextTarget = {
-      x: this.dragStartTarget.x + worldDx,
-      y: this.dragStartTarget.y,
-      z: this.dragStartTarget.z + worldDz,
-    };
-
-    const mapped = pose3DToCameraViewBox(
-      { target: nextTarget, distance: this.currentDistance },
-      { minZoom: this.minZoom, maxZoom: this.maxZoom },
-    );
-    const clampedPose = cameraStateTo3DPose(
-      {
-        zoom: mapped.zoom,
-        centerX: mapped.centerX,
-        centerY: mapped.centerY,
-        deviceProfile: 'pc',
-      },
-      { minZoom: this.minZoom, maxZoom: this.maxZoom },
-    );
-    this.applyPoseImmediate(clampedPose);
-    this.callbacks.onManualPanChange?.(mapped.viewBox, mapped.zoom);
-  }
-
-  private onPointerUp(e?: Event): void {
-    if (!this.dragPanActive) {
-      return;
-    }
-    if (
-      e &&
-      'pointerId' in e &&
-      (e as PointerEvent).pointerId !== this.dragPointerId
-    ) {
-      return;
-    }
-    const wasMoved = this.dragMoved;
-    this.dragPanActive = false;
-    this.dragPointerId = null;
-    this.dragMoved = false;
-    if (wasMoved) {
-      this.callbacks.onManualInteractingChange?.(false);
-    }
-  }
-
-  private cancelActiveDrag(): void {
-    if (!this.dragPanActive) {
-      return;
-    }
-    const wasMoved = this.dragMoved;
-    this.dragPanActive = false;
-    this.dragPointerId = null;
-    this.dragMoved = false;
-    if (wasMoved) {
-      this.callbacks.onManualInteractingChange?.(false);
-    }
-  }
-
   public dispose(options?: { releaseContext?: boolean }): void {
     if (this.disposed) {
       return;
     }
     this.disposed = true;
 
-    this.cancelActiveDrag();
     this.stopLoop();
+
+    if (this.inputController) {
+      this.inputController.dispose();
+      this.inputController = null;
+    }
 
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -989,15 +743,6 @@ export class DormScene3DEngine {
         'webglcontextrestored',
         this.handleContextRestoredBound,
       );
-      this.canvas.removeEventListener('wheel', this.handleWheelBound);
-      this.canvas.removeEventListener('pointerdown', this.handlePointerDownBound);
-    }
-
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('pointermove', this.handlePointerMoveBound);
-      window.removeEventListener('pointerup', this.handlePointerUpBound);
-      window.removeEventListener('pointercancel', this.handlePointerUpBound);
-      window.removeEventListener('blur', this.handlePointerUpBound);
     }
 
     if (typeof document !== 'undefined') {
@@ -1007,16 +752,17 @@ export class DormScene3DEngine {
       );
     }
 
+    if (this.devicesRig) {
+      this.devicesRig.disposeTextures();
+      this.devicesRig = null;
+    }
+    this.apartmentRig = null;
+
     if (this.scene) {
       disposeObjectTree(this.scene);
       this.scene.clear();
       this.scene = null;
     }
-    this.roomZones = [];
-    this.sunLight = null;
-    this.hemiLight = null;
-    this.ambientLight = null;
-    this.beaconMesh = null;
     this.camera = null;
 
     if (this.renderer) {
