@@ -874,7 +874,8 @@ export function buildProceduralDevices(
     new CylinderGeometry(0.24, 0.24, 0.18, 14),
     plugBodyMat,
   );
-  plugBody.position.set(11.0, 1.02, 1.9);
+  // ADV-11: Rest flush on the glass study desk top (x:[7.525,10.575], top y=0.975, z:[0.89,2.21])
+  plugBody.position.set(10.22, 1.065, 1.88);
   plugBody.name = 'device_plug_study';
   root.add(plugBody);
 
@@ -895,7 +896,7 @@ export function buildProceduralDevices(
   studyMonitorScreen.name = 'study_monitor_screen';
   root.add(studyMonitorScreen);
 
-  registerDeviceHitbox('plug_study', 'study', 1.3, 1.3, 1.3, 11.0, 1.05, 1.9);
+  registerDeviceHitbox('plug_study', 'study', 1.3, 1.3, 1.3, 10.22, 1.08, 1.88);
 
   // =========================================================================
   // 6. ENTRYWAY HUMAN PRESENCE SENSOR & ANIMATED PULSE RING

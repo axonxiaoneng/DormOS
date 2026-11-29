@@ -117,6 +117,27 @@ export function isoToSvgPoint(x: number, y: number, z = 0): [number, number] {
   ];
 }
 
+/**
+ * ADV-11: Shared clamped cubic-out camera animation progress (used by both 3D engine & 2D SVG).
+ * Guards against negative rawT when rAF timestamp slightly precedes performance.now() startMs,
+ * which would otherwise cause Math.pow(1 - rawT, 3.2) > 1 and reverse-overshoot.
+ */
+export function computeEaseOutTransitionProgress(
+  nowMs: number,
+  startMs: number,
+  durationMs: number,
+): { rawT: number; eased: number } {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    return { rawT: 1, eased: 1 };
+  }
+  if (!Number.isFinite(nowMs) || !Number.isFinite(startMs)) {
+    return { rawT: 0, eased: 0 };
+  }
+  const rawT = Math.max(0, Math.min(1, (nowMs - startMs) / durationMs));
+  const eased = 1 - Math.pow(1 - rawT, 3.2);
+  return { rawT, eased };
+}
+
 export const ROOM_CAMERA_META: Record<
   RoomId,
   { label: string; iso: [number, number, number]; zoomBias: number }

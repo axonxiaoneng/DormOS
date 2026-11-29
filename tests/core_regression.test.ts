@@ -35,6 +35,7 @@ import {
   clampViewBoxFromCenter,
   clampViewBoxFromTopLeft,
   completePendingReturnFocusInSession,
+  computeEaseOutTransitionProgress,
   createCameraSignalSnapshot,
   createInitialCameraSession,
   detectDeviceCameraProfile,
@@ -6414,6 +6415,174 @@ runTest('ADV-T09', 'Batch 2 (ADV-09): Bottom Sheet abnormal drag abort predicate
       mediaSlice.includes('pointer-events: auto'),
     '@media (min-width: 761px) must guarantee pointer-events: auto on .home-hero-canvas',
   );
+});
+
+// =========================================================================
+// Batch 3 Adversarial Remediation Regression Tests (ADV-10, ADV-11, RISK-04)
+// =========================================================================
+
+runTest('ADV-T10', 'Batch 3 (ADV-10 & RISK-04): Indoor driving/returning normalization, strict forward TICK_SIMULATION, & finite/clamped CAR_UPDATE_CABIN_AC', () => {
+  // 1. ADV-10: Corrupted indoor 'driving' / 'returning' normalizes to 'idle' & clears forced overview
+  for (const badActivity of ['driving', 'returning'] as const) {
+    const s = createInitialState();
+    s.human.location = 'living';
+    s.human.inCar = false;
+    s.human.activity = badActivity;
+    const out = reconcileHumanCarState(s);
+    assert.equal(out.human.location, 'living');
+    assert.equal(out.human.inCar, false);
+    assert.equal(out.human.activity, 'idle');
+    assert.deepEqual(evaluateForcedOverview(out.human, out.car), {
+      force: false,
+      reason: null,
+    });
+  }
+
+  // Corrupted garage boarded state with 'driving' normalizes to 'leaving'
+  const garageBoarded = createInitialState();
+  garageBoarded.human.location = 'garage';
+  garageBoarded.human.inCar = true;
+  garageBoarded.human.activity = 'driving';
+  const outBoarded = reconcileHumanCarState(garageBoarded);
+  assert.equal(outBoarded.human.activity, 'leaving');
+  assert.equal(outBoarded.car.location, 'home');
+  assert.equal(outBoarded.car.tripStatus, 'parked');
+
+  // Legitimate outside driving & approaching returning remain intact
+  const legitOutside = createInitialState();
+  legitOutside.human.location = 'outside';
+  legitOutside.human.inCar = true;
+  legitOutside.human.activity = 'driving';
+  assert.equal(reconcileHumanCarState(legitOutside).human.activity, 'driving');
+
+  const legitReturning = createInitialState();
+  legitReturning.human.location = 'garage';
+  legitReturning.human.inCar = true;
+  legitReturning.human.activity = 'returning';
+  const outRet = reconcileHumanCarState(legitReturning);
+  assert.equal(outRet.human.activity, 'returning');
+  assert.equal(outRet.car.location, 'approaching');
+
+  // 2. RISK-04: TICK_SIMULATION rejects negative (-30, -1), zero, NaN, and Infinity deltaMinutes
+  const base = createInitialState();
+  for (const invalidDelta of [-30, -1, 0, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const res = reduceDormOSActionWithEvents(base, {
+      type: 'TICK_SIMULATION',
+      deltaMinutes: invalidDelta,
+    });
+    assert.equal(
+      res.nextState,
+      base,
+      `TICK_SIMULATION must reject deltaMinutes=${String(invalidDelta)} without mutating state`,
+    );
+    assert.equal(res.emittedEvents.length, 0);
+  }
+  const advanced = dormOSReducer(base, { type: 'TICK_SIMULATION', deltaMinutes: 15 });
+  assert.equal(advanced.environment.simMinutes, (base.environment.simMinutes + 15) % 1440);
+
+  // SET_SIM_MINUTES rejects NaN / Infinity
+  assert.equal(
+    dormOSReducer(base, { type: 'SET_SIM_MINUTES', simMinutes: Number.NaN }),
+    base,
+  );
+  assert.equal(
+    dormOSReducer(base, { type: 'SET_SIM_MINUTES', simMinutes: Number.POSITIVE_INFINITY }),
+    base,
+  );
+
+  // 3. RISK-04: CAR_UPDATE_CABIN_AC ignores non-finite targetTemp & clamps finite values into [16, 30]
+  for (const badTemp of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const unchanged = reduceDormOSActionWithEvents(base, {
+      type: 'CAR_UPDATE_CABIN_AC',
+      targetTemp: badTemp,
+    });
+    assert.equal(unchanged.nextState, base);
+    assert.equal(unchanged.emittedEvents.length, 0);
+
+    // With boolean toggle + non-finite targetTemp, toggle applies while preserving existing valid cabinTargetTemp
+    const toggledOnly = dormOSReducer(base, {
+      type: 'CAR_UPDATE_CABIN_AC',
+      on: !base.car.cabinAcOn,
+      targetTemp: badTemp,
+    });
+    assert.equal(toggledOnly.car.cabinAcOn, !base.car.cabinAcOn);
+    assert.equal(toggledOnly.car.cabinTargetTemp, base.car.cabinTargetTemp);
+  }
+
+  assert.equal(
+    dormOSReducer(base, { type: 'CAR_UPDATE_CABIN_AC', targetTemp: 10 }).car.cabinTargetTemp,
+    16,
+  );
+  assert.equal(
+    dormOSReducer(base, { type: 'CAR_UPDATE_CABIN_AC', targetTemp: 40 }).car.cabinTargetTemp,
+    30,
+  );
+  assert.equal(
+    dormOSReducer(base, { type: 'CAR_UPDATE_CABIN_AC', targetTemp: 23.6 }).car.cabinTargetTemp,
+    24,
+  );
+});
+
+runTest('ADV-T11', 'Batch 3 (ADV-11): Study smart plug rests flush on desk bounds & camera easing clamps negative/non-finite rawT', () => {
+  // 1. plug_study spatial placement & hitbox alignment on furniture_study_desk
+  const desk = APARTMENT_FURNITURE_OBSTACLES.find((o) => o.id === 'furniture_study_desk');
+  assert.ok(desk, 'furniture_study_desk obstacle must exist');
+  const rig = buildProceduralDevices();
+  try {
+    const plug = rig.root.getObjectByName('device_plug_study');
+    assert.ok(plug, 'device_plug_study mesh must exist');
+    const plugRadius = 0.24;
+    const plugHalfHeight = 0.09;
+    const deskTopY = 0.975;
+
+    assert.ok(
+      plug.position.x - plugRadius >= desk.minX && plug.position.x + plugRadius <= desk.maxX,
+      `plug_study X=${plug.position.x} must fit inside desk X=[${desk.minX}, ${desk.maxX}]`,
+    );
+    assert.ok(
+      plug.position.z - plugRadius >= desk.minZ && plug.position.z + plugRadius <= desk.maxZ,
+      `plug_study Z=${plug.position.z} must fit inside desk Z=[${desk.minZ}, ${desk.maxZ}]`,
+    );
+    assert.ok(
+      Math.abs(plug.position.y - plugHalfHeight - deskTopY) < 0.005,
+      `plug_study bottom (${plug.position.y - plugHalfHeight}) must sit flush on desk top (${deskTopY})`,
+    );
+
+    const plugHitbox = rig.devicePickMeshes.find(
+      (p) => p.userData?.pickKind === 'device' && p.userData?.deviceId === 'plug_study',
+    );
+    assert.ok(plugHitbox, 'plug_study hitbox must exist');
+    assert.ok(
+      Math.hypot(
+        plugHitbox.position.x - plug.position.x,
+        plugHitbox.position.z - plug.position.z,
+      ) < 0.05,
+      'plug_study hitbox must align with visual plug mesh',
+    );
+  } finally {
+    rig.disposeResources();
+  }
+
+  // 2. Shared clamped cubic-out progress prevents negative-rawT overshoot in both 3D & 2D animations
+  const neg = computeEaseOutTransitionProgress(992, 1000, 600);
+  assert.equal(neg.rawT, 0);
+  assert.equal(neg.eased, 0);
+
+  const mid = computeEaseOutTransitionProgress(1300, 1000, 600);
+  assert.equal(mid.rawT, 0.5);
+  assert.ok(mid.eased > 0.8 && mid.eased < 1);
+
+  const done = computeEaseOutTransitionProgress(1900, 1000, 600);
+  assert.equal(done.rawT, 1);
+  assert.equal(done.eased, 1);
+
+  const zeroDur = computeEaseOutTransitionProgress(1000, 1000, 0);
+  assert.deepEqual(zeroDur, { rawT: 1, eased: 1 });
+
+  const nanGuard = computeEaseOutTransitionProgress(Number.NaN, 1000, 600);
+  assert.equal(Number.isFinite(nanGuard.rawT), true);
+  assert.equal(Number.isFinite(nanGuard.eased), true);
+  assert.equal(nanGuard.eased, 0);
 });
 
 // =========================================================================

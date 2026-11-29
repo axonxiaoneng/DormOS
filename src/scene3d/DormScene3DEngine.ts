@@ -20,10 +20,11 @@ import {
   pose3DToCameraViewBox,
   type Camera3DPose,
 } from '../core/camera3DAdapter';
-import type {
-  CameraState,
-  CameraViewBox,
-  DeviceProfile,
+import {
+  computeEaseOutTransitionProgress,
+  type CameraState,
+  type CameraViewBox,
+  type DeviceProfile,
 } from '../core/cameraController';
 import {
   getActiveWebGLContextCount,
@@ -857,11 +858,11 @@ export class DormScene3DEngine {
     this.elapsedSeconds += dtSeconds;
 
     if (this.transitionDurationMs > 0) {
-      const rawT = Math.min(
-        1,
-        (nowMs - this.transitionStartTimeMs) / this.transitionDurationMs,
+      const { rawT, eased } = computeEaseOutTransitionProgress(
+        nowMs,
+        this.transitionStartTimeMs,
+        this.transitionDurationMs,
       );
-      const eased = 1 - Math.pow(1 - rawT, 3.2);
       this.currentTarget.lerpVectors(
         this.transitionStartTarget,
         this.targetGoal,

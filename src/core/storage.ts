@@ -363,6 +363,7 @@ export function reconcileHumanCarState(state: DormOSState): DormOSState {
       ...state,
       human: {
         ...human,
+        activity: human.activity === 'driving' ? 'leaving' : human.activity,
         position: getPositionForLocation('garage'),
       },
       car: {
@@ -377,12 +378,18 @@ export function reconcileHumanCarState(state: DormOSState): DormOSState {
 
   // Case 4: Human is inside home (living/bedroom/study/entryway/garage and not in car)
   // Enforce ONLY physical location/parked invariant without overwriting automation-controlled charging/AC!
+  // ADV-10: Normalize impossible indoor vehicle activities ('driving' / 'returning') back to 'idle'.
   const carWasAway = car.location !== 'home' || car.tripStatus !== 'parked';
+  const normalizedIndoorActivity =
+    human.activity === 'driving' || human.activity === 'returning'
+      ? 'idle'
+      : human.activity;
   return {
     ...state,
     human: {
       ...human,
       inCar: false,
+      activity: normalizedIndoorActivity,
       position: getPositionForLocation(human.location),
     },
     car: carWasAway

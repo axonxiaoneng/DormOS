@@ -11,6 +11,7 @@ import {
   BASE_VIEWBOX,
   clampViewBoxFromCenter,
   clampViewBoxFromTopLeft,
+  computeEaseOutTransitionProgress,
   ISO_ORIGIN_X,
   ISO_ORIGIN_Y,
   ISO_STEP_X,
@@ -343,9 +344,12 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
       onAnimatingChangeRef.current?.(true, targetTransitionId);
 
       const step = (now: number) => {
-        const rawT = Math.min(1, (now - t0) / duration);
-        // Silky cubic-out deceleration matching Frutiger Aero motion system
-        const eased = 1 - Math.pow(1 - rawT, 3.2);
+        // Silky cubic-out deceleration matching Frutiger Aero motion system (ADV-11: clamped [0, 1])
+        const { rawT, eased } = computeEaseOutTransitionProgress(
+          now,
+          t0,
+          duration,
+        );
 
         const curCx = startCx + (targetCx - startCx) * eased;
         const curCy = startCy + (targetCy - startCy) * eased;

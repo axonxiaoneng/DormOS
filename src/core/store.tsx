@@ -1322,8 +1322,10 @@ export function reduceDormOSActionWithEvents(
     case 'CAR_UPDATE_CABIN_AC': {
       const nextOn =
         typeof action.on === 'boolean' ? action.on : state.car.cabinAcOn;
+      // RISK-04: Reject NaN/Infinity targetTemp (preserve existing value) and clamp finite values to [16, 30]
       const nextTemp =
-        typeof action.targetTemp === 'number'
+        typeof action.targetTemp === 'number' &&
+        Number.isFinite(action.targetTemp)
           ? Math.max(16, Math.min(30, Math.round(action.targetTemp)))
           : state.car.cabinTargetTemp;
       if (
@@ -1489,12 +1491,22 @@ export function reduceDormOSActionWithEvents(
     }
 
     case 'TICK_SIMULATION': {
+      // RISK-04: Simulation ticks strictly advance forward; reject non-finite or non-positive deltaMinutes
+      if (
+        !Number.isFinite(action.deltaMinutes) ||
+        action.deltaMinutes <= 0
+      ) {
+        return noChange();
+      }
       const nextSimMinutes =
         (state.environment.simMinutes + action.deltaMinutes) % 1440;
       return applyAutonomousSchedule(state, nextSimMinutes, ctx);
     }
 
     case 'SET_SIM_MINUTES': {
+      if (!Number.isFinite(action.simMinutes)) {
+        return noChange();
+      }
       const normalized = ((Math.floor(action.simMinutes) % 1440) + 1440) % 1440;
       const synced = applyAutonomousSchedule(state, normalized, ctx, {
         bypassCooldown: true,
