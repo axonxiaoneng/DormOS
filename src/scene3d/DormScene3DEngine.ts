@@ -3,8 +3,6 @@ import {
   InstancedMesh,
   Light,
   Material,
-  Mesh,
-  Object3D,
   PCFShadowMap,
   PerspectiveCamera,
   SRGBColorSpace,
@@ -53,6 +51,7 @@ import {
   buildProceduralEntities,
   type ProceduralEntitiesRig,
 } from './builders/entitiesBuilder';
+import { disposeObjectTree } from './builders/geometryUtils';
 import {
   applyMicroRotationDelta,
   recenterMicroRotation,
@@ -66,7 +65,7 @@ import {
   type ProjectedLabelAnchor,
 } from './labels/labelProjector';
 
-export { getActiveWebGLContextCount, subscribeWebGLContextCount };
+export { disposeObjectTree, getActiveWebGLContextCount, subscribeWebGLContextCount };
 
 export interface ClockBridgeSnapshot {
   simMinutes: number;
@@ -112,76 +111,6 @@ export interface DormScene3DEngineOptions {
   isHomeActive: boolean;
   clockRef: { current: ClockBridgeSnapshot };
   callbacks?: DormScene3DEngineCallbacks;
-}
-
-function disposeMaterialOnce(
-  mat: Material,
-  seenMaterials: Set<Material>,
-  seenTextures: Set<Texture>,
-): void {
-  if (seenMaterials.has(mat)) {
-    return;
-  }
-  seenMaterials.add(mat);
-
-  const anyMat = mat as unknown as Record<string, unknown>;
-  for (const key of [
-    'map',
-    'alphaMap',
-    'emissiveMap',
-    'roughnessMap',
-    'metalnessMap',
-    'normalMap',
-    'envMap',
-  ]) {
-    const tex = anyMat[key];
-    if (tex instanceof Texture && !seenTextures.has(tex)) {
-      seenTextures.add(tex);
-      tex.dispose();
-    }
-  }
-  mat.dispose();
-}
-
-export function disposeObjectTree(
-  root: Object3D,
-  seenGeometries = new Set<BufferGeometry>(),
-  seenMaterials = new Set<Material>(),
-  seenTextures = new Set<Texture>(),
-): { geometries: number; materials: number; textures: number; lights: number } {
-  let lights = 0;
-  root.traverse((obj) => {
-    if (obj instanceof Light && typeof obj.dispose === 'function') {
-      obj.dispose();
-      lights += 1;
-    }
-    if (obj instanceof InstancedMesh) {
-      obj.dispose();
-    }
-
-    const mesh = obj as Mesh;
-    const geo = mesh.geometry as BufferGeometry | undefined;
-    if (geo && typeof geo.dispose === 'function' && !seenGeometries.has(geo)) {
-      seenGeometries.add(geo);
-      geo.dispose();
-    }
-
-    const mat = (mesh as { material?: Material | Material[] }).material;
-    if (Array.isArray(mat)) {
-      for (const m of mat) {
-        disposeMaterialOnce(m, seenMaterials, seenTextures);
-      }
-    } else if (mat) {
-      disposeMaterialOnce(mat, seenMaterials, seenTextures);
-    }
-  });
-
-  return {
-    geometries: seenGeometries.size,
-    materials: seenMaterials.size,
-    textures: seenTextures.size,
-    lights,
-  };
 }
 
 function prefersReducedMotion(): boolean {
@@ -573,6 +502,9 @@ export class DormScene3DEngine {
 
   public setRuntimeRenderMode(mode: RuntimeRenderMode): void {
     this.runtimeRenderMode = mode;
+    if (mode !== 'webgl_active') {
+      this.lastLabelTransformCache = {};
+    }
     if (mode === 'svg_fallback') {
       this.recenterMicroRotation('reset_or_mode_or_mobile', true);
     }
@@ -581,6 +513,9 @@ export class DormScene3DEngine {
   public setLabelElements(elements: Record<string, HTMLElement | null>): void {
     this.labelElements = elements;
     this.lastLabelTransformCache = {};
+    if (!this.disposed && this.runtimeRenderMode === 'webgl_active') {
+      this.syncProjectedLabels();
+    }
   }
 
   public recenterMicroRotation(
@@ -760,6 +695,7 @@ export class DormScene3DEngine {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
+    this.syncProjectedLabels();
   }
 
   private shouldRunLoop(): boolean {
@@ -1042,6 +978,8 @@ export class DormScene3DEngine {
     const seenGeometries = new Set<BufferGeometry>();
     const seenMaterials = new Set<Material>();
     const seenTextures = new Set<Texture>();
+    const seenLights = new Set<Light>();
+    const seenInstancedMeshes = new Set<InstancedMesh>();
 
     if (this.scene) {
       disposeObjectTree(
@@ -1049,17 +987,31 @@ export class DormScene3DEngine {
         seenGeometries,
         seenMaterials,
         seenTextures,
+        seenLights,
+        seenInstancedMeshes,
       );
       this.scene.clear();
       this.scene = null;
     }
 
     if (this.devicesRig) {
-      this.devicesRig.disposeResources(seenMaterials, seenTextures);
+      this.devicesRig.disposeResources(
+        seenMaterials,
+        seenTextures,
+        seenGeometries,
+        seenLights,
+        seenInstancedMeshes,
+      );
       this.devicesRig = null;
     }
     if (this.entitiesRig) {
-      this.entitiesRig.disposeResources(seenMaterials, seenTextures);
+      this.entitiesRig.disposeResources(
+        seenMaterials,
+        seenTextures,
+        seenGeometries,
+        seenLights,
+        seenInstancedMeshes,
+      );
       this.entitiesRig = null;
     }
     this.apartmentRig = null;

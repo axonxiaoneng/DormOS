@@ -1,9 +1,12 @@
 import {
   BoxGeometry,
+  BufferGeometry,
   CanvasTexture,
   CylinderGeometry,
   DoubleSide,
   Group,
+  InstancedMesh,
+  Light,
   Material,
   Mesh,
   MeshBasicMaterial,
@@ -29,6 +32,9 @@ import type {
 } from '../../types/dormos';
 import {
   boxPart,
+  disposeMaterialOnce,
+  disposeObjectTree,
+  disposeTextureOnce,
   mergeColoredGeometries,
 } from './geometryUtils';
 
@@ -116,6 +122,9 @@ export interface ProceduralDevicesRig {
   disposeResources: (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
+    seenGeometries?: Set<BufferGeometry>,
+    seenLights?: Set<Light>,
+    seenInstancedMeshes?: Set<InstancedMesh>,
   ) => void;
 }
 
@@ -1221,10 +1230,27 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
     };
   };
 
+  let resourcesDisposed = false;
   const disposeResources = (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
+    seenGeometries?: Set<BufferGeometry>,
+    seenLights?: Set<Light>,
+    seenInstancedMeshes?: Set<InstancedMesh>,
   ) => {
+    if (resourcesDisposed) {
+      return;
+    }
+    resourcesDisposed = true;
+
+    const geos = seenGeometries ?? new Set<BufferGeometry>();
+    const mats = seenMaterials ?? new Set<Material>();
+    const texs = seenTextures ?? new Set<Texture>();
+    const lights = seenLights ?? new Set<Light>();
+    const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
+
+    disposeObjectTree(root, geos, mats, texs, lights, instanced);
+
     const ownedTextures = [
       glowTexture,
       tvTextures.sky,
@@ -1232,15 +1258,9 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
       tvTextures.city,
     ];
     for (const tex of ownedTextures) {
-      if (tex && !seenTextures?.has(tex)) {
-        seenTextures?.add(tex);
-        tex.dispose();
-      }
+      disposeTextureOnce(tex, texs);
     }
-    if (!seenMaterials?.has(sharedHitboxMat)) {
-      seenMaterials?.add(sharedHitboxMat);
-      sharedHitboxMat.dispose();
-    }
+    disposeMaterialOnce(sharedHitboxMat, mats, texs);
   };
 
   return {

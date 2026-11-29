@@ -68,11 +68,13 @@ import {
   Color,
   DirectionalLight,
   HemisphereLight,
+  InstancedMesh,
   Light,
   LineSegments,
   Material,
   Mesh,
   MeshBasicMaterial,
+  MeshStandardMaterial,
   PerspectiveCamera,
   Scene,
   SphereGeometry,
@@ -98,15 +100,23 @@ import {
   saveRenderPreference,
 } from '../src/core/renderModeContext';
 import {
+  APARTMENT_DOORWAYS,
+  APARTMENT_FLOOR_BOUNDS,
+  APARTMENT_FURNITURE_OBSTACLES,
+  APARTMENT_WALL_OBSTACLES,
   buildProceduralApartment,
+  type SpatialObstacle2D,
 } from '../src/scene3d/builders/apartmentBuilder';
 import {
   buildProceduralDevices,
 } from '../src/scene3d/builders/devicesBuilder';
 import {
   buildProceduralEntities,
+  HUMAN_COLLISION_RADIUS,
+  PARKED_CAR_OBSTACLE_2D,
   planHumanWaypoints,
   resolveHumanPoseTarget,
+  ROOM_STAND_ANCHORS,
 } from '../src/scene3d/builders/entitiesBuilder';
 import {
   boxPart,
@@ -4368,70 +4378,194 @@ runTest('M62-07', 'A-03 & R-05: DormScene3DEngine init-failure cleanup leaves 0 
 // 12. M6.3 Procedural 3D Human, DormEV, Waypoint Routing & AUD-007 Tests
 // =========================================================================
 
-runTest('M63-01', 'M6.3: 25-pair doorway waypoint planner routes through real openings with zero interior wall crossings & 7 activity poses', () => {
+runTest('M63-01', 'M6.3: 25-pair doorway waypoint planner clears real thick walls, furniture, EV, & doorway widths with human radius + 7 activity poses', () => {
   const rooms: RoomId[] = ['living', 'bedroom', 'study', 'entryway', 'garage'];
-  // Helper: segment-segment intersection test against interior walls:
-  // Wall 1 (bedroom/entryway partition): z=5.0, x in [0, 3.6]
-  // Wall 2 (living AC wall): z=5.0, x in [5.5, 9.2]
-  // Wall 3 (bedroom/study frosted glass): x=6.0, z in [0.15, 4.85]
-  const segIntersectsHorizontalWall = (
-    ax: number, az: number, bx: number, bz: number,
-    wallZ: number, wallX0: number, wallX1: number,
+  const effectiveRadius = HUMAN_COLLISION_RADIUS + 0.04; // 0.28 body radius + 0.04 safety clearance = 0.32
+  const allObstacles: SpatialObstacle2D[] = [
+    ...APARTMENT_WALL_OBSTACLES,
+    ...APARTMENT_FURNITURE_OBSTACLES,
+    PARKED_CAR_OBSTACLE_2D,
+  ];
+
+  // Exact 2D segment vs inflated AABB (Minkowski sum with human collision radius) via slab method
+  const segmentHitsInflatedObstacle = (
+    ax: number,
+    az: number,
+    bx: number,
+    bz: number,
+    obs: SpatialObstacle2D,
+    radius: number,
   ): boolean => {
-    if ((az < wallZ && bz < wallZ) || (az > wallZ && bz > wallZ)) return false;
-    if (Math.abs(bz - az) < 1e-6) return false;
-    const t = (wallZ - az) / (bz - az);
-    if (t < 0 || t > 1) return false;
-    const ix = ax + (bx - ax) * t;
-    return ix > wallX0 + 0.05 && ix < wallX1 - 0.05;
-  };
-  const segIntersectsVerticalWall = (
-    ax: number, az: number, bx: number, bz: number,
-    wallX: number, wallZ0: number, wallZ1: number,
-  ): boolean => {
-    if ((ax < wallX && bx < wallX) || (ax > wallX && bx > wallX)) return false;
-    if (Math.abs(bx - ax) < 1e-6) return false;
-    const t = (wallX - ax) / (bx - ax);
-    if (t < 0 || t > 1) return false;
-    const iz = az + (bz - az) * t;
-    return iz > wallZ0 + 0.05 && iz < wallZ1 - 0.05;
+    const minX = obs.minX - radius;
+    const maxX = obs.maxX + radius;
+    const minZ = obs.minZ - radius;
+    const maxZ = obs.maxZ + radius;
+    const dx = bx - ax;
+    const dz = bz - az;
+    let tMin = 0;
+    let tMax = 1;
+
+    if (Math.abs(dx) < 1e-9) {
+      if (ax <= minX || ax >= maxX) return false;
+    } else {
+      let tx1 = (minX - ax) / dx;
+      let tx2 = (maxX - ax) / dx;
+      if (tx1 > tx2) [tx1, tx2] = [tx2, tx1];
+      tMin = Math.max(tMin, tx1);
+      tMax = Math.min(tMax, tx2);
+      if (tMin >= tMax) return false;
+    }
+
+    if (Math.abs(dz) < 1e-9) {
+      if (az <= minZ || az >= maxZ) return false;
+    } else {
+      let tz1 = (minZ - az) / dz;
+      let tz2 = (maxZ - az) / dz;
+      if (tz1 > tz2) [tz1, tz2] = [tz2, tz1];
+      tMin = Math.max(tMin, tz1);
+      tMax = Math.min(tMax, tz2);
+      if (tMin >= tMax) return false;
+    }
+
+    return tMax > tMin;
   };
 
-  const roomPoints: Record<RoomId, { x: number; z: number }> = {
-    living: { x: 6.75, z: 8.35 },
-    bedroom: { x: 3.1, z: 4.15 },
-    study: { x: 9.1, z: 3.95 },
-    entryway: { x: 2.05, z: 7.25 },
-    garage: { x: 5.55, z: 11.05 },
+  const segmentCrossesZ = (
+    ax: number,
+    az: number,
+    bx: number,
+    bz: number,
+    targetZ: number,
+  ): number | null => {
+    if ((az - targetZ) * (bz - targetZ) > 0) return null;
+    if (Math.abs(bz - az) < 1e-9) return null;
+    const t = (targetZ - az) / (bz - az);
+    if (t < 0 || t > 1) return null;
+    return ax + (bx - ax) * t;
   };
 
+  const bedroomDoor = APARTMENT_DOORWAYS.find((d) => d.id === 'bedroom_door')!;
+  const studyDoor = APARTMENT_DOORWAYS.find((d) => d.id === 'study_door')!;
+  assert.ok(bedroomDoor.clearWidth >= effectiveRadius * 2 + 0.5);
+  assert.ok(studyDoor.clearWidth >= effectiveRadius * 2 + 0.5);
+
+  // 1. Verify every room standing anchor sits inside its floor slab and clears all obstacles by effectiveRadius
+  for (const room of rooms) {
+    const anchor = ROOM_STAND_ANCHORS[room];
+    const floor = APARTMENT_FLOOR_BOUNDS[room];
+    assert.ok(
+      anchor.x >= floor.x0 + HUMAN_COLLISION_RADIUS &&
+        anchor.x <= floor.x1 - HUMAN_COLLISION_RADIUS &&
+        anchor.z >= floor.z0 + HUMAN_COLLISION_RADIUS &&
+        anchor.z <= floor.z1 - HUMAN_COLLISION_RADIUS,
+      `Stand anchor for ${room} (${anchor.x},${anchor.z}) violates floor bounds`,
+    );
+    for (const obs of allObstacles) {
+      const inside =
+        anchor.x > obs.minX - effectiveRadius &&
+        anchor.x < obs.maxX + effectiveRadius &&
+        anchor.z > obs.minZ - effectiveRadius &&
+        anchor.z < obs.maxZ + effectiveRadius;
+      assert.equal(
+        inside,
+        false,
+        `Stand anchor for ${room} overlaps obstacle ${obs.id} within radius ${effectiveRadius}`,
+      );
+    }
+  }
+
+  // 2. Verify all 25 room pairs (including 5 same-room pairs) against ALL thick walls, furniture, planter, terrace, & EV
   for (const from of rooms) {
     for (const to of rooms) {
-      const wps = planHumanWaypoints(from, to, roomPoints[to]);
+      const start = ROOM_STAND_ANCHORS[from];
+      const goal = ROOM_STAND_ANCHORS[to];
+      const wps = planHumanWaypoints(from, to, goal);
       assert.ok(wps.length >= 1);
-      let prev = roomPoints[from];
+      const last = wps[wps.length - 1];
+      assert.equal(last.x, goal.x);
+      assert.equal(last.z, goal.z);
+
+      if (from === to) {
+        assert.equal(wps.length, 1, `Same-room path ${from}->${to} should go directly to target`);
+      }
+
+      let prev: { x: number; z: number } = start;
+      const z5Crossings: number[] = [];
       for (const wp of wps) {
-        assert.equal(
-          segIntersectsHorizontalWall(prev.x, prev.z, wp.x, wp.z, 5.0, 0, 3.6),
-          false,
-          `Path ${from}->${to} clipped bedroom partition`,
-        );
-        assert.equal(
-          segIntersectsHorizontalWall(prev.x, prev.z, wp.x, wp.z, 5.0, 5.5, 9.2),
-          false,
-          `Path ${from}->${to} clipped living AC wall`,
-        );
-        assert.equal(
-          segIntersectsVerticalWall(prev.x, prev.z, wp.x, wp.z, 6.0, 0.15, 4.85),
-          false,
-          `Path ${from}->${to} clipped bedroom/study glass wall`,
-        );
+        for (const obs of allObstacles) {
+          assert.equal(
+            segmentHitsInflatedObstacle(prev.x, prev.z, wp.x, wp.z, obs, effectiveRadius),
+            false,
+            `Path ${from}->${to} segment (${prev.x},${prev.z})->(${wp.x},${wp.z}) hit ${obs.id} with radius ${effectiveRadius}`,
+          );
+        }
+        const crossX = segmentCrossesZ(prev.x, prev.z, wp.x, wp.z, 5.0);
+        if (crossX !== null) {
+          z5Crossings.push(crossX);
+        }
         prev = wp;
+      }
+
+      // Verify actual doorway clearance when entering/exiting bedroom or study
+      if (from === 'bedroom' || to === 'bedroom') {
+        if (from !== to) {
+          assert.ok(
+            z5Crossings.some(
+              (x) =>
+                x >= bedroomDoor.spanMinX + effectiveRadius &&
+                x <= bedroomDoor.spanMaxX - effectiveRadius,
+            ),
+            `Path ${from}->${to} must clear bedroom doorway [${bedroomDoor.spanMinX}, ${bedroomDoor.spanMaxX}] with margin`,
+          );
+        }
+      }
+      if (from === 'study' || to === 'study') {
+        if (from !== to) {
+          assert.ok(
+            z5Crossings.some(
+              (x) =>
+                x >= studyDoor.spanMinX + effectiveRadius &&
+                x <= studyDoor.spanMaxX - effectiveRadius,
+            ),
+            `Path ${from}->${to} must clear study doorway [${studyDoor.spanMinX}, ${studyDoor.spanMaxX}] with margin`,
+          );
+        }
       }
     }
   }
 
-  // Verify all 7 activity poses resolve cleanly
+  // 3. Verify same-room movement (standing -> bed / chair) and step-off runtime path (bed/chair -> living) never clip walls
+  const entRig = buildProceduralEntities();
+  const baseState = createInitialState();
+  entRig.syncEntities(
+    { ...baseState.human, location: 'bedroom', activity: 'resting', inCar: false },
+    baseState.car,
+    { immediate: true },
+  );
+  entRig.syncEntities(
+    { ...baseState.human, location: 'living', activity: 'idle', inCar: false },
+    baseState.car,
+  );
+  let prevPos = {
+    x: entRig.getEntityTelemetry().human.worldX,
+    z: entRig.getEntityTelemetry().human.worldZ,
+  };
+  for (let step = 0; step < 120; step += 1) {
+    entRig.updateFrame(0.05, step * 0.05);
+    const cur = entRig.getEntityTelemetry().human;
+    for (const wall of APARTMENT_WALL_OBSTACLES) {
+      assert.equal(
+        segmentHitsInflatedObstacle(prevPos.x, prevPos.z, cur.worldX, cur.worldZ, wall, HUMAN_COLLISION_RADIUS),
+        false,
+        `Runtime bed->living walk clipped ${wall.id} at step ${step}`,
+      );
+    }
+    prevPos = { x: cur.worldX, z: cur.worldZ };
+  }
+  assert.equal(entRig.getEntityTelemetry().human.remainingWaypoints, 0);
+  entRig.disposeResources();
+
+  // 4. Verify all 7 activity poses resolve cleanly
   const visHome = resolveEntityVisibility(
     { location: 'living', inCar: false, activity: 'idle' },
     { location: 'home', tripStatus: 'parked' },
@@ -4532,13 +4666,84 @@ runTest('M63-02', 'M6.3: DormEV drive-out animation settles to AUD-007 away_hidd
   rig.setVehicleHovered(false);
 });
 
-runTest('M63-03', 'M6.3: entitiesBuilder resource disposal deduplicates shared geometries/materials strictly once with zero warnings', () => {
+runTest('M63-03', 'M6.3: entitiesBuilder & scene disposal verify geometries/materials/textures/InstancedMesh across standalone, scene-wide, & repeat paths', () => {
   const warnings: string[] = [];
   const origWarn = console.warn;
   console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(' '));
-  let entRig: ReturnType<typeof buildProceduralEntities>;
+
+  const instrumentTree = (root: Scene | ReturnType<typeof buildProceduralEntities>['root']) => {
+    const geoCounts = new Map<BufferGeometry, number>();
+    const matCounts = new Map<Material, number>();
+    const texCounts = new Map<Texture, number>();
+    const lightCounts = new Map<Light, number>();
+    const instancedCounts = new Map<InstancedMesh, number>();
+
+    const trackTexture = (tex: Texture) => {
+      if (!texCounts.has(tex)) {
+        texCounts.set(tex, 0);
+        const origT = tex.dispose.bind(tex);
+        tex.dispose = () => {
+          texCounts.set(tex, (texCounts.get(tex) ?? 0) + 1);
+          origT();
+        };
+      }
+    };
+
+    root.traverse((obj) => {
+      if (obj instanceof Light && typeof obj.dispose === 'function' && !lightCounts.has(obj)) {
+        lightCounts.set(obj, 0);
+        const origL = obj.dispose.bind(obj);
+        obj.dispose = () => {
+          lightCounts.set(obj, (lightCounts.get(obj) ?? 0) + 1);
+          origL();
+        };
+      }
+      if (obj instanceof InstancedMesh && !instancedCounts.has(obj)) {
+        instancedCounts.set(obj, 0);
+        const origI = obj.dispose.bind(obj);
+        obj.dispose = () => {
+          instancedCounts.set(obj, (instancedCounts.get(obj) ?? 0) + 1);
+          origI();
+        };
+      }
+      const mesh = obj as Mesh;
+      const geo = mesh.geometry as BufferGeometry | undefined;
+      if (geo && !geoCounts.has(geo)) {
+        geoCounts.set(geo, 0);
+        const orig = geo.dispose.bind(geo);
+        geo.dispose = () => {
+          geoCounts.set(geo, (geoCounts.get(geo) ?? 0) + 1);
+          orig();
+        };
+      }
+      const matRaw = (mesh as { material?: Material | Material[] }).material;
+      const mats = Array.isArray(matRaw) ? matRaw : matRaw ? [matRaw] : [];
+      for (const m of mats) {
+        if (!matCounts.has(m)) {
+          matCounts.set(m, 0);
+          const orig = m.dispose.bind(m);
+          m.dispose = () => {
+            matCounts.set(m, (matCounts.get(m) ?? 0) + 1);
+            orig();
+          };
+        }
+        const anyMat = m as unknown as Record<string, unknown>;
+        for (const slot of ['map', 'alphaMap', 'emissiveMap', 'roughnessMap', 'metalnessMap', 'normalMap', 'envMap']) {
+          const tex = anyMat[slot];
+          if (tex instanceof Texture) {
+            trackTexture(tex);
+          }
+        }
+      }
+    });
+
+    return { geoCounts, matCounts, texCounts, lightCounts, instancedCounts, trackTexture };
+  };
+
+  // Path A: Standalone entity disposal (without calling disposeObjectTree) + repeat idempotency
+  let standaloneRig: ReturnType<typeof buildProceduralEntities>;
   try {
-    entRig = buildProceduralEntities();
+    standaloneRig = buildProceduralEntities();
   } finally {
     console.warn = origWarn;
   }
@@ -4547,45 +4752,135 @@ runTest('M63-03', 'M6.3: entitiesBuilder resource disposal deduplicates shared g
     [],
   );
 
-  const scene = new Scene();
-  scene.add(entRig.root);
-  const geoCounts = new Map<BufferGeometry, number>();
-  const matCounts = new Map<Material, number>();
-  scene.traverse((obj) => {
-    const mesh = obj as Mesh;
-    const geo = mesh.geometry as BufferGeometry | undefined;
-    if (geo && !geoCounts.has(geo)) {
-      geoCounts.set(geo, 0);
-      const orig = geo.dispose.bind(geo);
-      geo.dispose = () => {
-        geoCounts.set(geo, (geoCounts.get(geo) ?? 0) + 1);
-        orig();
-      };
-    }
-    const matRaw = (mesh as { material?: Material | Material[] }).material;
-    const mats = Array.isArray(matRaw) ? matRaw : matRaw ? [matRaw] : [];
-    for (const m of mats) {
-      if (!matCounts.has(m)) {
-        matCounts.set(m, 0);
-        const orig = m.dispose.bind(m);
-        m.dispose = () => {
-          matCounts.set(m, (matCounts.get(m) ?? 0) + 1);
-          orig();
-        };
-      }
+  // Attach a test Texture to verify entity disposal also disposes material-bound textures if present
+  const attachedEntityTex = new Texture();
+  let attachedToMat = false;
+  standaloneRig.root.traverse((obj) => {
+    const m = (obj as Mesh).material;
+    if (!attachedToMat && m instanceof MeshStandardMaterial) {
+      m.map = attachedEntityTex;
+      attachedToMat = true;
     }
   });
+  assert.equal(attachedToMat, true);
 
-  const seenGeos = new Set<BufferGeometry>();
-  const seenMats = new Set<Material>();
-  const seenTexs = new Set<Texture>();
-  disposeObjectTree(scene, seenGeos, seenMats, seenTexs);
-  entRig.disposeResources(seenMats, seenTexs);
+  const standaloneTracker = instrumentTree(standaloneRig.root);
+  assert.ok(standaloneTracker.geoCounts.size >= 10);
+  assert.ok(standaloneTracker.matCounts.size >= 10);
+  assert.equal(standaloneTracker.instancedCounts.size, 1, 'Expected 1 InstancedMesh (energyPulseInstanced)');
+  assert.equal(standaloneTracker.texCounts.size, 1, 'Attached entity texture should be tracked');
 
-  assert.ok(geoCounts.size >= 10);
-  assert.ok(matCounts.size >= 10);
-  for (const [, c] of geoCounts) assert.equal(c, 1);
-  for (const [, c] of matCounts) assert.equal(c, 1);
+  standaloneRig.disposeResources();
+  standaloneRig.disposeResources(); // Repeat call must be strictly idempotent & throw-free
+  for (const [, c] of standaloneTracker.geoCounts) assert.equal(c, 1, 'Standalone geo must dispose strictly once');
+  for (const [, c] of standaloneTracker.matCounts) assert.equal(c, 1, 'Standalone mat must dispose strictly once');
+  for (const [, c] of standaloneTracker.texCounts) assert.equal(c, 1, 'Standalone texture must dispose strictly once');
+  for (const [, c] of standaloneTracker.instancedCounts) assert.equal(c, 1, 'Standalone InstancedMesh must dispose strictly once');
+
+  // Path B: Full scene-wide disposal with real CanvasTexture creation (including detached off-tree TV textures!)
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const noop = () => {};
+  const fakeGrad = { addColorStop: noop };
+  const fakeCtx = {
+    createRadialGradient: () => fakeGrad,
+    createLinearGradient: () => fakeGrad,
+    fillRect: noop,
+    beginPath: noop,
+    moveTo: noop,
+    quadraticCurveTo: noop,
+    lineTo: noop,
+    closePath: noop,
+    fill: noop,
+    arc: noop,
+    stroke: noop,
+    ellipse: noop,
+  };
+  (globalThis as { document?: unknown }).document = {
+    createElement: (tag: string) => {
+      if (tag === 'canvas') {
+        return { width: 0, height: 0, getContext: () => fakeCtx };
+      }
+      return {};
+    },
+  };
+
+  try {
+    const aptRig = buildProceduralApartment();
+    const devRig = buildProceduralDevices();
+    const entRig = buildProceduralEntities();
+
+    const scene = new Scene();
+    scene.add(aptRig.root);
+    scene.add(devRig.root);
+    scene.add(entRig.root);
+
+    // Cycle TV across all 3 channels so we discover & instrument all 4 CanvasTextures, then turn TV OFF
+    // so the 3 channel textures are detached from tvScreenMat (proving off-tree ownership disposal!)
+    const tracker = instrumentTree(scene);
+    const st = createInitialState();
+    for (const channel of ['晴空自然景观', '海洋珊瑚水景', '未来生态都市']) {
+      const next = dormOSReducer(st, {
+        type: 'UPDATE_DEVICE',
+        deviceId: 'tv_living',
+        patch: { on: true, playing: true, channel },
+      });
+      devRig.syncDevices(next.home.devices, true, null, null);
+      scene.traverse((obj) => {
+        const mat = (obj as Mesh).material as { map?: unknown; emissiveMap?: unknown } | undefined;
+        if (mat?.map instanceof Texture) tracker.trackTexture(mat.map);
+        if (mat?.emissiveMap instanceof Texture) tracker.trackTexture(mat.emissiveMap);
+      });
+    }
+    const tvOffState = dormOSReducer(
+      dormOSReducer(st, { type: 'UPDATE_DEVICE', deviceId: 'tv_living', patch: { on: false } }),
+      { type: 'UPDATE_DEVICE', deviceId: 'plug_study', patch: { on: false } },
+    );
+    devRig.syncDevices(tvOffState.home.devices, true, null, null);
+
+    // Confirm all 4 CanvasTextures (1 glow + 3 TV channels) were created and instrumented
+    assert.equal(tracker.texCounts.size, 4, `Expected 4 CanvasTextures (1 glow + 3 TV channels), got ${tracker.texCounts.size}`);
+
+    const seenGeos = new Set<BufferGeometry>();
+    const seenMats = new Set<Material>();
+    const seenTexs = new Set<Texture>();
+    const seenLights = new Set<Light>();
+    const seenInstanced = new Set<InstancedMesh>();
+
+    disposeObjectTree(scene, seenGeos, seenMats, seenTexs, seenLights, seenInstanced);
+    devRig.disposeResources(seenMats, seenTexs, seenGeos, seenLights, seenInstanced);
+    entRig.disposeResources(seenMats, seenTexs, seenGeos, seenLights, seenInstanced);
+    // Repeat rig disposal calls must not double-dispose
+    devRig.disposeResources(seenMats, seenTexs, seenGeos, seenLights, seenInstanced);
+    entRig.disposeResources(seenMats, seenTexs, seenGeos, seenLights, seenInstanced);
+
+    for (const [, c] of tracker.geoCounts) assert.equal(c, 1, 'Scene geo must dispose strictly once');
+    for (const [, c] of tracker.matCounts) assert.equal(c, 1, 'Scene mat must dispose strictly once');
+    for (const [, c] of tracker.texCounts) assert.equal(c, 1, 'Every CanvasTexture (including detached TV channels) must dispose strictly once');
+    for (const [, c] of tracker.lightCounts) assert.equal(c, 1, 'Every light must dispose strictly once');
+    for (const [, c] of tracker.instancedCounts) assert.equal(c, 1, 'Every InstancedMesh must dispose strictly once');
+
+    // Path C: Reverse ownership order (entity disposed FIRST, then scene disposed) -> still strictly once
+    const revScene = new Scene();
+    const revEnt = buildProceduralEntities();
+    revScene.add(revEnt.root);
+    const revTracker = instrumentTree(revScene);
+    const revGeos = new Set<BufferGeometry>();
+    const revMats = new Set<Material>();
+    const revTexs = new Set<Texture>();
+    const revLights = new Set<Light>();
+    const revInstanced = new Set<InstancedMesh>();
+    revEnt.disposeResources(revMats, revTexs, revGeos, revLights, revInstanced);
+    disposeObjectTree(revScene, revGeos, revMats, revTexs, revLights, revInstanced);
+    for (const [, c] of revTracker.geoCounts) assert.equal(c, 1);
+    for (const [, c] of revTracker.matCounts) assert.equal(c, 1);
+    for (const [, c] of revTracker.instancedCounts) assert.equal(c, 1);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  }
 });
 
 // =========================================================================
@@ -4748,7 +5043,7 @@ runTest('S6-04', 'M6.4: Layer 1 HTML label projector handles 7 anchors across PC
   assert.deepEqual(fallbackRes, []);
 });
 
-runTest('M64-01', 'M6.4: PC contextmenu canvas-only isolation, overview left-drag & right-drag micro-rotate, double-click blank recenter, & Mobile zoomEnabled gate', () => {
+runTest('M64-01', 'M6.4: PC contextmenu/micro-rotate + PAD & Mobile full TouchEvent gesture sequences, mode locking, 2->1 lift safety, & Bottom Sheet gate', () => {
   type Listener = (e: unknown) => void;
   const makeTarget = () => {
     const map = new Map<string, Set<Listener>>();
@@ -4773,17 +5068,47 @@ runTest('M64-01', 'M6.4: PC contextmenu canvas-only isolation, overview left-dra
     };
   };
 
+  const makeTwoFingerPoints = (
+    cx: number,
+    cy: number,
+    dist: number,
+    angleDeg: number,
+  ): Array<{ clientX: number; clientY: number }> => {
+    const rad = (angleDeg * Math.PI) / 180;
+    const half = dist / 2;
+    return [
+      { clientX: cx - Math.cos(rad) * half, clientY: cy - Math.sin(rad) * half },
+      { clientX: cx + Math.cos(rad) * half, clientY: cy + Math.sin(rad) * half },
+    ];
+  };
+
   const mockCanvas = makeTarget();
   const mockWin = makeTarget();
   const prevWindow = (globalThis as { window?: unknown }).window;
   const origPerfNow = performance.now.bind(performance);
   let fakeNow = 2000;
 
+  // Optional pick target for Mobile single-tap raycast test
+  const pickCam = new PerspectiveCamera(45, 800 / 600, 0.1, 100);
+  pickCam.position.set(0, 0, 10);
+  pickCam.lookAt(0, 0, 0);
+  pickCam.updateMatrixWorld(true);
+  pickCam.updateProjectionMatrix();
+  const tapMat = new MeshBasicMaterial();
+  const tapDevice = new Mesh(new BoxGeometry(2, 2, 0.2), tapMat);
+  tapDevice.position.set(0, 0, 0);
+  tapDevice.userData = { pickKind: 'device', deviceId: 'light_living', roomId: 'living' };
+  tapDevice.updateMatrixWorld(true);
+  let enablePick = false;
+
   let currentZoom = 1.0;
   let currentProfile: 'pc' | 'pad' | 'mobile' = 'pc';
   const rotDeltas: Array<[number, number]> = [];
   const recenterReasons: MicroRotationRecenterReason[] = [];
   const panDeltas: Array<[number, number]> = [];
+  const pinchZooms: number[] = [];
+  const interactingHistory: boolean[] = [];
+  const selectedDevices: string[] = [];
 
   (globalThis as { window?: unknown }).window = mockWin;
   performance.now = () => fakeNow;
@@ -4791,19 +5116,29 @@ runTest('M64-01', 'M6.4: PC contextmenu canvas-only isolation, overview left-dra
   try {
     const ctrl = new Scene3DInputController({
       canvas: mockCanvas as unknown as HTMLCanvasElement,
-      getCamera: () => null, // blank space clicks
-      getPickLayers: () => ({ devices: [], vehicles: [], rooms: [] }),
+      getCamera: () => (enablePick ? pickCam : null),
+      getPickLayers: () => ({
+        devices: enablePick ? [tapDevice] : [],
+        vehicles: [],
+        rooms: [],
+      }),
       getZoomState: () => ({ zoom: currentZoom, minZoom: 1.0, maxZoom: 2.2 }),
       getDeviceProfile: () => currentProfile,
       getPanStartTarget: () => new Vector3(6, 0.6, 6.5),
       getPanScale: () => 0.02,
       onWheelZoom: () => {},
+      onPinchZoom: (z) => {
+        pinchZooms.push(z);
+        currentZoom = z;
+      },
       onPanDelta: (_s, dx, dy) => panDeltas.push([dx, dy]),
       onMicroRotateDelta: (dyaw, dpitch) => rotDeltas.push([dyaw, dpitch]),
       onRecenterMicroRotation: (reason) => recenterReasons.push(reason),
+      onManualInteractingChange: (v) => interactingHistory.push(v),
+      onSelectDevice: (id) => selectedDevices.push(id),
     });
 
-    // 1. Canvas contextmenu prevented ONLY when isHomeActive && zoomEnabled && pc
+    // 1. PC: Canvas contextmenu prevented ONLY when isHomeActive && zoomEnabled && pc
     let prevented = false;
     mockCanvas.dispatch('contextmenu', { preventDefault: () => { prevented = true; } });
     assert.equal(prevented, true);
@@ -4829,7 +5164,7 @@ runTest('M64-01', 'M6.4: PC contextmenu canvas-only isolation, overview left-dra
     mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 2, clientX: 430, clientY: 300, target: mockCanvas });
     assert.equal(rotDeltas.length, 2);
 
-    // 4. Double-click blank space within 300ms & < 10px triggers smooth recenter
+    // 4. PC double-click blank space within 300ms & < 10px triggers smooth recenter
     fakeNow += 400; // clear 180ms suppress window
     mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 3, clientX: 300, clientY: 250, pointerType: 'mouse' });
     mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 3, clientX: 300, clientY: 250, target: mockCanvas });
@@ -4838,15 +5173,236 @@ runTest('M64-01', 'M6.4: PC contextmenu canvas-only isolation, overview left-dra
     mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 4, clientX: 303, clientY: 252, target: mockCanvas });
     assert.deepEqual(recenterReasons, ['double_click_blank']);
 
-    // 5. Mobile with zoomEnabled=false (Bottom Sheet expanded) does NOT preventDefault on touch
+    // =========================================================================
+    // 5. PAD Full TouchEvent State Machine Integration Sequences
+    // =========================================================================
+    currentProfile = 'pad';
+    currentZoom = 1.5;
+    rotDeltas.length = 0;
+    panDeltas.length = 0;
+    pinchZooms.length = 0;
+    interactingHistory.length = 0;
+
+    // 5A. PAD Pinch vs Twist vs Pan competition -> locks 'pinch_zoom' and STAYS locked during subsequent twist/pan moves
+    mockCanvas.dispatch('touchstart', {
+      touches: makeTwoFingerPoints(400, 300, 200, 0),
+      preventDefault: () => {},
+    });
+    // Competing move: +10% distance (220px), +14 deg twist, +18px midpoint shift -> Priority 1 Pinch wins
+    mockCanvas.dispatch('touchmove', {
+      touches: makeTwoFingerPoints(418, 300, 220, 14),
+      preventDefault: () => {},
+    });
+    // Follow-up move with huge +35 deg twist & +40px pan -> MUST stay locked in pinch_zoom (0 twist, 0 pan!)
+    mockCanvas.dispatch('touchmove', {
+      touches: makeTwoFingerPoints(458, 320, 230, 49),
+      preventDefault: () => {},
+    });
+    mockCanvas.dispatch('touchend', { type: 'touchend', touches: [], changedTouches: [], preventDefault: () => {} });
+    assert.equal(pinchZooms.length, 2, 'PAD competing pinch sequence should stay locked in pinch_zoom');
+    assert.equal(rotDeltas.length, 0, 'Locked pinch_zoom must never leak into twist_rotate');
+    assert.equal(panDeltas.length, 0, 'Locked pinch_zoom must never leak into two_finger_pan');
+    assert.deepEqual(interactingHistory, [true, false], 'Interacting state must pair cleanly');
+
+    // 5B. PAD Twist vs Pan competition -> locks 'twist_rotate' and STAYS locked even if fingers later spread/pan
+    currentZoom = 1.5;
+    rotDeltas.length = 0;
+    panDeltas.length = 0;
+    pinchZooms.length = 0;
+    interactingHistory.length = 0;
+
+    mockCanvas.dispatch('touchstart', {
+      touches: makeTwoFingerPoints(400, 300, 200, 0),
+      preventDefault: () => {},
+    });
+    // Competing move: 3% distance (206px), 12 deg twist, 16px shift -> Priority 2 Twist wins
+    mockCanvas.dispatch('touchmove', {
+      touches: makeTwoFingerPoints(416, 300, 206, 12),
+      preventDefault: () => {},
+    });
+    // Follow-up move: large +40px spread & +25 deg twist & +30px shift -> MUST stay locked in twist_rotate!
+    mockCanvas.dispatch('touchmove', {
+      touches: makeTwoFingerPoints(446, 310, 246, 37),
+      preventDefault: () => {},
+    });
+    mockCanvas.dispatch('touchend', { type: 'touchend', touches: [], changedTouches: [], preventDefault: () => {} });
+    assert.equal(rotDeltas.length, 2, 'PAD competing twist sequence should stay locked in twist_rotate');
+    assert.ok(Math.abs(rotDeltas[1][0] - 25) < 0.1, `Expected ~25 deg twist delta, got ${rotDeltas[1][0]}`);
+    assert.equal(pinchZooms.length, 0, 'Locked twist_rotate must never leak into pinch_zoom');
+    assert.equal(panDeltas.length, 0, 'Locked twist_rotate must never leak into two_finger_pan');
+    assert.deepEqual(interactingHistory, [true, false]);
+
+    // 5C. PAD Two-Finger Pan lock + 2->1 finger lift safety (no stale single-finger pan jump!) + 180ms click suppress
+    currentZoom = 1.5;
+    enablePick = true;
+    rotDeltas.length = 0;
+    panDeltas.length = 0;
+    pinchZooms.length = 0;
+    interactingHistory.length = 0;
+    selectedDevices.length = 0;
+
+    // Realistic staggered finger touchdown: finger 1 first (would allow single-finger pan), then finger 2
+    const pStart = makeTwoFingerPoints(400, 300, 200, 0);
+    mockCanvas.dispatch('touchstart', { touches: [pStart[0]], preventDefault: () => {} });
+    mockCanvas.dispatch('touchstart', { touches: pStart, preventDefault: () => {} });
+    // Move midpoint +20px (small dist/angle) -> locks two_finger_pan
+    const pPan1 = makeTwoFingerPoints(420, 310, 204, 2);
+    mockCanvas.dispatch('touchmove', { touches: pPan1, preventDefault: () => {} });
+    // Subsequent huge pinch + twist must stay locked in two_finger_pan
+    const pPan2 = makeTwoFingerPoints(435, 325, 260, 30);
+    mockCanvas.dispatch('touchmove', { touches: pPan2, preventDefault: () => {} });
+    assert.equal(panDeltas.length, 2);
+    assert.equal(pinchZooms.length, 0);
+    assert.equal(rotDeltas.length, 0);
+
+    // Lift finger 2 (2 -> 1 finger) and drag remaining finger 1 -> MUST NOT trigger stale single-finger pan!
+    mockCanvas.dispatch('touchend', {
+      type: 'touchend',
+      touches: [pPan2[0]],
+      changedTouches: [pPan2[1]],
+      preventDefault: () => {},
+    });
+    mockCanvas.dispatch('touchmove', {
+      touches: [{ clientX: pPan2[0].clientX + 40, clientY: pPan2[0].clientY + 40 }],
+      preventDefault: () => {},
+    });
+    assert.equal(panDeltas.length, 2, '2->1 finger lift must NOT leak into stale single-finger pan');
+
+    // Lift final finger
+    mockCanvas.dispatch('touchend', {
+      type: 'touchend',
+      touches: [],
+      changedTouches: [{ clientX: pPan2[0].clientX + 40, clientY: pPan2[0].clientY + 40 }],
+      preventDefault: () => {},
+    });
+    assert.deepEqual(interactingHistory, [true, false]);
+
+    // Click inside 180ms post-gesture suppress window (+100ms) is suppressed; at +180ms succeeds cleanly
+    fakeNow += 100;
+    mockCanvas.dispatch('touchstart', { touches: [{ clientX: 400, clientY: 300 }], preventDefault: () => {} });
+    mockCanvas.dispatch('touchend', {
+      type: 'touchend',
+      touches: [],
+      changedTouches: [{ clientX: 400, clientY: 300 }],
+      preventDefault: () => {},
+    });
+    assert.equal(selectedDevices.length, 0, 'Tap inside 180ms post-gesture suppress window must be ignored');
+
+    fakeNow += 80; // exact +180ms
+    mockCanvas.dispatch('touchstart', { touches: [{ clientX: 400, clientY: 300 }], preventDefault: () => {} });
+    mockCanvas.dispatch('touchend', {
+      type: 'touchend',
+      touches: [],
+      changedTouches: [{ clientX: 400, clientY: 300 }],
+      preventDefault: () => {},
+    });
+    assert.deepEqual(selectedDevices, ['light_living'], 'Tap after 180ms window must pick cleanly');
+
+    // =========================================================================
+    // 6. Mobile Full Event Sequences & Bottom Sheet Expand/Collapse Gate
+    // =========================================================================
     currentProfile = 'mobile';
+    currentZoom = 1.0;
+    rotDeltas.length = 0;
+    panDeltas.length = 0;
+    pinchZooms.length = 0;
+    interactingHistory.length = 0;
+    selectedDevices.length = 0;
+
+    // 6A. Mobile two-finger twist (25 deg, no distance change) -> NEVER produces micro-rotation
+    mockCanvas.dispatch('touchstart', {
+      touches: makeTwoFingerPoints(200, 300, 160, 0),
+      preventDefault: () => {},
+    });
+    mockCanvas.dispatch('touchmove', {
+      touches: makeTwoFingerPoints(200, 300, 162, 25),
+      preventDefault: () => {},
+    });
+    assert.equal(rotDeltas.length, 0, 'Mobile must never trigger micro-rotation on two-finger twist');
+
+    // 6B. Same Mobile two-finger session now pinches open (+30% distance) -> zooms smoothly to ~1.3x
+    mockCanvas.dispatch('touchmove', {
+      touches: makeTwoFingerPoints(200, 300, 208, 25),
+      preventDefault: () => {},
+    });
+    mockCanvas.dispatch('touchend', { type: 'touchend', touches: [], changedTouches: [], preventDefault: () => {} });
+    assert.equal(pinchZooms.length, 1);
+    assert.ok(currentZoom > 1.25 && currentZoom < 1.35, `Expected mobile pinch zoom ~1.3, got ${currentZoom}`);
+    assert.equal(rotDeltas.length, 0);
+    assert.deepEqual(interactingHistory, [true, false]);
+
+    // 6C. Mobile single-finger pan after zooming in -> works cleanly with 0 micro-rotation
+    fakeNow += 220;
+    mockCanvas.dispatch('touchstart', { touches: [{ clientX: 200, clientY: 300 }], preventDefault: () => {} });
+    mockCanvas.dispatch('touchmove', { touches: [{ clientX: 230, clientY: 315 }], preventDefault: () => {} });
+    mockCanvas.dispatch('touchend', {
+      type: 'touchend',
+      touches: [],
+      changedTouches: [{ clientX: 230, clientY: 315 }],
+      preventDefault: () => {},
+    });
+    assert.deepEqual(panDeltas, [[30, 15]]);
+    assert.equal(rotDeltas.length, 0);
+    assert.deepEqual(interactingHistory, [true, false, true, false]);
+
+    // 6D. Mobile single-finger tap picking (<6px) -> selects device cleanly
+    fakeNow += 220;
+    mockCanvas.dispatch('touchstart', { touches: [{ clientX: 400, clientY: 300 }], preventDefault: () => {} });
+    mockCanvas.dispatch('touchend', {
+      type: 'touchend',
+      touches: [],
+      changedTouches: [{ clientX: 401, clientY: 301 }],
+      preventDefault: () => {},
+    });
+    assert.deepEqual(selectedDevices, ['light_living']);
+
+    // 6E. Mobile Bottom Sheet expanded (zoomEnabled=false) -> disables pinch & pan without preventDefault or stray interacting
     ctrl.setState(true, false);
+    pinchZooms.length = 0;
+    panDeltas.length = 0;
+    interactingHistory.length = 0;
+
     let touchPrevented = false;
     mockCanvas.dispatch('touchstart', {
-      touches: [{ clientX: 100, clientY: 200 }, { clientX: 200, clientY: 200 }],
+      touches: makeTwoFingerPoints(200, 300, 160, 0),
       preventDefault: () => { touchPrevented = true; },
     });
-    assert.equal(touchPrevented, false);
+    mockCanvas.dispatch('touchmove', {
+      touches: makeTwoFingerPoints(200, 300, 220, 15),
+      preventDefault: () => { touchPrevented = true; },
+    });
+    mockCanvas.dispatch('touchend', { type: 'touchend', touches: [], changedTouches: [], preventDefault: () => {} });
+    // Single-finger drag while Bottom Sheet expanded must also not pan
+    mockCanvas.dispatch('touchstart', { touches: [{ clientX: 200, clientY: 300 }], preventDefault: () => { touchPrevented = true; } });
+    mockCanvas.dispatch('touchmove', { touches: [{ clientX: 240, clientY: 320 }], preventDefault: () => { touchPrevented = true; } });
+    mockCanvas.dispatch('touchend', {
+      type: 'touchend',
+      touches: [],
+      changedTouches: [{ clientX: 240, clientY: 320 }],
+      preventDefault: () => {},
+    });
+    assert.equal(touchPrevented, false, 'Bottom Sheet expanded must not preventDefault touch gestures');
+    assert.equal(pinchZooms.length, 0);
+    assert.equal(panDeltas.length, 0);
+    assert.equal(rotDeltas.length, 0);
+    assert.deepEqual(interactingHistory, [], 'Disabled touch session must not emit unpaired interacting callbacks');
+
+    // 6F. Mobile Bottom Sheet collapsed (zoomEnabled=true) -> pinch & pan immediately recover
+    ctrl.setState(true, true);
+    fakeNow += 220;
+    mockCanvas.dispatch('touchstart', {
+      touches: makeTwoFingerPoints(200, 300, 160, 0),
+      preventDefault: () => { touchPrevented = true; },
+    });
+    mockCanvas.dispatch('touchmove', {
+      touches: makeTwoFingerPoints(200, 300, 192, 0),
+      preventDefault: () => {},
+    });
+    mockCanvas.dispatch('touchend', { type: 'touchend', touches: [], changedTouches: [], preventDefault: () => {} });
+    assert.equal(touchPrevented, true, 'Collapsed Bottom Sheet must restore active pinch preventDefault');
+    assert.equal(pinchZooms.length, 1, 'Collapsed Bottom Sheet must restore pinch zoom');
+    assert.equal(rotDeltas.length, 0, 'Mobile must still never produce micro-rotation after recovery');
+    assert.deepEqual(interactingHistory, [true, false]);
 
     ctrl.dispose();
     assert.equal(mockCanvas.listenerCount(), 0);
@@ -4854,6 +5410,8 @@ runTest('M64-01', 'M6.4: PC contextmenu canvas-only isolation, overview left-dra
   } finally {
     performance.now = origPerfNow;
     (globalThis as { window?: unknown }).window = prevWindow;
+    tapDevice.geometry.dispose();
+    tapMat.dispose();
   }
 });
 

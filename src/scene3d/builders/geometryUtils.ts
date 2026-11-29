@@ -4,11 +4,137 @@ import {
   BufferGeometry,
   Color,
   CylinderGeometry,
+  InstancedMesh,
+  Light,
+  Material,
   Matrix4,
+  Mesh,
+  Object3D,
   Quaternion,
   SphereGeometry,
+  Texture,
   Vector3,
 } from 'three';
+
+const MATERIAL_TEXTURE_SLOTS = [
+  'map',
+  'alphaMap',
+  'emissiveMap',
+  'roughnessMap',
+  'metalnessMap',
+  'normalMap',
+  'bumpMap',
+  'aoMap',
+  'envMap',
+  'lightMap',
+] as const;
+
+// Tracks Three.js GPU resources already disposed through our lifecycle helpers
+// without retaining strong references (prevents double-dispose across mixed
+// standalone rig disposal + scene-wide tree disposal even with partial seen sets).
+const disposedResources = new WeakSet<object>();
+
+export function disposeTextureOnce(
+  tex: Texture | null | undefined,
+  seenTextures?: Set<Texture>,
+): boolean {
+  if (!tex) {
+    return false;
+  }
+  seenTextures?.add(tex);
+  if (disposedResources.has(tex)) {
+    return false;
+  }
+  disposedResources.add(tex);
+  tex.dispose();
+  return true;
+}
+
+export function disposeMaterialOnce(
+  mat: Material,
+  seenMaterials: Set<Material>,
+  seenTextures: Set<Texture>,
+): void {
+  if (seenMaterials.has(mat)) {
+    return;
+  }
+  seenMaterials.add(mat);
+
+  const anyMat = mat as unknown as Record<string, unknown>;
+  for (const key of MATERIAL_TEXTURE_SLOTS) {
+    const tex = anyMat[key];
+    if (tex instanceof Texture) {
+      disposeTextureOnce(tex, seenTextures);
+    }
+  }
+  if (!disposedResources.has(mat)) {
+    disposedResources.add(mat);
+    mat.dispose();
+  }
+}
+
+export function disposeObjectTree(
+  root: Object3D,
+  seenGeometries = new Set<BufferGeometry>(),
+  seenMaterials = new Set<Material>(),
+  seenTextures = new Set<Texture>(),
+  seenLights = new Set<Light>(),
+  seenInstancedMeshes = new Set<InstancedMesh>(),
+): {
+  geometries: number;
+  materials: number;
+  textures: number;
+  lights: number;
+  instancedMeshes: number;
+} {
+  root.traverse((obj) => {
+    if (
+      obj instanceof Light &&
+      typeof obj.dispose === 'function' &&
+      !seenLights.has(obj)
+    ) {
+      seenLights.add(obj);
+      if (!disposedResources.has(obj)) {
+        disposedResources.add(obj);
+        obj.dispose();
+      }
+    }
+    if (obj instanceof InstancedMesh && !seenInstancedMeshes.has(obj)) {
+      seenInstancedMeshes.add(obj);
+      if (!disposedResources.has(obj)) {
+        disposedResources.add(obj);
+        obj.dispose();
+      }
+    }
+
+    const mesh = obj as Mesh;
+    const geo = mesh.geometry as BufferGeometry | undefined;
+    if (geo && typeof geo.dispose === 'function' && !seenGeometries.has(geo)) {
+      seenGeometries.add(geo);
+      if (!disposedResources.has(geo)) {
+        disposedResources.add(geo);
+        geo.dispose();
+      }
+    }
+
+    const mat = (mesh as { material?: Material | Material[] }).material;
+    if (Array.isArray(mat)) {
+      for (const m of mat) {
+        disposeMaterialOnce(m, seenMaterials, seenTextures);
+      }
+    } else if (mat) {
+      disposeMaterialOnce(mat, seenMaterials, seenTextures);
+    }
+  });
+
+  return {
+    geometries: seenGeometries.size,
+    materials: seenMaterials.size,
+    textures: seenTextures.size,
+    lights: seenLights.size,
+    instancedMeshes: seenInstancedMeshes.size,
+  };
+}
 
 export interface ColoredGeometryPart {
   geometry: BufferGeometry;

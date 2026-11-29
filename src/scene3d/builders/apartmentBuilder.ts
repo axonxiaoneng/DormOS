@@ -34,6 +34,68 @@ export interface RoomFloorTarget {
   hoverColor: Color;
 }
 
+export interface SpatialObstacle2D {
+  id: string;
+  category: 'wall' | 'furniture' | 'terrace';
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export interface DoorwayOpening2D {
+  id: 'bedroom_door' | 'study_door';
+  axis: 'x';
+  fixedZ: number;
+  spanMinX: number;
+  spanMaxX: number;
+  clearWidth: number;
+}
+
+export interface RoomFloorBound2D {
+  roomId: RoomId;
+  x0: number;
+  z0: number;
+  x1: number;
+  z1: number;
+}
+
+// Single-source-of-truth architectural wall, furniture, and doorway specs aligned 1:1
+// with the exact `boxPart`/`cylinderPart`/`spherePart` geometry built below.
+export const APARTMENT_WALL_OBSTACLES: readonly SpatialObstacle2D[] = [
+  // Perimeter walls (real thickness included)
+  { id: 'wall_north', category: 'wall', minX: -0.02, maxX: 12.02, minZ: -0.11, maxZ: 0.11 },
+  { id: 'wall_west', category: 'wall', minX: -0.11, maxX: 0.11, minZ: 0.0, maxZ: 10.1 },
+  { id: 'wall_east', category: 'wall', minX: 11.91, maxX: 12.09, minZ: 0.0, maxZ: 9.16 },
+  // Interior walls (exact thickness: 0.16 partitions, 0.08 frosted glass divider)
+  { id: 'wall_bedroom_entryway', category: 'wall', minX: 0.0, maxX: 3.6, minZ: 4.92, maxZ: 5.08 },
+  { id: 'wall_living_ac', category: 'wall', minX: 5.5, maxX: 9.2, minZ: 4.92, maxZ: 5.08 },
+  { id: 'wall_bedroom_study_glass', category: 'wall', minX: 5.96, maxX: 6.04, minZ: 0.175, maxZ: 4.825 },
+];
+
+export const APARTMENT_FURNITURE_OBSTACLES: readonly SpatialObstacle2D[] = [
+  // Bedroom
+  { id: 'furniture_bed', category: 'furniture', minX: 1.175, maxX: 4.225, minZ: 1.075, maxZ: 3.625 },
+  { id: 'furniture_nightstand', category: 'furniture', minX: 4.52, maxX: 5.28, minZ: 1.14, maxZ: 1.86 },
+  // Study
+  { id: 'furniture_study_desk', category: 'furniture', minX: 7.525, maxX: 10.575, minZ: 0.89, maxZ: 2.21 },
+  { id: 'furniture_study_chair', category: 'furniture', minX: 8.72, maxX: 9.48, minZ: 2.57, maxZ: 3.33 },
+  // Living room
+  { id: 'furniture_sofa_main', category: 'furniture', minX: 4.975, maxX: 8.125, minZ: 5.46, maxZ: 6.38 },
+  { id: 'furniture_sofa_chaise', category: 'furniture', minX: 4.975, maxX: 5.925, minZ: 6.35, maxZ: 7.75 },
+  { id: 'furniture_coffee_table', category: 'furniture', minX: 6.825, maxX: 8.575, minZ: 7.09, maxZ: 8.01 },
+  { id: 'furniture_tv_console', category: 'furniture', minX: 9.52, maxX: 10.38, minZ: 6.325, maxZ: 8.475 },
+  { id: 'furniture_living_planter', category: 'furniture', minX: 4.19, maxX: 4.91, minZ: 8.09, maxZ: 8.81 },
+  // Garage wallbox & front-left eco terrace
+  { id: 'furniture_ev_wallbox', category: 'furniture', minX: 11.08, maxX: 11.62, minZ: 9.33, maxZ: 9.57 },
+  { id: 'terrace_lawn_pond', category: 'terrace', minX: 0.095, maxX: 4.745, minZ: 10.105, maxZ: 12.855 },
+];
+
+export const APARTMENT_DOORWAYS: readonly DoorwayOpening2D[] = [
+  { id: 'bedroom_door', axis: 'x', fixedZ: 5.0, spanMinX: 3.6, spanMaxX: 5.5, clearWidth: 1.9 },
+  { id: 'study_door', axis: 'x', fixedZ: 5.0, spanMinX: 9.2, spanMaxX: 11.91, clearWidth: 2.71 },
+];
+
 export interface ApartmentEnvironmentState {
   daylightFactor: number;
   sunElevationDeg: number;
@@ -115,6 +177,14 @@ const ROOM_FLOOR_SPECS: Array<{
     hoverHex: 0xdefceb,
   },
 ];
+
+export const APARTMENT_FLOOR_BOUNDS: Record<RoomId, RoomFloorBound2D> =
+  Object.fromEntries(
+    ROOM_FLOOR_SPECS.map((s) => [
+      s.roomId,
+      { roomId: s.roomId, x0: s.x0, z0: s.z0, x1: s.x1, z1: s.z1 },
+    ]),
+  ) as Record<RoomId, RoomFloorBound2D>;
 
 function createDashedBayLines(): LineSegments {
   // Dashed empty parking bay guide (x=6.2..10.0, z=10.4..12.0, y=0.06)

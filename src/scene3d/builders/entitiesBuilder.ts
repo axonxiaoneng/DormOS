@@ -1,10 +1,12 @@
 import {
   BoxGeometry,
+  BufferGeometry,
   CatmullRomCurve3,
   CylinderGeometry,
   DoubleSide,
   Group,
   InstancedMesh,
+  Light,
   Material,
   Matrix4,
   Mesh,
@@ -30,8 +32,11 @@ import type {
   HumanState,
   RoomId,
 } from '../../types/dormos';
+import type { SpatialObstacle2D } from './apartmentBuilder';
 import {
   boxPart,
+  disposeMaterialOnce,
+  disposeObjectTree,
   mergeColoredGeometries,
   type ColoredGeometryPart,
 } from './geometryUtils';
@@ -103,11 +108,14 @@ export interface ProceduralEntitiesRig {
   disposeResources: (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
+    seenGeometries?: Set<BufferGeometry>,
+    seenLights?: Set<Light>,
+    seenInstancedMeshes?: Set<InstancedMesh>,
   ) => void;
 }
 
 // =========================================================================
-// Pure Spatial Anchors & Doorway-Aware Waypoint Planner (Zero Wall Clipping)
+// Pure Spatial Anchors & Doorway-Aware Waypoint Planner (Zero Wall/Furniture Clipping)
 // =========================================================================
 
 const PARKED_CAR_X = 8.1;
@@ -116,25 +124,62 @@ const APPROACHING_CAR_START_X = 1.6;
 const APPROACHING_CAR_HOLD_X = 6.35;
 const DEPARTING_CAR_EXIT_X = -2.4;
 
-const ROOM_STAND_ANCHORS: Record<RoomId, { x: number; z: number; yaw: number }> = {
-  living: { x: 6.75, z: 8.35, yaw: Math.PI * 0.42 },
+// Stylized human torso/shoulder half-width ~0.28 grid units (plus safety clearance checked in M63-01)
+export const HUMAN_COLLISION_RADIUS = 0.28;
+
+export const PARKED_CAR_OBSTACLE_2D: SpatialObstacle2D = {
+  id: 'vehicle_dorm_ev_parked',
+  category: 'furniture',
+  minX: PARKED_CAR_X - 3.56 / 2,
+  maxX: PARKED_CAR_X + 3.56 / 2,
+  minZ: PARKED_CAR_Z - 1.54 / 2,
+  maxZ: PARKED_CAR_Z + 1.54 / 2,
+};
+
+export const ROOM_STAND_ANCHORS: Record<RoomId, { x: number; z: number; yaw: number }> = {
+  living: { x: 6.75, z: 8.55, yaw: Math.PI * 0.42 },
   bedroom: { x: 3.1, z: 4.15, yaw: 0 },
   study: { x: 9.1, z: 3.95, yaw: Math.PI },
   entryway: { x: 2.05, z: 7.25, yaw: -Math.PI / 2 },
   garage: { x: 5.55, z: 11.05, yaw: Math.PI / 2 },
 };
 
-// Doorway hubs matching apartmentBuilder.ts exact wall openings:
-// - Bedroom/Entryway wall: z=5.0, x=0..3.6 -> doorway at (4.55, 5.0)
-// - Living AC wall: z=5.0, x=5.5..9.2 -> study doorway at (10.35, 5.0)
-// - Living/Entryway open corridor at (4.05, 7.25)
-// - Living/Garage open threshold at (5.55, 9.25)
-const LIVING_HUB: Waypoint2D = { x: 4.65, z: 7.45 };
-const BEDROOM_DOOR: Waypoint2D = { x: 4.55, z: 5.0 };
+// Doorway & furniture-free circulation spine aligned 1:1 with apartmentBuilder.ts geometry:
+// - Bedroom/Entryway wall: z=5.0±0.08, x in [0, 3.6] -> bedroom doorway opening [3.6, 5.5], pass at (4.45, 5.0)
+// - Living AC wall: z=5.0±0.08, x in [5.5, 9.2] -> study doorway opening [9.2, 11.91], pass at (10.35, 5.0)
+// - West aisle clears sofa left edge (x=4.975) at x=4.40, then routes west of planter (x=4.19) at x=3.70
+// - South hub clears planter south edge (z=8.81), terrace north edge (z=10.105), and EV left edge (x=6.32)
+// - East aisle threads cleanly between coffee table (x=8.575) and TV console (x=9.52) at x=9.05
+const BEDROOM_INSIDE: Waypoint2D = { x: 4.45, z: 4.35 };
+const BEDROOM_DOOR: Waypoint2D = { x: 4.45, z: 5.0 };
+const WEST_AISLE_MID: Waypoint2D = { x: 4.4, z: 6.45 };
+const ENTRYWAY_DOOR: Waypoint2D = { x: 3.7, z: 7.25 };
+const SW_CORNER: Waypoint2D = { x: 3.7, z: 9.3 };
+const SOUTH_HUB: Waypoint2D = { x: 5.55, z: 9.3 };
+const EAST_AISLE_SOUTH: Waypoint2D = { x: 9.05, z: 8.85 };
+const EAST_AISLE_NORTH: Waypoint2D = { x: 9.05, z: 5.75 };
 const STUDY_DOOR: Waypoint2D = { x: 10.35, z: 5.0 };
-const STUDY_HALL_MID: Waypoint2D = { x: 9.1, z: 8.55 };
-const ENTRYWAY_DOOR: Waypoint2D = { x: 3.85, z: 7.25 };
-const GARAGE_THRESHOLD: Waypoint2D = { x: 5.55, z: 9.35 };
+
+// Ordered spine from Bedroom -> Bedroom Door -> West Aisle -> Entryway -> SW Corner -> South Hub -> East Aisle -> Study
+const CORRIDOR_SPINE: readonly Waypoint2D[] = [
+  BEDROOM_INSIDE, // 0
+  BEDROOM_DOOR, // 1
+  WEST_AISLE_MID, // 2
+  ENTRYWAY_DOOR, // 3
+  SW_CORNER, // 4
+  SOUTH_HUB, // 5
+  EAST_AISLE_SOUTH, // 6
+  EAST_AISLE_NORTH, // 7
+  STUDY_DOOR, // 8
+];
+
+const ROOM_SPINE_ENTRY_INDEX: Record<RoomId, number> = {
+  bedroom: 0,
+  entryway: 3,
+  garage: 5,
+  living: 5,
+  study: 8,
+};
 
 function normalizeRoomId(loc: HumanLocationId): RoomId {
   if (loc === 'outside') return 'garage';
@@ -142,9 +187,9 @@ function normalizeRoomId(loc: HumanLocationId): RoomId {
 }
 
 /**
- * Pure doorway-aware waypoint planner across the 5 apartment rooms so the
- * 3D human avatar walks through actual architectural openings and never clips
- * through the bedroom partition, study glass divider, or living AC wall.
+ * Pure doorway- & obstacle-aware waypoint planner across the 5 apartment rooms
+ * so the 3D human avatar walks through actual architectural openings and clears
+ * all interior walls (with thickness), furniture, planter, terrace, and parked EV.
  */
 export function planHumanWaypoints(
   fromLocation: HumanLocationId,
@@ -166,47 +211,28 @@ export function planHumanWaypoints(
     }
   };
 
-  // Exit source room into central living circulation corridor
-  if (from === 'bedroom') {
-    push(BEDROOM_DOOR);
-    push(LIVING_HUB);
-  } else if (from === 'study') {
+  // Living <-> Study shortcut directly via East Aisle (avoids backtracking west to SOUTH_HUB)
+  if (from === 'living' && to === 'study') {
+    push(EAST_AISLE_SOUTH);
+    push(EAST_AISLE_NORTH);
     push(STUDY_DOOR);
-    push(STUDY_HALL_MID);
-    if (to !== 'living' && to !== 'garage') {
-      push(LIVING_HUB);
-    }
-  } else if (from === 'entryway') {
-    push(ENTRYWAY_DOOR);
-    if (to !== 'living') {
-      push(LIVING_HUB);
-    }
-  } else if (from === 'garage') {
-    push(GARAGE_THRESHOLD);
-    if (to !== 'living' && to !== 'study') {
-      push(LIVING_HUB);
-    }
-  } else {
-    // from === 'living'
-    if (to === 'study') {
-      push(STUDY_HALL_MID);
-    } else if (to === 'bedroom' || to === 'entryway') {
-      push(LIVING_HUB);
-    }
+    push(targetPoint);
+    return pts;
+  }
+  if (from === 'study' && to === 'living') {
+    push(STUDY_DOOR);
+    push(EAST_AISLE_NORTH);
+    push(EAST_AISLE_SOUTH);
+    push(targetPoint);
+    return pts;
   }
 
-  // Enter destination room through its doorway
-  if (to === 'bedroom') {
-    push(BEDROOM_DOOR);
-  } else if (to === 'study') {
-    if (from === 'garage') {
-      push(STUDY_HALL_MID);
-    }
-    push(STUDY_DOOR);
-  } else if (to === 'entryway') {
-    push(ENTRYWAY_DOOR);
-  } else if (to === 'garage') {
-    push(GARAGE_THRESHOLD);
+  const startIdx = ROOM_SPINE_ENTRY_INDEX[from];
+  const endIdx = ROOM_SPINE_ENTRY_INDEX[to];
+  const step = startIdx <= endIdx ? 1 : -1;
+  for (let i = startIdx; ; i += step) {
+    push(CORRIDOR_SPINE[i]);
+    if (i === endIdx) break;
   }
 
   push(targetPoint);
@@ -774,7 +800,7 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
         prevHumanInCar ||
         distToTarget > 0.12
       ) {
-        waypointQueue = planHumanWaypoints(
+        const planned = planHumanWaypoints(
           prevHumanInCar ? 'garage' : prevHumanLoc,
           human.location,
           {
@@ -782,6 +808,29 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
             z: targetPose.z,
           },
         );
+        // Step off bed/chair into the room standing anchor first when leaving bedroom/study
+        if (
+          !prevHumanInCar &&
+          prevHumanLoc === 'bedroom' &&
+          human.location !== 'bedroom' &&
+          humanPos.z < 3.7
+        ) {
+          planned.unshift({
+            x: ROOM_STAND_ANCHORS.bedroom.x,
+            z: ROOM_STAND_ANCHORS.bedroom.z,
+          });
+        } else if (
+          !prevHumanInCar &&
+          prevHumanLoc === 'study' &&
+          human.location !== 'study' &&
+          humanPos.z < 3.45
+        ) {
+          planned.unshift({
+            x: ROOM_STAND_ANCHORS.study.x,
+            z: ROOM_STAND_ANCHORS.study.z,
+          });
+        }
+        waypointQueue = planned;
       }
     }
 
@@ -992,14 +1041,27 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
     },
   });
 
+  let resourcesDisposed = false;
   const disposeResources = (
     seenMaterials?: Set<Material>,
-    _seenTextures?: Set<Texture>,
+    seenTextures?: Set<Texture>,
+    seenGeometries?: Set<BufferGeometry>,
+    seenLights?: Set<Light>,
+    seenInstancedMeshes?: Set<InstancedMesh>,
   ) => {
-    if (!seenMaterials?.has(sharedHitboxMat)) {
-      seenMaterials?.add(sharedHitboxMat);
-      sharedHitboxMat.dispose();
+    if (resourcesDisposed) {
+      return;
     }
+    resourcesDisposed = true;
+
+    const geos = seenGeometries ?? new Set<BufferGeometry>();
+    const mats = seenMaterials ?? new Set<Material>();
+    const texs = seenTextures ?? new Set<Texture>();
+    const lights = seenLights ?? new Set<Light>();
+    const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
+
+    disposeObjectTree(root, geos, mats, texs, lights, instanced);
+    disposeMaterialOnce(sharedHitboxMat, mats, texs);
   };
 
   return {

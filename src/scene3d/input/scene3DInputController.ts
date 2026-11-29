@@ -202,6 +202,8 @@ export class Scene3DInputController {
 
   // Touch (PAD / Mobile) session state
   private touchActive = false;
+  private hadTwoFingerInSession = false;
+  private manualInteracting = false;
   private twoFingerMode: TwoFingerGestureMode = 'undecided';
   private twoFingerStartDist = 0;
   private twoFingerStartAngle = 0;
@@ -268,13 +270,24 @@ export class Scene3DInputController {
     }
   }
 
+  private setManualInteracting(next: boolean): void {
+    if (this.manualInteracting === next) {
+      return;
+    }
+    this.manualInteracting = next;
+    this.options.onManualInteractingChange?.(next);
+  }
+
   public setState(isHomeActive: boolean, zoomEnabled: boolean): void {
     this.isHomeActive = isHomeActive;
     this.zoomEnabled = zoomEnabled;
     if (!isHomeActive) {
       this.cancelActiveSession();
       this.clearHover();
-    } else if (!zoomEnabled && (this.activeDragMode !== 'none' || this.touchActive)) {
+    } else if (
+      !zoomEnabled &&
+      (this.activeDragMode !== 'none' || this.touchActive || this.manualInteracting)
+    ) {
       this.cancelActiveSession();
     }
   }
@@ -478,12 +491,12 @@ export class Scene3DInputController {
         if (this.rotateAllowedForSession && this.zoomEnabled) {
           this.activeDragMode = 'rotate';
           this.clearHover();
-          this.options.onManualInteractingChange?.(true);
+          this.setManualInteracting(true);
           this.options.canvas.style.cursor = 'grabbing';
         } else if (this.panAllowedForSession && this.zoomEnabled) {
           this.activeDragMode = 'pan';
           this.clearHover();
-          this.options.onManualInteractingChange?.(true);
+          this.setManualInteracting(true);
           this.options.canvas.style.cursor = 'grabbing';
         }
       }
@@ -539,7 +552,9 @@ export class Scene3DInputController {
 
     if (isDoubleClick) {
       this.lastBlankClickTimeMs = 0;
-      this.options.onRecenterMicroRotation?.('double_click_blank');
+      if (this.zoomEnabled && this.options.getDeviceProfile() !== 'mobile') {
+        this.options.onRecenterMicroRotation?.('double_click_blank');
+      }
     } else {
       this.lastBlankClickTimeMs = now;
       this.lastBlankClickX = clientX;
@@ -569,7 +584,7 @@ export class Scene3DInputController {
 
     if (prevMode !== 'none') {
       this.suppressClickUntilMs = performance.now() + POST_DRAG_CLICK_SUPPRESS_MS;
-      this.options.onManualInteractingChange?.(false);
+      this.setManualInteracting(false);
       this.updateCursor(null);
       return;
     }
@@ -622,13 +637,16 @@ export class Scene3DInputController {
     this.clearHover();
 
     if (e.touches.length >= 2) {
+      // Lock out single-finger pan immediately so 2->1 finger lift can never jump to stale pan target
+      this.singleTouchPanAllowed = false;
+      this.hadTwoFingerInSession = true;
+      this.singleTouchMoved = true;
       if (!this.zoomEnabled) {
         return;
       }
       e.preventDefault();
       this.initTwoFingerSession(e.touches[0], e.touches[1]);
-      this.singleTouchMoved = true;
-      this.options.onManualInteractingChange?.(true);
+      this.setManualInteracting(true);
       return;
     }
 
@@ -638,6 +656,7 @@ export class Scene3DInputController {
       this.singleTouchStartX = t.clientX;
       this.singleTouchStartY = t.clientY;
       this.singleTouchMoved = false;
+      this.hadTwoFingerInSession = false;
       this.singleTouchPanAllowed = this.zoomEnabled && zoom > minZoom + 0.02;
       this.singleTouchStartTarget.copy(this.options.getPanStartTarget());
     }
@@ -649,7 +668,7 @@ export class Scene3DInputController {
     }
 
     if (e.touches.length >= 2) {
-      if (!this.zoomEnabled) {
+      if (!this.zoomEnabled || this.twoFingerStartDist <= 0) {
         return;
       }
       e.preventDefault();
@@ -703,14 +722,19 @@ export class Scene3DInputController {
       return;
     }
 
-    if (e.touches.length === 1 && this.singleTouchPanAllowed && this.zoomEnabled) {
+    if (
+      e.touches.length === 1 &&
+      this.singleTouchPanAllowed &&
+      !this.hadTwoFingerInSession &&
+      this.zoomEnabled
+    ) {
       const t = e.touches[0];
       const dx = t.clientX - this.singleTouchStartX;
       const dy = t.clientY - this.singleTouchStartY;
       if (this.singleTouchMoved || Math.hypot(dx, dy) >= CLICK_DRAG_THRESHOLD_PX) {
         if (!this.singleTouchMoved) {
           this.singleTouchMoved = true;
-          this.options.onManualInteractingChange?.(true);
+          this.setManualInteracting(true);
         }
         e.preventDefault();
         this.options.onPanDelta(
@@ -731,24 +755,38 @@ export class Scene3DInputController {
       return;
     }
     if (e.touches.length === 1) {
-      // Dropped from 2 fingers to 1 finger -> lock out click for 180ms
+      // Dropped from 2 fingers to 1 finger -> disable single-finger pan & lock out click for 180ms
       this.twoFingerMode = 'undecided';
+      this.twoFingerStartDist = 0;
+      this.singleTouchPanAllowed = false;
       this.singleTouchMoved = true;
-      this.suppressClickUntilMs = performance.now() + POST_DRAG_CLICK_SUPPRESS_MS;
+      this.hadTwoFingerInSession = true;
+      if (this.manualInteracting) {
+        this.suppressClickUntilMs = performance.now() + POST_DRAG_CLICK_SUPPRESS_MS;
+      }
       return;
     }
 
     // All fingers lifted
-    const hadTwoFinger = this.twoFingerMode !== 'undecided';
-    const wasMoved = this.singleTouchMoved;
+    const hadInteraction = this.manualInteracting;
+    const wasMultiOrMoved =
+      this.twoFingerMode !== 'undecided' ||
+      this.singleTouchMoved ||
+      this.hadTwoFingerInSession;
     this.touchActive = false;
     this.twoFingerMode = 'undecided';
+    this.twoFingerStartDist = 0;
     this.singleTouchPanAllowed = false;
     this.singleTouchMoved = false;
+    this.hadTwoFingerInSession = false;
 
-    if (hadTwoFinger || wasMoved) {
+    if (hadInteraction) {
       this.suppressClickUntilMs = performance.now() + POST_DRAG_CLICK_SUPPRESS_MS;
-      this.options.onManualInteractingChange?.(false);
+      this.setManualInteracting(false);
+      return;
+    }
+
+    if (wasMultiOrMoved) {
       return;
     }
 
@@ -769,10 +807,6 @@ export class Scene3DInputController {
   }
 
   public cancelActiveSession(): void {
-    const hadInteraction =
-      this.activeDragMode !== 'none' ||
-      this.twoFingerMode !== 'undecided' ||
-      this.singleTouchMoved;
     this.pointerDownActive = false;
     this.activePointerId = null;
     this.activeDragMode = 'none';
@@ -780,11 +814,11 @@ export class Scene3DInputController {
     this.rotateAllowedForSession = false;
     this.touchActive = false;
     this.twoFingerMode = 'undecided';
+    this.twoFingerStartDist = 0;
     this.singleTouchMoved = false;
     this.singleTouchPanAllowed = false;
-    if (hadInteraction) {
-      this.options.onManualInteractingChange?.(false);
-    }
+    this.hadTwoFingerInSession = false;
+    this.setManualInteracting(false);
     this.options.canvas.style.cursor = 'default';
   }
 
