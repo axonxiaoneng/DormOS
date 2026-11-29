@@ -1,4 +1,5 @@
 import {
+  Box3,
   BoxGeometry,
   BufferGeometry,
   CanvasTexture,
@@ -32,12 +33,57 @@ import type {
 } from '../../types/dormos';
 import type { ProceduralBuilderOptions } from './apartmentBuilder';
 import {
+  loadGlbAssetWithAbort,
+  type GlbAlignmentSpec,
+  type LoadGlbOptions,
+  type LoadGlbResult,
+  type OwnedGlbAssetHandle,
+} from '../assets/gltfAssetLoader';
+import {
   boxPart,
   disposeMaterialOnce,
   disposeObjectTree,
   disposeTextureOnce,
   mergeColoredGeometries,
 } from './geometryUtils';
+
+export type AcExternalAssetState =
+  | 'procedural'
+  | 'loading'
+  | 'glb_loaded'
+  | 'fallback_error';
+
+/** Local offline GLB asset path for M6-A1a ac_living pilot (0 external CDN) */
+export const AC_LIVING_GLB_URL = './models/appliances/ac_wall_unit.glb';
+
+/** Immutable spatial contract & wall-mount alignment spec for ac_living */
+export const AC_LIVING_ALIGNMENT_SPEC: GlbAlignmentSpec = {
+  maxSize: [2.1, 0.62, 0.48],
+  anchor: [7.35, 2.08, 5.18],
+  mountMode: 'wall_north',
+  mountPlaneCoord: 5.08,
+  rotationRad: [0, 0, 0],
+  contractBounds: {
+    minX: 6.05,
+    maxX: 8.65,
+    minY: 1.53,
+    maxY: 2.55,
+    minZ: 5.075,
+    maxZ: 5.83,
+  },
+};
+
+export interface DevicesBuilderOptions extends ProceduralBuilderOptions {
+  /** Optional custom async loader for M6-A1a ac_living GLB (defaults to offline fetch+GLTFLoader in browser) */
+  loadAcLivingAsset?: (
+    url: string,
+    options: LoadGlbOptions,
+  ) => Promise<LoadGlbResult>;
+  /** Disable automatic browser GLB fetch when needed (e.g. strict procedural-only checks) */
+  disableExternalAssets?: boolean;
+  /** Invoked when ac_living transitions between procedural placeholder, loaded GLB, or fallback */
+  onAcLivingAssetStateChange?: (state: AcExternalAssetState) => void;
+}
 
 export interface DevicePickMeta {
   deviceId: string;
@@ -65,6 +111,7 @@ export interface DeviceVisualTelemetry {
       airflowVisible: boolean;
       ledColorHex: string;
       bodyEmissiveHex: string;
+      assetState: AcExternalAssetState;
     }
   >;
   curtains: Record<
@@ -144,7 +191,9 @@ interface LightRig {
 
 interface AcRig {
   deviceId: string;
+  bodyMesh: Mesh;
   bodyMat: MeshStandardMaterial;
+  ledMesh: Mesh;
   ledMat: MeshBasicMaterial;
   airflowMesh: Mesh;
   airflowMat: MeshBasicMaterial;
@@ -153,6 +202,9 @@ interface AcRig {
   on: boolean;
   mode: AirConditionerDevice['mode'];
   runningState: AirConditionerDevice['runningState'];
+  assetState: AcExternalAssetState;
+  externalHandle: OwnedGlbAssetHandle | null;
+  externalChassisMat: MeshStandardMaterial | null;
 }
 
 interface CurtainRig {
@@ -385,7 +437,7 @@ function createInvisibleHitbox(
  * expanded zero-draw-call raycast hitboxes, and hover/selection highlight ring (M6.2).
  */
 export function buildProceduralDevices(
-  options?: ProceduralBuilderOptions,
+  options?: DevicesBuilderOptions,
 ): ProceduralDevicesRig {
   const root = new Group();
   root.name = 'dormos_m62_devices_root';
@@ -401,6 +453,9 @@ export function buildProceduralDevices(
     city: null,
   };
 
+  let acLivingAbortController: AbortController | null = null;
+  const externalAssetHandles: OwnedGlbAssetHandle[] = [];
+
   let resourcesDisposed = false;
   const disposeResources = (
     seenMaterials?: Set<Material>,
@@ -414,6 +469,11 @@ export function buildProceduralDevices(
     }
     resourcesDisposed = true;
 
+    if (acLivingAbortController) {
+      acLivingAbortController.abort();
+      acLivingAbortController = null;
+    }
+
     const geos = seenGeometries ?? new Set<BufferGeometry>();
     const mats = seenMaterials ?? new Set<Material>();
     const texs = seenTextures ?? new Set<Texture>();
@@ -421,6 +481,17 @@ export function buildProceduralDevices(
     const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
 
     disposeObjectTree(root, geos, mats, texs, lights, instanced);
+
+    for (const handle of externalAssetHandles) {
+      handle.dispose({
+        geometries: geos,
+        materials: mats,
+        textures: texs,
+        lights,
+        instancedMeshes: instanced,
+      });
+    }
+    externalAssetHandles.length = 0;
 
     const ownedTextures = [
       glowTexture,
@@ -639,6 +710,7 @@ export function buildProceduralDevices(
 
     const ledMat = new MeshBasicMaterial({ color: 0x0ea5e9 });
     const ledMesh = new Mesh(new BoxGeometry(0.28, 0.08, 0.28), ledMat);
+    ledMesh.name = `led_${deviceId}`;
     ledMesh.position.set(
       pos[0] + (flowRibbonAxis === 'x' ? size[0] * 0.32 : size[0] * 0.45),
       pos[1],
@@ -689,7 +761,9 @@ export function buildProceduralDevices(
 
     acRigs[deviceId] = {
       deviceId,
+      bodyMesh,
       bodyMat,
+      ledMesh,
       ledMat,
       airflowMesh,
       airflowMat,
@@ -698,6 +772,9 @@ export function buildProceduralDevices(
       on: false,
       mode: 'cool',
       runningState: 'idle',
+      assetState: 'procedural',
+      externalHandle: null,
+      externalChassisMat: null,
     };
   };
 
@@ -717,6 +794,115 @@ export function buildProceduralDevices(
     [1, -0.45, 0],
     'z',
   );
+
+  // M6-A1a Single-Asset GLB Pilot: asynchronously upgrade ONLY `ac_living` while keeping
+  // procedural bodyMesh as t=0 placeholder & guaranteed error fallback, preserving LED, airflow, and hitbox.
+  const applyAcAccentVisuals = (rig: AcRig) => {
+    const accent = acModeColorHex(rig.mode, rig.on);
+    rig.ledMat.color.setHex(accent);
+    rig.airflowMesh.visible = rig.on;
+    rig.airflowMat.color.setHex(accent);
+    rig.bodyMat.emissive.setHex(rig.on ? accent : 0x000000);
+    rig.bodyMat.emissiveIntensity = rig.on ? 0.08 : 0;
+    if (rig.externalChassisMat) {
+      rig.externalChassisMat.emissive.setHex(rig.on ? accent : 0x000000);
+      rig.externalChassisMat.emissiveIntensity = rig.on ? 0.06 : 0;
+    }
+  };
+
+  const isBrowserRuntime =
+    typeof window !== 'undefined' &&
+    typeof window.document !== 'undefined' &&
+    typeof window.location?.href === 'string' &&
+    typeof fetch === 'function';
+
+  const shouldLoadAcLivingGlb =
+    !options?.disableExternalAssets &&
+    (typeof options?.loadAcLivingAsset === 'function' || isBrowserRuntime);
+
+  if (shouldLoadAcLivingGlb) {
+    const livingAcRig = acRigs.ac_living;
+    const loaderFn = options?.loadAcLivingAsset ?? loadGlbAssetWithAbort;
+    const controller = new AbortController();
+    acLivingAbortController = controller;
+    livingAcRig.assetState = 'loading';
+
+    void loaderFn(AC_LIVING_GLB_URL, {
+      signal: controller.signal,
+      alignment: AC_LIVING_ALIGNMENT_SPEC,
+    })
+      .then((result) => {
+        if (result.status !== 'loaded') {
+          if (!resourcesDisposed && result.status === 'error') {
+            livingAcRig.assetState = 'fallback_error';
+            livingAcRig.bodyMesh.visible = true;
+            options?.onAcLivingAssetStateChange?.('fallback_error');
+          }
+          return;
+        }
+
+        // Strict late-arrival guard: if host disposed after parse resolved, dispose immediately and NEVER mount
+        if (resourcesDisposed || controller.signal.aborted) {
+          result.handle.dispose();
+          return;
+        }
+
+        result.handle.root.name = 'device_ac_living_glb';
+        externalAssetHandles.push(result.handle);
+        livingAcRig.externalHandle = result.handle;
+        root.add(result.handle.root);
+
+        // Hide procedural placeholder only once real GLB is safely mounted
+        livingAcRig.bodyMesh.visible = false;
+
+        // Bind subtle chassis emissive feedback to main white shell if present
+        const shellObj = result.handle.root.getObjectByName('ac_chassis_shell') as
+          | Mesh
+          | undefined;
+        if (shellObj?.material instanceof MeshStandardMaterial) {
+          livingAcRig.externalChassisMat = shellObj.material;
+        }
+
+        // Keep existing status LED clearly visible on the front display surface of the normalized GLB
+        if (result.normalization) {
+          result.handle.root.updateMatrixWorld(true);
+          const displayDisc = result.handle.root.getObjectByName(
+            'ac_oled_display_disc',
+          );
+          if (displayDisc) {
+            const discBox = new Box3().setFromObject(displayDisc);
+            const discCenter = discBox.getCenter(new Vector3());
+            livingAcRig.ledMesh.scale.set(0.36, 0.52, 0.08);
+            livingAcRig.ledMesh.position.set(
+              discCenter.x,
+              discCenter.y,
+              discBox.max.z + 0.012,
+            );
+          } else {
+            const box = result.normalization.finalBox;
+            const boxW = box.max.x - box.min.x;
+            const boxH = box.max.y - box.min.y;
+            livingAcRig.ledMesh.scale.set(0.5, 0.6, 0.12);
+            livingAcRig.ledMesh.position.set(
+              box.max.x - boxW * 0.18,
+              box.min.y + boxH * 0.56,
+              box.max.z + 0.012,
+            );
+          }
+        }
+
+        livingAcRig.assetState = 'glb_loaded';
+        applyAcAccentVisuals(livingAcRig);
+        options?.onAcLivingAssetStateChange?.('glb_loaded');
+      })
+      .catch(() => {
+        if (!resourcesDisposed) {
+          livingAcRig.assetState = 'fallback_error';
+          livingAcRig.bodyMesh.visible = true;
+          options?.onAcLivingAssetStateChange?.('fallback_error');
+        }
+      });
+  }
 
   // =========================================================================
   // 3. TWO SMART CURTAINS (Living Panoramic + Bedroom Soft-Light) + Sunbeams
@@ -1042,13 +1228,7 @@ export function buildProceduralDevices(
       rig.on = dev.on;
       rig.mode = dev.mode;
       rig.runningState = dev.runningState;
-
-      const accent = acModeColorHex(dev.mode, dev.on);
-      rig.ledMat.color.setHex(accent);
-      rig.airflowMesh.visible = dev.on;
-      rig.airflowMat.color.setHex(accent);
-      rig.bodyMat.emissive.setHex(dev.on ? accent : 0x000000);
-      rig.bodyMat.emissiveIntensity = dev.on ? 0.08 : 0;
+      applyAcAccentVisuals(rig);
     }
 
     // 3. Sync 2 Smart Curtains
@@ -1224,6 +1404,7 @@ export function buildProceduralDevices(
         airflowVisible: rig.airflowMesh.visible,
         ledColorHex: `#${rig.ledMat.color.getHexString()}`,
         bodyEmissiveHex: `#${rig.bodyMat.emissive.getHexString()}`,
+        assetState: rig.assetState,
       };
     }
 

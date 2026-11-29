@@ -75,6 +75,7 @@ import {
   BufferGeometry,
   Color,
   DirectionalLight,
+  Group,
   HemisphereLight,
   InstancedMesh,
   Light,
@@ -117,8 +118,18 @@ import {
   type SpatialObstacle2D,
 } from '../src/scene3d/builders/apartmentBuilder';
 import {
+  AC_LIVING_ALIGNMENT_SPEC,
+  AC_LIVING_GLB_URL,
   buildProceduralDevices,
+  type AcExternalAssetState,
 } from '../src/scene3d/builders/devicesBuilder';
+import {
+  collectAssetResources,
+  createEmptyAssetDisposalSets,
+  createOwnedGlbAssetHandle,
+  loadGlbAssetWithAbort,
+  type FetchLike,
+} from '../src/scene3d/assets/gltfAssetLoader';
 import {
   buildProceduralEntities,
   HUMAN_COLLISION_RADIUS,
@@ -7654,26 +7665,613 @@ runTest('QA-T05', 'RISK-01: Narrow PAD (761-1120px) & compact desktop CSS keep .
 });
 
 // =========================================================================
+// 10. M6-A1a Single-Asset GLB Pilot Automated Tests (ac_living ONLY)
+// =========================================================================
+
+async function runAsyncTest(
+  id: string,
+  name: string,
+  fn: () => Promise<void>,
+): Promise<void> {
+  try {
+    await fn();
+    records.push({ id, name, passed: true });
+  } catch (err) {
+    records.push({
+      id,
+      name,
+      passed: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+function readRealAcGlbArrayBuffer(): ArrayBuffer {
+  const buf = readFileSync(
+    resolve(process.cwd(), 'public', 'models', 'appliances', 'ac_wall_unit.glb'),
+  );
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
+
+function makeBinaryFetchImpl(buffer: ArrayBuffer): FetchLike {
+  return async (_url, init) => {
+    if (init?.signal?.aborted) {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+    return {
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => buffer.slice(0),
+    };
+  };
+}
+
+async function runM6A1aAsyncTests(): Promise<void> {
+  await runAsyncTest(
+    'M6A1A-01',
+    'M6-A1a: Real ac_wall_unit.glb uniform AABB scaling, post-rotation wall alignment, & contract-bounds overflow rejection',
+    async () => {
+      const glbBuffer = readRealAcGlbArrayBuffer();
+      assert.ok(glbBuffer.byteLength > 10_000, 'ac_wall_unit.glb must be a real non-trivial binary GLB');
+
+      // 1. Standard living-room north wall alignment (wall_north plane z=5.08)
+      const res = await loadGlbAssetWithAbort(AC_LIVING_GLB_URL, {
+        fetchImpl: makeBinaryFetchImpl(glbBuffer),
+        alignment: AC_LIVING_ALIGNMENT_SPEC,
+      });
+      assert.equal(res.status, 'loaded', 'ac_wall_unit.glb must load cleanly');
+      assert.ok(res.normalization, 'normalization report must be populated');
+
+      const norm = res.normalization;
+      const pivot = norm.wrapper.children[0];
+      assert.ok(pivot, 'wrapper must contain inner pivot');
+      // Strict uniform scaling (no per-axis stretching)
+      assert.ok(Math.abs(pivot.scale.x - norm.uniformScale) < 1e-6);
+      assert.ok(Math.abs(pivot.scale.y - norm.uniformScale) < 1e-6);
+      assert.ok(Math.abs(pivot.scale.z - norm.uniformScale) < 1e-6);
+
+      // Aspect ratio W:H and W:D strictly preserved
+      const rawWH = norm.rawSize.x / norm.rawSize.y;
+      const finalWH = norm.finalSize.x / norm.finalSize.y;
+      const rawWD = norm.rawSize.x / norm.rawSize.z;
+      const finalWD = norm.finalSize.x / norm.finalSize.z;
+      assert.ok(Math.abs(rawWH - finalWH) < 1e-4, `W:H aspect ratio drift: ${rawWH} vs ${finalWH}`);
+      assert.ok(Math.abs(rawWD - finalWD) < 1e-4, `W:D aspect ratio drift: ${rawWD} vs ${finalWD}`);
+
+      // Flush north wall contact & spatial contract containment
+      assert.ok(Math.abs(norm.finalBox.min.z - 5.08) < 1e-3, `min.z expected 5.08, got ${norm.finalBox.min.z}`);
+      const finalCenter = norm.finalBox.getCenter(new Vector3());
+      assert.ok(Math.abs(finalCenter.x - 7.35) < 1e-3, `center.x expected 7.35, got ${finalCenter.x}`);
+      assert.ok(Math.abs(finalCenter.y - 2.08) < 1e-3, `center.y expected 2.08, got ${finalCenter.y}`);
+      assert.ok(norm.finalBox.max.y <= 2.55 + 1e-3, `AC top must not exceed wall height 2.55, got ${norm.finalBox.max.y}`);
+      assert.equal(norm.withinContractBounds, true);
+      res.handle.dispose();
+      assert.equal(res.handle.isDisposed(), true);
+
+      // 2. Post-rotation wall alignment proof (+90 deg Y rotation -> flush against west wall x=0.11)
+      const rotRes = await loadGlbAssetWithAbort(AC_LIVING_GLB_URL, {
+        fetchImpl: makeBinaryFetchImpl(glbBuffer),
+        alignment: {
+          maxSize: [0.5, 0.62, 2.1],
+          anchor: [0.24, 2.52, 2.55],
+          mountMode: 'wall_west',
+          mountPlaneCoord: 0.11,
+          rotationRad: [0, Math.PI / 2, 0],
+          contractBounds: {
+            minX: 0.105,
+            maxX: 0.7,
+            minY: 2.0,
+            maxY: 2.9,
+            minZ: 1.4,
+            maxZ: 3.7,
+          },
+        },
+      });
+      assert.equal(rotRes.status, 'loaded', 'rotated wall_west alignment must succeed');
+      assert.ok(rotRes.normalization);
+      // Rotation swapped X and Z extents BEFORE uniform scale computation
+      assert.ok(
+        Math.abs(rotRes.normalization.rotatedSize.x - rotRes.normalization.rawSize.z) < 1e-4,
+        'rotatedSize.x must equal rawSize.z after 90-deg Y rotation',
+      );
+      assert.ok(
+        Math.abs(rotRes.normalization.rotatedSize.z - rotRes.normalization.rawSize.x) < 1e-4,
+        'rotatedSize.z must equal rawSize.x after 90-deg Y rotation',
+      );
+      assert.ok(
+        Math.abs(rotRes.normalization.finalBox.min.x - 0.11) < 1e-3,
+        `rotated wall_west min.x must snap flush to 0.11, got ${rotRes.normalization.finalBox.min.x}`,
+      );
+      const rotCenter = rotRes.normalization.finalBox.getCenter(new Vector3());
+      assert.ok(Math.abs(rotCenter.z - 2.55) < 1e-3);
+      rotRes.handle.dispose();
+
+      // 3. Immutable contractBounds overflow rejection + immediate single-dispose of rejected scene
+      let rejectedGeoDisposed = 0;
+      let rejectedMatDisposed = 0;
+      const overflowRes = await loadGlbAssetWithAbort(AC_LIVING_GLB_URL, {
+        fetchImpl: makeBinaryFetchImpl(glbBuffer),
+        parseGlbAsync: async () => {
+          const g = new Group();
+          const geo = new BoxGeometry(1.0, 0.3, 0.25);
+          const mat = new MeshStandardMaterial({ color: 0xffffff });
+          const origGeoDispose = geo.dispose.bind(geo);
+          const origMatDispose = mat.dispose.bind(mat);
+          geo.dispose = () => {
+            rejectedGeoDisposed += 1;
+            origGeoDispose();
+          };
+          mat.dispose = () => {
+            rejectedMatDisposed += 1;
+            origMatDispose();
+          };
+          g.add(new Mesh(geo, mat));
+          return { scene: g };
+        },
+        alignment: {
+          ...AC_LIVING_ALIGNMENT_SPEC,
+          contractBounds: {
+            ...AC_LIVING_ALIGNMENT_SPEC.contractBounds!,
+            maxZ: 5.25, // Intentionally too tight for 0.475m deep AC
+          },
+        },
+      });
+      assert.equal(overflowRes.status, 'error');
+      assert.equal(overflowRes.reason, 'bounds_overflow');
+      assert.equal(rejectedGeoDisposed, 1, 'overflow-rejected geometry must be disposed strictly once');
+      assert.equal(rejectedMatDisposed, 1, 'overflow-rejected material must be disposed strictly once');
+    },
+  );
+
+  await runAsyncTest(
+    'M6A1A-02',
+    'M6-A1a: ac_living async upgrade keeps t=0 placeholder, preserves LED/airflow/hitbox & ac_bedroom, and falls back on network/HTTP/parse errors',
+    async () => {
+      const glbBuffer = readRealAcGlbArrayBuffer();
+      const stateEvents: AcExternalAssetState[] = [];
+      let releaseFetch!: () => void;
+      const fetchGate = new Promise<void>((r) => {
+        releaseFetch = r;
+      });
+      let loadDone!: () => void;
+      const loadFinished = new Promise<void>((r) => {
+        loadDone = r;
+      });
+
+      const rig = buildProceduralDevices({
+        loadAcLivingAsset: async (url, opts) => {
+          await fetchGate;
+          return loadGlbAssetWithAbort(url, {
+            ...opts,
+            fetchImpl: makeBinaryFetchImpl(glbBuffer),
+          });
+        },
+        onAcLivingAssetStateChange: (st) => {
+          stateEvents.push(st);
+          loadDone();
+        },
+      });
+
+      // t=0: procedural placeholder visible while GLB is loading; ac_bedroom untouched
+      const placeholder = rig.root.getObjectByName('device_ac_living') as Mesh;
+      assert.ok(placeholder, 'procedural ac_living placeholder must exist');
+      assert.equal(placeholder.visible, true, 'placeholder must be visible at t=0 while loading');
+      assert.equal(rig.getVisualTelemetry().acs.ac_living.assetState, 'loading');
+      assert.equal(rig.getVisualTelemetry().acs.ac_bedroom.assetState, 'procedural');
+      assert.equal(rig.root.getObjectByName('device_ac_living_glb'), undefined);
+
+      // Immutable hitbox check before & after GLB swap
+      const hitbox = rig.root.getObjectByName('hitbox_ac_living') as Mesh;
+      assert.ok(hitbox, 'hitbox_ac_living must remain intact');
+      const hitboxPosBefore = hitbox.position.clone();
+
+      // Release async GLB fetch
+      releaseFetch();
+      await loadFinished;
+
+      assert.deepEqual(stateEvents, ['glb_loaded']);
+      assert.equal(rig.getVisualTelemetry().acs.ac_living.assetState, 'glb_loaded');
+      assert.equal(rig.getVisualTelemetry().acs.ac_bedroom.assetState, 'procedural');
+      assert.equal(placeholder.visible, false, 'procedural placeholder must hide once GLB is mounted');
+      const mountedGlb = rig.root.getObjectByName('device_ac_living_glb');
+      assert.ok(mountedGlb, 'device_ac_living_glb must be mounted in rig.root');
+      assert.deepEqual(hitbox.position.toArray(), hitboxPosBefore.toArray(), 'hitbox position must remain immutable');
+
+      // LED must sit strictly in front of the GLB OLED display disc (never buried inside chassis)
+      mountedGlb.updateMatrixWorld(true);
+      const displayDisc = mountedGlb.getObjectByName('ac_oled_display_disc');
+      assert.ok(displayDisc, 'ac_oled_display_disc must exist in loaded GLB');
+      const discBox = new Box3().setFromObject(displayDisc);
+      const ledMesh = rig.root.getObjectByName('led_ac_living') as Mesh;
+      assert.ok(ledMesh.position.z > discBox.max.z, 'LED must sit strictly in front of OLED glass face');
+
+      // Mode sync: cool / heat / eco / fan / off must update LED, airflow, and GLB chassis emissive
+      const baseState = createInitialState();
+      const shellMesh = mountedGlb.getObjectByName('ac_chassis_shell') as Mesh;
+      const shellMat = shellMesh.material as MeshStandardMaterial;
+      const cases: Array<{
+        on: boolean;
+        mode: 'cool' | 'heat' | 'eco' | 'fan';
+        expectedHex: string;
+      }> = [
+        { on: true, mode: 'cool', expectedHex: '#0ea5e9' },
+        { on: true, mode: 'heat', expectedHex: '#f59e0b' },
+        { on: true, mode: 'eco', expectedHex: '#22c55e' },
+        { on: true, mode: 'fan', expectedHex: '#22c3c9' },
+        { on: false, mode: 'cool', expectedHex: '#94a3b8' },
+      ];
+      for (const tc of cases) {
+        const nextDevices = {
+          ...baseState.home.devices,
+          ac_living: {
+            ...(baseState.home.devices.ac_living as Extract<SmartDevice, { kind: 'ac' }>),
+            on: tc.on,
+            mode: tc.mode,
+          },
+        };
+        rig.syncDevices(nextDevices, true, 'ac_living', null);
+        const tel = rig.getVisualTelemetry().acs.ac_living;
+        assert.equal(tel.ledColorHex, tc.expectedHex, `mode=${tc.mode} on=${tc.on} LED mismatch`);
+        assert.equal(tel.airflowVisible, tc.on, `mode=${tc.mode} on=${tc.on} airflow visibility mismatch`);
+        assert.equal(
+          shellMat.emissiveIntensity > 0,
+          tc.on,
+          `mode=${tc.mode} on=${tc.on} chassis emissive mismatch`,
+        );
+      }
+      rig.disposeResources();
+
+      // Error fallback tests: network error, HTTP 404, corrupt GLB parse error
+      const errorScenarios: Array<{ name: string; fetchImpl: FetchLike }> = [
+        {
+          name: 'network_error',
+          fetchImpl: async () => {
+            throw new TypeError('Offline network failure');
+          },
+        },
+        {
+          name: 'http_404',
+          fetchImpl: async () => ({
+            ok: false,
+            status: 404,
+            arrayBuffer: async () => new ArrayBuffer(0),
+          }),
+        },
+        {
+          name: 'corrupt_glb_parse_error',
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            arrayBuffer: async () => new Uint8Array([0x00, 0x01, 0x02, 0x03]).buffer,
+          }),
+        },
+      ];
+
+      for (const scenario of errorScenarios) {
+        let settled!: (st: AcExternalAssetState) => void;
+        const donePromise = new Promise<AcExternalAssetState>((r) => {
+          settled = r;
+        });
+        const errRig = buildProceduralDevices({
+          loadAcLivingAsset: (url, opts) =>
+            loadGlbAssetWithAbort(url, {
+              ...opts,
+              fetchImpl: scenario.fetchImpl,
+            }),
+          onAcLivingAssetStateChange: (st) => settled(st),
+        });
+        const finalState = await donePromise;
+        assert.equal(finalState, 'fallback_error', `${scenario.name} must fall back safely`);
+        const errPlaceholder = errRig.root.getObjectByName('device_ac_living') as Mesh;
+        assert.equal(errPlaceholder.visible, true, `${scenario.name} must keep procedural AC visible`);
+        assert.equal(errRig.root.getObjectByName('device_ac_living_glb'), undefined);
+        errRig.disposeResources();
+      }
+    },
+  );
+
+  await runAsyncTest(
+    'M6A1A-03',
+    'M6-A1a: GPU resource lifecycle covers in-flight abort + late-arrival dispose, post-load & repeat single-dispose, and shared-resource protection',
+    async () => {
+      const glbBuffer = readRealAcGlbArrayBuffer();
+
+      // Case A1: Host disposes while parseGlbAsync is still running -> signal aborts & late parsed GLB is disposed strictly once, never mounted
+      let capturedSignal: AbortSignal | undefined;
+      let resolveLateParse!: (scene: Group) => void;
+      const lateParsePromise = new Promise<{ scene: Group }>((r) => {
+        resolveLateParse = (scene) => r({ scene });
+      });
+
+      const lateGeo = new BoxGeometry(0.9, 0.3, 0.2);
+      const lateTex = new Texture();
+      const lateMat = new MeshStandardMaterial({ color: 0xffffff, map: lateTex });
+      let lateGeoDisposed = 0;
+      let lateMatDisposed = 0;
+      let lateTexDisposed = 0;
+      const origLateGeo = lateGeo.dispose.bind(lateGeo);
+      const origLateMat = lateMat.dispose.bind(lateMat);
+      const origLateTex = lateTex.dispose.bind(lateTex);
+      lateGeo.dispose = () => {
+        lateGeoDisposed += 1;
+        origLateGeo();
+      };
+      lateMat.dispose = () => {
+        lateMatDisposed += 1;
+        origLateMat();
+      };
+      lateTex.dispose = () => {
+        lateTexDisposed += 1;
+        origLateTex();
+      };
+
+      const lateScene = new Group();
+      // Share lateGeo & lateMat across 2 meshes to verify single-dispose on shared resources
+      lateScene.add(new Mesh(lateGeo, lateMat));
+      lateScene.add(new Mesh(lateGeo, lateMat));
+
+      let lateLoaderDone!: () => void;
+      const lateLoaderSettled = new Promise<void>((r) => {
+        lateLoaderDone = r;
+      });
+      const lateStateEvents: AcExternalAssetState[] = [];
+
+      const abortedRig = buildProceduralDevices({
+        loadAcLivingAsset: async (url, opts) => {
+          capturedSignal = opts.signal;
+          const res = await loadGlbAssetWithAbort(url, {
+            ...opts,
+            fetchImpl: makeBinaryFetchImpl(glbBuffer),
+            parseGlbAsync: () => lateParsePromise,
+          });
+          lateLoaderDone();
+          return res;
+        },
+        onAcLivingAssetStateChange: (st) => lateStateEvents.push(st),
+      });
+
+      // Let fetch resolve so execution is suspended inside parseGlbAsync
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.ok(capturedSignal, 'AbortSignal must be passed to async GLB loader');
+      assert.equal(capturedSignal.aborted, false);
+
+      // Host disposes BEFORE parse finishes
+      abortedRig.disposeResources();
+      assert.equal(capturedSignal.aborted, true, 'disposeResources must abort in-flight GLB request');
+
+      // Now parse finishes late
+      resolveLateParse(lateScene);
+      await lateLoaderSettled;
+      await Promise.resolve();
+
+      assert.equal(abortedRig.root.getObjectByName('device_ac_living_glb'), undefined, 'late GLB must NEVER mount after host dispose');
+      assert.equal(lateStateEvents.length, 0, 'aborted host must not emit post-dispose state transitions');
+      assert.equal(lateGeoDisposed, 1, 'late shared geometry must be disposed strictly once');
+      assert.equal(lateMatDisposed, 1, 'late shared material must be disposed strictly once');
+      assert.equal(lateTexDisposed, 1, 'late texture must be disposed strictly once');
+
+      // Case A2: Custom loader resolves `{ status: 'loaded', handle }` AFTER host dispose -> devicesBuilder guard disposes handle immediately without mounting
+      let resolveCustomLate!: (handle: ReturnType<typeof createOwnedGlbAssetHandle>) => void;
+      const customLatePromise = new Promise<ReturnType<typeof createOwnedGlbAssetHandle>>((r) => {
+        resolveCustomLate = r;
+      });
+      const customLateRig = buildProceduralDevices({
+        loadAcLivingAsset: async () => {
+          const handle = await customLatePromise;
+          return { status: 'loaded', handle, normalization: null };
+        },
+      });
+      customLateRig.disposeResources();
+      const customGroup = new Group();
+      const cGeo = new BoxGeometry(0.5, 0.2, 0.2);
+      const cMat = new MeshStandardMaterial({ color: 0xdddddd });
+      let cGeoCount = 0;
+      let cMatCount = 0;
+      const origCGeo = cGeo.dispose.bind(cGeo);
+      const origCMat = cMat.dispose.bind(cMat);
+      cGeo.dispose = () => {
+        cGeoCount += 1;
+        origCGeo();
+      };
+      cMat.dispose = () => {
+        cMatCount += 1;
+        origCMat();
+      };
+      customGroup.add(new Mesh(cGeo, cMat));
+      const lateHandle = createOwnedGlbAssetHandle(customGroup);
+      resolveCustomLate(lateHandle);
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(lateHandle.isDisposed(), true, 'late-arriving handle must be disposed immediately by devicesBuilder guard');
+      assert.equal(cGeoCount, 1);
+      assert.equal(cMatCount, 1);
+      assert.equal(customLateRig.root.getObjectByName('device_ac_living_glb'), undefined);
+
+      // Case B: Post-load dispose + Engine-style shared `seen` Sets + repeat dispose on REAL ac_wall_unit.glb
+      let mountedResolve!: () => void;
+      const mountedDone = new Promise<void>((r) => {
+        mountedResolve = r;
+      });
+      const liveRig = buildProceduralDevices({
+        loadAcLivingAsset: (url, opts) =>
+          loadGlbAssetWithAbort(url, {
+            ...opts,
+            fetchImpl: makeBinaryFetchImpl(glbBuffer),
+          }),
+        onAcLivingAssetStateChange: (st) => {
+          if (st === 'glb_loaded') mountedResolve();
+        },
+      });
+      await mountedDone;
+
+      const mountedGlb = liveRig.root.getObjectByName('device_ac_living_glb');
+      assert.ok(mountedGlb);
+      const glbResources = collectAssetResources(mountedGlb);
+      assert.equal(glbResources.geometries.size, 9, 'real ac_wall_unit.glb has 9 unique geometries (shared intake slats)');
+      assert.equal(glbResources.materials.size, 5, 'real ac_wall_unit.glb has 5 unique shared PBR materials');
+
+      const geoCounts = new Map<BufferGeometry, number>();
+      for (const geo of glbResources.geometries) {
+        geoCounts.set(geo, 0);
+        const orig = geo.dispose.bind(geo);
+        geo.dispose = () => {
+          geoCounts.set(geo, (geoCounts.get(geo) ?? 0) + 1);
+          orig();
+        };
+      }
+      const matCounts = new Map<Material, number>();
+      for (const mat of glbResources.materials) {
+        matCounts.set(mat, 0);
+        const orig = mat.dispose.bind(mat);
+        mat.dispose = () => {
+          matCounts.set(mat, (matCounts.get(mat) ?? 0) + 1);
+          orig();
+        };
+      }
+
+      // Mirror exact DormScene3DEngine.dispose() call sequence + repeat dispose
+      const seen = createEmptyAssetDisposalSets();
+      disposeObjectTree(
+        liveRig.root,
+        seen.geometries,
+        seen.materials,
+        seen.textures,
+        seen.lights,
+        seen.instancedMeshes,
+      );
+      liveRig.disposeResources(
+        seen.geometries,
+        seen.materials,
+        seen.textures,
+        seen.lights,
+        seen.instancedMeshes,
+      );
+      liveRig.disposeResources(); // Repeat dispose must be a strict no-op
+
+      for (const [, count] of geoCounts) {
+        assert.equal(count, 1, 'every unique GLB geometry must be disposed strictly once (no leak, no double-dispose)');
+      }
+      for (const [, count] of matCounts) {
+        assert.equal(count, 1, 'every unique GLB material must be disposed strictly once (no leak, no double-dispose)');
+      }
+
+      // Case C: Shared-resource protection (externally shared geometry/material/texture must NEVER be mis-disposed)
+      const ownedGeo = new BoxGeometry(1, 1, 1);
+      const sharedGeo = new BoxGeometry(0.5, 0.5, 0.5);
+      const ownedTex = new Texture();
+      const sharedTex = new Texture();
+      const ownedMat = new MeshStandardMaterial({ color: 0xffffff, map: ownedTex });
+      const sharedMat = new MeshStandardMaterial({ color: 0x0ea5e9, map: sharedTex });
+
+      const counts = {
+        ownedGeo: 0,
+        sharedGeo: 0,
+        ownedMat: 0,
+        sharedMat: 0,
+        ownedTex: 0,
+        sharedTex: 0,
+      };
+      const spy = <T extends { dispose: () => void }>(
+        res: T,
+        key: keyof typeof counts,
+      ) => {
+        const orig = res.dispose.bind(res);
+        res.dispose = () => {
+          counts[key] += 1;
+          orig();
+        };
+      };
+      spy(ownedGeo, 'ownedGeo');
+      spy(sharedGeo, 'sharedGeo');
+      spy(ownedMat, 'ownedMat');
+      spy(sharedMat, 'sharedMat');
+      spy(ownedTex, 'ownedTex');
+      spy(sharedTex, 'sharedTex');
+
+      const mixedGroup = new Group();
+      mixedGroup.add(new Mesh(ownedGeo, ownedMat));
+      mixedGroup.add(new Mesh(sharedGeo, sharedMat));
+
+      const protectedHandle = createOwnedGlbAssetHandle(mixedGroup, {
+        geometries: new Set([sharedGeo]),
+        materials: new Set([sharedMat]),
+        textures: new Set([sharedTex]),
+      });
+      protectedHandle.dispose();
+      protectedHandle.dispose(); // Repeat dispose idempotent
+
+      assert.equal(counts.ownedGeo, 1, 'exclusively owned geometry must be disposed once');
+      assert.equal(counts.ownedMat, 1, 'exclusively owned material must be disposed once');
+      assert.equal(counts.ownedTex, 1, 'exclusively owned texture must be disposed once');
+      assert.equal(counts.sharedGeo, 0, 'externally shared geometry must NEVER be disposed');
+      assert.equal(counts.sharedMat, 0, 'externally shared material must NEVER be disposed');
+      assert.equal(counts.sharedTex, 0, 'externally shared texture must NEVER be disposed');
+
+      // Also verify runtime `protectedResources` parameter at dispose() time protects a shared texture attached to an owned material
+      const runtimeOwnedGeo = new BoxGeometry(0.4, 0.4, 0.4);
+      const runtimeSharedTex = new Texture();
+      const runtimeOwnedMat = new MeshStandardMaterial({ map: runtimeSharedTex });
+      let rtGeoCount = 0;
+      let rtMatCount = 0;
+      let rtSharedTexCount = 0;
+      const origRtGeo = runtimeOwnedGeo.dispose.bind(runtimeOwnedGeo);
+      const origRtMat = runtimeOwnedMat.dispose.bind(runtimeOwnedMat);
+      const origRtTex = runtimeSharedTex.dispose.bind(runtimeSharedTex);
+      runtimeOwnedGeo.dispose = () => {
+        rtGeoCount += 1;
+        origRtGeo();
+      };
+      runtimeOwnedMat.dispose = () => {
+        rtMatCount += 1;
+        origRtMat();
+      };
+      runtimeSharedTex.dispose = () => {
+        rtSharedTexCount += 1;
+        origRtTex();
+      };
+      const rtGroup = new Group();
+      rtGroup.add(new Mesh(runtimeOwnedGeo, runtimeOwnedMat));
+      const rtHandle = createOwnedGlbAssetHandle(rtGroup);
+      rtHandle.dispose(undefined, { textures: new Set([runtimeSharedTex]) });
+      assert.equal(rtGeoCount, 1);
+      assert.equal(rtMatCount, 1);
+      assert.equal(rtSharedTexCount, 0, 'runtime-protected shared texture must NEVER be disposed');
+
+      // Clean up test-owned shared fixtures directly
+      sharedGeo.dispose();
+      sharedMat.dispose();
+      sharedTex.dispose();
+      runtimeSharedTex.dispose();
+    },
+  );
+}
+
+// =========================================================================
 // Report Summary
 // =========================================================================
 
-const passedCount = records.filter((r) => r.passed).length;
-const failed = records.filter((r) => !r.passed);
+void runM6A1aAsyncTests().then(() => {
+  const passedCount = records.filter((r) => r.passed).length;
+  const failed = records.filter((r) => !r.passed);
 
-console.log(
-  JSON.stringify(
-    {
-      ranAt: new Date().toISOString(),
-      total: records.length,
-      passed: passedCount,
-      failed: failed.length,
-      results: records,
-    },
-    null,
-    2,
-  ),
-);
+  console.log(
+    JSON.stringify(
+      {
+        ranAt: new Date().toISOString(),
+        total: records.length,
+        passed: passedCount,
+        failed: failed.length,
+        results: records,
+      },
+      null,
+      2,
+    ),
+  );
 
-if (failed.length > 0) {
-  process.exit(1);
-}
+  if (failed.length > 0) {
+    process.exit(1);
+  }
+});

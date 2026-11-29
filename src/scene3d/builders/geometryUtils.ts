@@ -41,6 +41,9 @@ export function disposeGeometryOnce(
   if (!geo || typeof geo.dispose !== 'function') {
     return false;
   }
+  if (seenGeometries?.has(geo)) {
+    return false;
+  }
   seenGeometries?.add(geo);
   if (disposedResources.has(geo)) {
     return false;
@@ -55,6 +58,9 @@ export function disposeTextureOnce(
   seenTextures?: Set<Texture>,
 ): boolean {
   if (!tex) {
+    return false;
+  }
+  if (seenTextures?.has(tex)) {
     return false;
   }
   seenTextures?.add(tex);

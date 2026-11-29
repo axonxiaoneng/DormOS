@@ -321,7 +321,18 @@ export class DormScene3DEngine {
       this.scene.add(this.apartmentRig.root);
       this.devicesRig = this.initOverrides?.buildDevices
         ? this.initOverrides.buildDevices()
-        : buildProceduralDevices();
+        : buildProceduralDevices({
+            onAcLivingAssetStateChange: () => {
+              if (!this.disposed && this.canvas && this.devicesRig) {
+                this.canvas.dataset.deviceVisuals = JSON.stringify(
+                  this.devicesRig.getVisualTelemetry(),
+                );
+              }
+              if (!this.disposed && this.shouldRunLoop()) {
+                this.renderSingleFrame(0);
+              }
+            },
+          });
       this.scene.add(this.devicesRig.root);
       this.entitiesRig = this.initOverrides?.buildEntities
         ? this.initOverrides.buildEntities()
