@@ -5829,7 +5829,7 @@ runTest('ADV-T04', 'Batch 1 (ADV-04 & RISK-02): Input interrupt recovery (blur/v
   }
 });
 
-runTest('ADV-R03', 'Batch 1 (RISK-03): Partial initialization failure rollback disposes 100% of allocated geometries/materials/textures/lights/InstancedMesh strictly once', () => {
+runTest('ADV-R03', 'Batch 1 (RISK-03): Builder & mergeColoredGeometries mid-throw rollback disposes 100% of allocated geometries/materials/textures/lights/InstancedMesh strictly once', () => {
   // 1. mergeColoredGeometries mid-loop throw disposes ALL source geometries strictly once
   const g1 = new BoxGeometry(1, 1, 1);
   const g2 = new BoxGeometry(1, 1, 1);
@@ -6051,12 +6051,51 @@ runTest('ADV-T03', 'Batch 2 (ADV-03): FollowHuman zoom/pan/profile_clamp preserv
   assert.equal(engineShell.targetYawOffsetDeg, 16);
   assert.equal(engineShell.targetPitchOffsetDeg, 7);
 
-  // Profile change (pc -> pad) marks transitionKind='profile_clamp' and preserves micro-rotation
-  const resized = applyProfileChangeToSession(zoomed, padProfile, s.human, true);
+  // QA-05: Real manual pan in FollowHuman marks transitionKind='pan' and preserves micro-rotation
+  const panned = applyManualPanToSession(
+    zoomed,
+    {
+      x: zoomed.cameraState.viewBox.x + 18,
+      y: zoomed.cameraState.viewBox.y + 12,
+      w: zoomed.cameraState.viewBox.w,
+      h: zoomed.cameraState.viewBox.h,
+    },
+    zoomed.cameraState.zoom,
+    s.human,
+    s.car,
+    pcProfile,
+  );
+  assert.equal(panned.cameraState.transitionKind, 'pan');
+  assert.equal(
+    shouldRecenterMicroRotationForCameraTransition(panned.cameraState, true, false),
+    null,
+    'FollowHuman manual pan must NOT recenter micro-rotation',
+  );
+  syncFn.call(engineShell, panned.cameraState);
+  assert.deepEqual(recenterLog, []);
+  assert.equal(engineShell.targetYawOffsetDeg, 16);
+  assert.equal(engineShell.targetPitchOffsetDeg, 7);
+
+  // Profile change that actually clamps zoom (mobile 2.4x -> pc 2.2x) emits transitionKind='profile_clamp' and preserves micro-rotation
+  const mobileProfileForClamp: DeviceZoomProfile = {
+    ...padProfile,
+    deviceProfile: 'mobile',
+    interactionMode: 'touch',
+    maxZoom: 2.4,
+  };
+  const zoomedOnMobile = applyLinearZoomToSession(panned, 2.4, s.human, s.car, mobileProfileForClamp, {
+    immediate: true,
+  });
+  const resized = applyProfileChangeToSession(zoomedOnMobile, pcProfile, s.human, true);
+  assert.equal(resized.cameraState.transitionKind, 'profile_clamp');
   assert.equal(
     shouldRecenterMicroRotationForCameraTransition(resized.cameraState, true, false),
     null,
   );
+  syncFn.call(engineShell, resized.cameraState);
+  assert.deepEqual(recenterLog, []);
+  assert.equal(engineShell.targetYawOffsetDeg, 16);
+  assert.equal(engineShell.targetPitchOffsetDeg, 7);
 
   // Explicit HUD Overview MUST recenter micro-rotation
   const overview = applyResetOverviewToSession(zoomed, pcProfile);
@@ -6094,7 +6133,7 @@ runTest('ADV-T03', 'Batch 2 (ADV-03): FollowHuman zoom/pan/profile_clamp preserv
   );
 });
 
-runTest('ADV-T05', 'Batch 2 (ADV-05): Monotonic reset transitionId & off-Home profile clamp always advance transitionId for 2D SVG sync', () => {
+runTest('ADV-T05', 'Batch 2 (ADV-05 & QA-05): Monotonic reset transitionId, off-Home profile clamp, & 2D renderedCam target convergence', () => {
   const s = createInitialState();
   const mobileProfile: DeviceZoomProfile = {
     deviceProfile: 'mobile',
@@ -6160,53 +6199,178 @@ runTest('ADV-T05', 'Batch 2 (ADV-05): Monotonic reset transitionId & off-Home pr
   // 3. Repeated resets stay strictly monotonic
   const resetSession2 = applyResetCameraSession(resetSession, s.human, s.car, pcProfile);
   assert.ok(resetSession2.cameraState.transitionId > resetSession.cameraState.transitionId);
+
+  // 4. QA-05: Verify 2D renderedCam actually converges to target camera state across clamp, reset, idle drift, & animation
+  let renderedCam = {
+    x: session.cameraState.viewBox.x,
+    y: session.cameraState.viewBox.y,
+    w: session.cameraState.viewBox.w,
+    h: session.cameraState.viewBox.h,
+    zoom: session.cameraState.zoom,
+  };
+  let lastTid = session.cameraState.transitionId;
+
+  // 4a. Off-Home clamp (mobile 2.4x -> pc 2.2x) snaps renderedCam immediately to target
+  const clampSync = resolveIsoSvgCameraSync({
+    currentCam: renderedCam,
+    cameraState: clampedOffHome.cameraState,
+    lastTransitionId: lastTid,
+    isIdle: true,
+    reducedMotion: false,
+  });
+  assert.equal(clampSync.kind, 'snap');
+  renderedCam = clampSync.nextCam;
+  lastTid = clampSync.nextTransitionId;
+  assert.equal(renderedCam.zoom, clampedOffHome.cameraState.zoom);
+  assert.ok(Math.abs(renderedCam.x - clampedOffHome.cameraState.viewBox.x) < 1e-6);
+  assert.ok(Math.abs(renderedCam.y - clampedOffHome.cameraState.viewBox.y) < 1e-6);
+
+  // 4b. Global reset converges renderedCam to FollowHuman target
+  const resetSync = resolveIsoSvgCameraSync({
+    currentCam: renderedCam,
+    cameraState: resetSession.cameraState,
+    lastTransitionId: lastTid,
+    isIdle: true,
+    reducedMotion: false,
+  });
+  assert.equal(resetSync.kind, 'snap');
+  renderedCam = resetSync.nextCam;
+  lastTid = resetSync.nextTransitionId;
+  assert.equal(renderedCam.zoom, pcProfile.followHumanZoom);
+  assert.ok(Math.abs(renderedCam.x - resetSession.cameraState.viewBox.x) < 1e-6);
+
+  // 4c. Same-transitionId idle drift safety net snaps when idle, ignores while actively interacting
+  const driftedCam = { ...renderedCam, x: renderedCam.x + 25, zoom: renderedCam.zoom + 0.2 };
+  const busyCheck = resolveIsoSvgCameraSync({
+    currentCam: driftedCam,
+    cameraState: resetSession.cameraState,
+    lastTransitionId: lastTid,
+    isIdle: false,
+    reducedMotion: false,
+  });
+  assert.equal(busyCheck.kind, 'noop');
+  const idleCheck = resolveIsoSvgCameraSync({
+    currentCam: driftedCam,
+    cameraState: resetSession.cameraState,
+    lastTransitionId: lastTid,
+    isIdle: true,
+    reducedMotion: false,
+  });
+  assert.equal(idleCheck.kind, 'snap');
+  assert.ok(Math.abs(idleCheck.nextCam.x - resetSession.cameraState.viewBox.x) < 1e-6);
+  assert.equal(idleCheck.nextCam.zoom, resetSession.cameraState.zoom);
+
+  // 4d. Animated FocusRoom transition converges renderedCam cleanly at eased t=1
+  const focused = applyFocusRoomToSession(resetSession, 'study', s.human, s.car, pcProfile);
+  const animPlan = resolveIsoSvgCameraSync({
+    currentCam: renderedCam,
+    cameraState: focused.cameraState,
+    lastTransitionId: lastTid,
+    isIdle: true,
+    reducedMotion: false,
+  });
+  assert.equal(animPlan.kind, 'animate');
+  const finalProgress = computeEaseOutTransitionProgress(
+    1000 + focused.cameraState.transitionDurationMs,
+    1000,
+    focused.cameraState.transitionDurationMs,
+  );
+  assert.equal(finalProgress.rawT, 1);
+  assert.equal(finalProgress.eased, 1);
+  const convergedCam = finalProgress.rawT >= 1 ? animPlan.nextCam : renderedCam;
+  assert.ok(Math.abs(convergedCam.x - focused.cameraState.viewBox.x) < 1e-6);
+  assert.ok(Math.abs(convergedCam.y - focused.cameraState.viewBox.y) < 1e-6);
+  assert.equal(convergedCam.zoom, focused.cameraState.zoom);
 });
 
-runTest('ADV-T06', 'Batch 2 (ADV-06): SET_WEATHER recalculates eco AC runningState & preserves device reference when unchanged', () => {
+runTest('ADV-T06', 'Batch 2 (ADV-06 & QA-06): SET_WEATHER recalculates eco AC runningState for living & bedroom while preserving cool/heat/fan/off & unchanged refs', () => {
   let s = createInitialState();
-  // Put ac_living in eco mode @ 24C (sunny=26C -> cooling) and ac_bedroom in cool mode @ 23C (off -> idle)
+  // Put both ac_living (24C) and ac_bedroom (23C) in eco mode under sunny (26C -> both cooling)
   s = dormOSReducer(s, {
     type: 'UPDATE_DEVICE',
     deviceId: 'ac_living',
     patch: { on: true, mode: 'eco', targetTemp: 24 },
   });
+  s = dormOSReducer(s, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'ac_bedroom',
+    patch: { on: true, mode: 'eco', targetTemp: 23 },
+  });
   assert.equal(s.home.devices.ac_living.kind, 'ac');
+  assert.equal(s.home.devices.ac_bedroom.kind, 'ac');
   assert.equal(s.home.devices.ac_living.runningState, 'cooling');
+  assert.equal(s.home.devices.ac_bedroom.runningState, 'cooling');
 
-  // Switch sunny (26C) -> cloudy (22C): 24 > 22 => heating
+  // Switch sunny (26C) -> cloudy (22C): both targetTemp > 22 => both heating
   s = dormOSReducer(s, { type: 'SET_WEATHER', weather: 'cloudy' });
   assert.equal(s.environment.outdoorTemp, 22);
   assert.equal(s.home.devices.ac_living.kind, 'ac');
+  assert.equal(s.home.devices.ac_bedroom.kind, 'ac');
   assert.equal(s.home.devices.ac_living.runningState, 'heating');
+  assert.equal(s.home.devices.ac_bedroom.runningState, 'heating');
 
-  // Switch cloudy (22C) -> rainy (19C): still heating, exact devices ref preserved (AUD-011)
+  // Switch cloudy (22C) -> rainy (19C): still heating for both, exact devices ref preserved (AUD-011)
   const devicesBeforeRain = s.home.devices;
   s = dormOSReducer(s, { type: 'SET_WEATHER', weather: 'rainy' });
   assert.equal(s.environment.outdoorTemp, 19);
   assert.equal(s.home.devices.ac_living.kind, 'ac');
+  assert.equal(s.home.devices.ac_bedroom.kind, 'ac');
   assert.equal(s.home.devices.ac_living.runningState, 'heating');
+  assert.equal(s.home.devices.ac_bedroom.runningState, 'heating');
   assert.equal(
     s.home.devices,
     devicesBeforeRain,
     'reconcileAcRunningStates must keep identical devices reference when runningState does not change',
   );
 
-  // Switch rainy (19C) -> sunny (26C): 24 <= 26 => cooling
+  // Switch rainy (19C) -> sunny (26C): both targetTemp <= 26 => both cooling
   s = dormOSReducer(s, { type: 'SET_WEATHER', weather: 'sunny' });
   assert.equal(s.home.devices.ac_living.kind, 'ac');
+  assert.equal(s.home.devices.ac_bedroom.kind, 'ac');
   assert.equal(s.home.devices.ac_living.runningState, 'cooling');
+  assert.equal(s.home.devices.ac_bedroom.runningState, 'cooling');
 
-  // Explicit cool/heat/fan/off modes must not be altered by outdoorTemp
-  s = dormOSReducer(s, {
-    type: 'UPDATE_DEVICE',
-    deviceId: 'ac_living',
-    patch: { on: true, mode: 'cool', targetTemp: 24 },
-  });
-  const unchangedRef = reconcileAcRunningStates(s.home.devices, 19);
-  assert.equal(unchangedRef, s.home.devices);
+  // Explicit cool, heat, fan, and off modes on BOTH ac_living and ac_bedroom must not be altered by outdoorTemp
+  const explicitModes: Array<{
+    patch: { on: boolean; mode: 'cool' | 'heat' | 'fan'; targetTemp: number };
+    expectedState: 'cooling' | 'heating' | 'idle';
+  }> = [
+    { patch: { on: true, mode: 'cool', targetTemp: 24 }, expectedState: 'cooling' },
+    { patch: { on: true, mode: 'heat', targetTemp: 24 }, expectedState: 'heating' },
+    { patch: { on: true, mode: 'fan', targetTemp: 24 }, expectedState: 'idle' },
+    { patch: { on: false, mode: 'cool', targetTemp: 24 }, expectedState: 'idle' },
+  ];
+
+  for (const { patch, expectedState } of explicitModes) {
+    let cur = dormOSReducer(s, {
+      type: 'UPDATE_DEVICE',
+      deviceId: 'ac_living',
+      patch,
+    });
+    cur = dormOSReducer(cur, {
+      type: 'UPDATE_DEVICE',
+      deviceId: 'ac_bedroom',
+      patch,
+    });
+    assert.equal(cur.home.devices.ac_living.kind, 'ac');
+    assert.equal(cur.home.devices.ac_bedroom.kind, 'ac');
+    assert.equal(cur.home.devices.ac_living.runningState, expectedState);
+    assert.equal(cur.home.devices.ac_bedroom.runningState, expectedState);
+
+    const devicesRef = cur.home.devices;
+    const afterRain = dormOSReducer(cur, { type: 'SET_WEATHER', weather: 'rainy' });
+    assert.equal(afterRain.home.devices, devicesRef, `mode=${patch.on ? patch.mode : 'off'} must preserve devices ref on rainy`);
+    assert.equal(afterRain.home.devices.ac_living.kind, 'ac');
+    assert.equal(afterRain.home.devices.ac_bedroom.kind, 'ac');
+    assert.equal(afterRain.home.devices.ac_living.runningState, expectedState);
+    assert.equal(afterRain.home.devices.ac_bedroom.runningState, expectedState);
+
+    const directCheck = reconcileAcRunningStates(devicesRef, 19);
+    assert.equal(directCheck, devicesRef);
+  }
 });
 
-runTest('ADV-T07', 'Batch 2 (ADV-07): 3-finger to 2-finger release re-anchors pinch/twist/pan cleanly without jump', () => {
+runTest('ADV-T07', 'Batch 2 (ADV-07 & QA-05): 3-finger to 2-finger release re-anchors 3D pinch/twist/pan & 2D SVG pinch cleanly without jump', () => {
   const prevWindow = (globalThis as { window?: unknown }).window;
   (globalThis as { window?: unknown }).window = {
     addEventListener() {},
@@ -6303,7 +6467,143 @@ runTest('ADV-T07', 'Batch 2 (ADV-07): 3-finger to 2-finger release re-anchors pi
       changedTouches: [mkTouch(0, 100, 100), mkTouch(2, 430, 100)],
       preventDefault() {},
     });
+
+    // QA-05: 3->2 release followed by genuine PAD twist (micro-rotation at constant distance)
+    const zoomCountBeforeTwist = zoomUpdates.length;
+    const rotCountBeforeTwist = rotUpdates.length;
+    emit('touchstart', {
+      type: 'touchstart',
+      touches: [mkTouch(10, 200, 300), mkTouch(11, 260, 300), mkTouch(12, 400, 300)],
+      changedTouches: [mkTouch(12, 400, 300)],
+      preventDefault() {},
+    });
+    // Lift middle finger 11 -> remaining t10(200,300), t12(400,300), center=(300,300), radius=100
+    emit('touchend', {
+      type: 'touchend',
+      touches: [mkTouch(10, 200, 300), mkTouch(12, 400, 300)],
+      changedTouches: [mkTouch(11, 260, 300)],
+      preventDefault() {},
+    });
+    // Rotate remaining two fingers by ~20 deg around center (300,300) at constant distance=200
+    const rad = (20 * Math.PI) / 180;
+    const dxTwist = Math.cos(rad) * 100;
+    const dyTwist = Math.sin(rad) * 100;
+    emit('touchmove', {
+      type: 'touchmove',
+      touches: [
+        mkTouch(10, 300 - dxTwist, 300 - dyTwist),
+        mkTouch(12, 300 + dxTwist, 300 + dyTwist),
+      ],
+      changedTouches: [mkTouch(12, 300 + dxTwist, 300 + dyTwist)],
+      preventDefault() {},
+    });
+    assert.ok(rotUpdates.length > rotCountBeforeTwist, '3->2 re-anchor must allow genuine PAD twist');
+    assert.equal(zoomUpdates.length, zoomCountBeforeTwist, 'Pure twist after 3->2 must not jump zoom');
+    emit('touchend', {
+      type: 'touchend',
+      touches: [],
+      changedTouches: [],
+      preventDefault() {},
+    });
+
+    // QA-05: 3->2 release followed by genuine PAD two-finger pan (constant distance & angle, midpoint shift)
+    const panCountBefore = panUpdates.length;
+    emit('touchstart', {
+      type: 'touchstart',
+      touches: [mkTouch(20, 200, 300), mkTouch(21, 240, 300), mkTouch(22, 400, 300)],
+      changedTouches: [mkTouch(22, 400, 300)],
+      preventDefault() {},
+    });
+    emit('touchend', {
+      type: 'touchend',
+      touches: [mkTouch(20, 200, 300), mkTouch(22, 400, 300)],
+      changedTouches: [mkTouch(21, 240, 300)],
+      preventDefault() {},
+    });
+    // Shift both remaining fingers together by (+40, +25) -> pure two-finger pan
+    emit('touchmove', {
+      type: 'touchmove',
+      touches: [mkTouch(20, 240, 325), mkTouch(22, 440, 325)],
+      changedTouches: [mkTouch(22, 440, 325)],
+      preventDefault() {},
+    });
+    assert.ok(panUpdates.length > panCountBefore, '3->2 re-anchor must allow genuine two-finger pan');
+    assert.ok(Math.abs(panUpdates[panUpdates.length - 1][0] - 40) < 1);
+    assert.ok(Math.abs(panUpdates[panUpdates.length - 1][1] - 25) < 1);
+    emit('touchend', {
+      type: 'touchend',
+      touches: [],
+      changedTouches: [],
+      preventDefault() {},
+    });
+
     ctrl.dispose();
+
+    // QA-05: 2D ApartmentIsoSvg 3-finger -> 2-finger release re-anchors pinch without jump
+    const svgListeners = new Map<string, Set<(ev: unknown) => void>>();
+    const mockSvg2d = {
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        if (!svgListeners.has(type)) svgListeners.set(type, new Set());
+        svgListeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        svgListeners.get(type)?.delete(fn);
+      },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 900, height: 600, right: 900, bottom: 600 };
+      },
+    } as unknown as SVGSVGElement;
+    const emitSvg = (type: string, ev: Record<string, unknown>) => {
+      for (const fn of svgListeners.get(type) ?? []) fn(ev);
+    };
+    let cam2d = {
+      x: BASE_VIEWBOX.x,
+      y: BASE_VIEWBOX.y,
+      w: BASE_VIEWBOX.w / 1.2,
+      h: BASE_VIEWBOX.h / 1.2,
+      zoom: 1.2,
+    };
+    const svgCtrl = attachIsoSvgInputListeners({
+      svg: mockSvg2d,
+      getRenderedCam: () => cam2d,
+      commitRenderedCam: (next) => {
+        cam2d = next;
+      },
+      getZoomEnabled: () => true,
+      getZoomBounds: () => ({ min: 1, max: 2.2 }),
+      cancelCameraAnimation: () => undefined,
+    });
+    emitSvg('touchstart', {
+      type: 'touchstart',
+      touches: [mkTouch(0, 100, 300), mkTouch(1, 200, 300), mkTouch(2, 400, 300)],
+      preventDefault() {},
+    });
+    emitSvg('touchend', {
+      type: 'touchend',
+      touches: [mkTouch(0, 100, 300), mkTouch(2, 400, 300)],
+      preventDefault() {},
+    });
+    // 2px jitter after 3->2 lift must NOT cause zoom jump (would jump ~3x without re-anchor!)
+    emitSvg('touchmove', {
+      type: 'touchmove',
+      touches: [mkTouch(0, 100, 300), mkTouch(2, 402, 300)],
+      preventDefault() {},
+    });
+    assert.ok(
+      Math.abs(cam2d.zoom - 1.2) < 0.02,
+      `2D 3->2 micro-move must not jump zoom, got ${cam2d.zoom}`,
+    );
+    // Subsequent genuine pinch (+60px -> 360/300 = 1.2x => zoom ~1.44) responds smoothly
+    emitSvg('touchmove', {
+      type: 'touchmove',
+      touches: [mkTouch(0, 100, 300), mkTouch(2, 460, 300)],
+      preventDefault() {},
+    });
+    assert.ok(
+      Math.abs(cam2d.zoom - 1.44) < 0.03,
+      `2D 3->2 genuine pinch must smoothly reach ~1.44, got ${cam2d.zoom}`,
+    );
+    svgCtrl.detach();
   } finally {
     if (prevWindow === undefined) {
       delete (globalThis as { window?: unknown }).window;
@@ -6532,7 +6832,7 @@ runTest('ADV-T10', 'Batch 3 (ADV-10 & RISK-04): Indoor driving/returning normali
   );
 });
 
-runTest('ADV-T11', 'Batch 3 (ADV-11): Study smart plug rests flush on desk bounds & camera easing clamps negative/non-finite rawT', () => {
+runTest('ADV-T11', 'Batch 3 (ADV-11 & QA-07): Study smart plug flush on desk with full 3D hitbox containment & camera easing clamps negative/non-finite rawT', () => {
   // 1. plug_study spatial placement & hitbox alignment on furniture_study_desk
   const desk = APARTMENT_FURNITURE_OBSTACLES.find((o) => o.id === 'furniture_study_desk');
   assert.ok(desk, 'furniture_study_desk obstacle must exist');
@@ -6566,7 +6866,31 @@ runTest('ADV-T11', 'Batch 3 (ADV-11): Study smart plug rests flush on desk bound
         plugHitbox.position.x - plug.position.x,
         plugHitbox.position.z - plug.position.z,
       ) < 0.05,
-      'plug_study hitbox must align with visual plug mesh',
+      'plug_study hitbox X/Z must align with visual plug mesh',
+    );
+
+    // QA-07: Verify hitbox Y alignment, 3D bounding volume, desk surface intersection, & full mesh containment
+    rig.root.updateMatrixWorld(true);
+    assert.ok(
+      Math.abs(plugHitbox.position.y - plug.position.y) < 0.05,
+      `plug_study hitbox Y=${plugHitbox.position.y} must align with visual plug Y=${plug.position.y}`,
+    );
+    const plugBodyBox = new Box3().setFromObject(plug);
+    const plugHitboxBox = new Box3().setFromObject(plugHitbox);
+    const hitboxSize = new Vector3();
+    plugHitboxBox.getSize(hitboxSize);
+    assert.ok(
+      hitboxSize.x >= 1.0 && hitboxSize.y >= 1.0 && hitboxSize.z >= 1.0,
+      `plug_study hitbox volume (${hitboxSize.x}x${hitboxSize.y}x${hitboxSize.z}) must meet minimum pickable 3D target size`,
+    );
+    assert.equal(
+      plugHitboxBox.containsBox(plugBodyBox),
+      true,
+      'plug_study 3D hitbox must strictly enclose visual plug mesh along X, Y, and Z',
+    );
+    assert.ok(
+      plugHitboxBox.min.y <= deskTopY && plugHitboxBox.max.y >= plugBodyBox.max.y,
+      `plug_study hitbox Y=[${plugHitboxBox.min.y}, ${plugHitboxBox.max.y}] must span desk top (${deskTopY}) through plug top (${plugBodyBox.max.y})`,
     );
   } finally {
     rig.disposeResources();
