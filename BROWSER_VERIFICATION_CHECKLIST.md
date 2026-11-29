@@ -97,18 +97,25 @@
 
 ---
 
-## 三、验收签核总表（Batch D 执行前基线状态）
+## 三、Batch D 实机验收签核总表（2026-11-29 PC 浏览器与 DevTools 实测回填）
 
-| 编号 | 关联项 | PC 桌面实测状态 | DevTools 视口模拟状态 | 物理手机 / PAD 真机状态 | 证据 / 备注 |
+> **PC 实测环境信息**：
+> - 操作系统：Windows 11（开发机）
+> - 浏览器引擎：Chrome `158.0.0.0` / WebGL 2.0（`ANGLE (NVIDIA GeForce RTX 5060 Laptop GPU Direct3D11)`，`DPR=1`）
+> - 预览地址：`http://127.0.0.1:4173/`（`vite preview` 生产构建）与 `http://127.0.0.1:5173/`（`vite dev` StrictMode）
+> - **控制台错误汇总**：全部 Pass 1 / Pass 2 / Pass 3 及 Chrome DevTools 实测过程均为 **`0` console errors / `0` page errors**
+> - **严正声明**：桌面 RTX 5060 GPU 与 DevTools 视口模拟**绝不代替物理中低端手机与物理 PAD 电容屏真机测试**；所有物理移动/PAD 项严格保留 `PENDING_DEVICE_VERIFICATION`。
+
+| 编号 | 关联项 | PC 桌面实测结果 | DevTools 视口模拟结果 | 物理手机 / PAD 真机状态 | 实测记录与证据 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **BV-01** | `ADV-01`, `QA-04` | `PENDING_BROWSER_VERIFICATION` | — | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 实测 |
-| **BV-02** | `ADV-02` | `PENDING_BROWSER_VERIFICATION` | — | `NOT_REQUIRED` | 待 Batch D 执行 PC 实测 |
-| **BV-03** | `ADV-03`, `QA-05` | `PENDING_BROWSER_VERIFICATION` | — | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 实测 |
-| **BV-04** | `ADV-04`, `RISK-02`, `QA-02` | `PENDING_BROWSER_VERIFICATION` | — | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 实测 |
-| **BV-05** | `ADV-05`, `QA-05` | `PENDING_BROWSER_VERIFICATION` | `PENDING_BROWSER_VERIFICATION` | `NOT_REQUIRED` | 待 Batch D 执行 PC/视口实测 |
-| **BV-06** | `ADV-07`, `QA-05` | `NOT_APPLICABLE` | `NOT_APPLICABLE` | `PENDING_DEVICE_VERIFICATION` | 需物理多指电容屏 |
-| **BV-07** | `ADV-09`, `QA-03` | `NOT_APPLICABLE` | `PENDING_BROWSER_VERIFICATION` | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 DevTools 视口实测 |
-| **BV-08** | `ADV-11`, `QA-07` | `PENDING_BROWSER_VERIFICATION` | — | `NOT_REQUIRED` | 待 Batch D 执行 PC 实测 |
-| **BV-09** | `RISK-06`, `ART-06` | `NOT_SUBSTITUTABLE` | `NOT_SUBSTITUTABLE` | `PENDING_DEVICE_VERIFICATION` | 严禁用桌面机替代移动 GPU |
-| **BV-10** | `RISK-07`, `RISK-08` | `PENDING_BROWSER_VERIFICATION` | — | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 实测 |
-| **BV-11** | `RISK-01`, `VQ-01`–`VQ-06` | `PENDING_BROWSER_VERIFICATION` | `PENDING_BROWSER_VERIFICATION` | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 渲染与窄屏 PAD 布局截图 |
+| **BV-01** | `ADV-01`, `QA-04` | **`PASS`** | — | `PENDING_DEVICE_VERIFICATION` | 人物由客厅往卧室行走中扫过 6 点 hover + 开关客厅灯（`drawCalls 58->57->58`），半途改派书房平滑沿门洞航点行走，0 穿模 0 报错 |
+| **BV-02** | `ADV-02` | **`PASS`** | — | `NOT_REQUIRED` | 上车→出发动画 `parked(8.1)->departing(-0.18)->away_hidden(-2.4, visible=false)` 期间切换客厅灯无首帧瞬隐；返程 `approaching(4.92->6.35)`→归家 `parked(8.1, locked=true, charging=true)` 衔接正常 |
+| **BV-03** | `ADV-03`, `QA-05` | **`PASS`** | — | `PENDING_DEVICE_VERIFICATION` | `FollowHuman` 右键微旋转 `yaw=-28.8°, pitch=0.0°` 后，滚轮缩放至 `1.71×` 与 HUD `+` 缩放至 `1.81×` 均保持 `yaw=-28.8°`；点击“总览”平滑回中 `yaw=0.0°` |
+| **BV-04** | `ADV-04`, `RISK-02`, `QA-02` | **`PASS`** | — | `PENDING_DEVICE_VERIFICATION` | 3D 拖拽中（`cursor: grabbing`）打开新标签触发真实窗口失焦 `blur`，切回后光标恢复 `grab`（未卡死），滚轮缩放 `1.29×->1.52×` 与 HUD `−` 正常 |
+| **BV-05** | `ADV-05`, `QA-05` | **`PASS`（PC 缩放/跨页/重置）** | **`PARTIAL`**（移动模拟下无双指捏合触发 `>2.2×`） | `PENDING_DEVICE_VERIFICATION`（真机 2D 捏合 `>2.2×`） | PC `1440×900` 2D `svg.iso-svg` 缩放上限 `2.20×` 正常；`390×844` 离页→`1440×900` 回 Home `viewBox` 对齐；全局“重置状态”重置回 `09:30 / 1.22×`；`2.4×->2.2×` 钳制与收敛另已由 `ADV-T05` 自动化覆盖 |
+| **BV-06** | `ADV-07`, `QA-05` | `NOT_APPLICABLE` | `NOT_APPLICABLE` | **`PENDING_DEVICE_VERIFICATION`** | 无物理多指电容屏（自动化已覆盖 3D+2D 3→2 指 `ADV-T07`） |
+| **BV-07** | `ADV-09`, `QA-03` | `NOT_APPLICABLE` | **`PASS`** | `PENDING_DEVICE_VERIFICATION` | `390×844` 拖动 `.fcp-sheet-grabber` 进入 `is-sheet-dragging` 后，拖拽中拓宽至 `1024×768` 并触发真实标签失焦，`is-sheet-dragging` 立即清除，画布点击“卧室”正常生效 |
+| **BV-08** | `ADV-11`, `QA-07` | **`PASS`** | — | `NOT_REQUIRED` | 书房 `1.98×` 微旋转特写证实 `plug_study` 紧贴书桌台面无悬空，开关联动显示器亮屏（`42W`, `#22c55e`, `monitorHasMap=true`），证据见 `docs/audit/screenshots/pc_3d_study_plug_closeup.png` |
+| **BV-09** | `RISK-06`, `ART-06` | `NOT_SUBSTITUTABLE` | `NOT_SUBSTITUTABLE` | **`PENDING_DEVICE_VERIFICATION`** | 物理中低端手机 4 `PointLight` + `1024` 阴影 + `backdrop-filter` + 连续交互 FPS 与发热，**绝不用桌面 RTX 5060 替代** |
+| **BV-10** | `RISK-07`, `RISK-08` | **`PASS`** | — | `PENDING_DEVICE_VERIFICATION` | 1) `WEBGL_lose_context` 500ms 内 `restoreContext()` 无缝恢复 3D；2) 多次丢失超时自动降级 2D 显示 `.scene3d-fallback-pill`，点“恢复 3D”恢复 `drawCalls=56`；3) 拦截 `getContext('webgl2'/'webgl')=null` 实测初始化失败平滑降级 2D，0 控制台错误；4) Keep-alive 切页保持活跃上下文 `1`；5) `http://127.0.0.1:5173/` StrictMode 连续 10 次 2D↔3D 切换 0 报错、0 上下文泄漏警告 |
+| **BV-11** | `RISK-01`, `VQ-01`–`VQ-06` | **`PASS`（`VQ-01`–`VQ-05` 桌面渲染）** | **`FAIL`（`RISK-01` / `VQ-06` 实测确认重叠）** | `PENDING_DEVICE_VERIFICATION` | **确认 `RISK-01` 为真实布局缺陷**：在 `820×900`（`761–1024px` 区间）触发自动降级时，`.scene3d-fallback-pill`（`x:230..590, y:16..50`）与左侧品牌栏（`178..408.7`）重叠 `178.7px`，右侧被控制面板（`502..808`）遮挡 `88.0px` 并完全盖住“恢复 3D”按钮（证据：`docs/audit/screenshots/risk01_narrow_pad_820x900_overlap.png`）。其余 PC 3D/2D 视觉检查见 `ART_ASSET_AUDIT.md` 第五节 |
