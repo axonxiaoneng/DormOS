@@ -28,7 +28,7 @@
 
 | 统一编号 | 真实原始来源与定义（不可覆盖） | 初版报告（`2fea6e8`）误编记录 | 处置状态 | 对应测试 / 清单项 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`RISK-01`** | 窄屏 PAD（`761px–1024px`）自动降级横幅 `.scene3d-fallback-pill` 可能与左侧品牌栏或右侧控制面板重叠（`scene3d.css:70-99`） | 曾被误覆写为移动端 GPU/单包体（实为 `RISK-06`），导致本项漏检 | **`CONFIRMED IN BATCH D (Not Modified in This Round)`**：`820×900` 实测重叠品牌栏 `178.7px` 并被右侧面板盖住 `88.0px`（“恢复 3D”按钮被遮挡），按纪律未混入未授权 CSS 改动 | `BV-11`（DevTools `820×900` **`FAIL`** + 证据图 `risk01_narrow_pad_820x900_overlap.png`；物理 PAD `PENDING_DEVICE_VERIFICATION`） |
+| **`RISK-01`** | 窄屏 PAD（`761px–1024px`）自动降级横幅 `.scene3d-fallback-pill` 可能与左侧品牌栏或右侧控制面板重叠（`scene3d.css:70-99`） | 曾被误覆写为移动端 GPU/单包体（实为 `RISK-06`），导致本项漏检 | **已独立修复（`scene3d.css` + `QA-T05`）**：在 `761–1120px` 停靠于品牌栏下方（`top: 70px; left: 178px; transform: none; max-width: calc(100% - 508px)`，文本自然换行、恢复按钮 `flex-shrink: 0`），并在 `1121–1320px` 同步防护，宽屏 `>=1321px` 与手机 `<=760px` 保持原位 | `QA-T05`（自动化 CSS 契约）+ `BV-11`（DevTools `761/820/900/1024/1440/390` 全 **`PASS`** + 前后对比截图；物理 PAD 保持 `PENDING_DEVICE_VERIFICATION`） |
 | **`RISK-02`** | 混合多指针并发 `pointerdown` 覆写 `activeDragMode` / 泄漏 `manualInteracting`（`scene3DInputController.ts`） | 一致 | **Batch 1 已修复**（`cedfb25`） | `ADV-T04`、`M64-01`、`BV-04` |
 | **`RISK-03`** | `DormScene3DEngine.init()` 中段及 Builder 构造中途抛错时的部分 GPU 资源残留 | 一致 | **Batch 1 已修复**（`cedfb25`），**Batch A 补齐 Engine 级回滚验证**（`90c95a4`） | `ADV-R03`（Builder）、`QA-T01`（Engine 多 Rig 回滚）、`M62-03`、`M63-03` |
 | **`RISK-04`** | `TICK_SIMULATION` / `CAR_UPDATE_CABIN_AC` 极端/非法数值输入（负数、`0`、`NaN`、越界温度）防护 | 一致 | **Batch 3 已修复**（`1563537`） | `ADV-T10`、`ST-05`、`ST-05B` |
@@ -51,7 +51,8 @@
 | 第一轮送审包全量复核构建 | `2fea6e8` | `2026-11-29 13:57` | `0` | `4.51s` | `index-Bsg9ZPHL.js 1,046.47 kB` / `index-BAXPXB-f.css 37.74 kB` |
 | 本轮 Batch A 后构建 | `90c95a4` | `2026-11-29 14:51` | `0` | `3.66s` | `index-DEPib7nq.js 1,048.76 kB` / `index-BAXPXB-f.css 37.74 kB` |
 | 本轮 Batch B 后构建 | `1a850d2` | `2026-11-29 14:54` | `0` | `3.74s` | `index-DEPib7nq.js 1,048.76 kB` / `index-BAXPXB-f.css 37.74 kB` |
-| 本轮 Batch D 终验构建 | Batch D 终验提交 | `2026-11-29 15:18` | `0` | `3.81s` | `index-DEPib7nq.js 1,048.76 kB` / `index-BAXPXB-f.css 37.74 kB` |
+| 本轮 Batch D 终验构建 | `464856b` | `2026-11-29 15:18` | `0` | `3.81s` | `index-DEPib7nq.js 1,048.76 kB` / `index-BAXPXB-f.css 37.74 kB` |
+| `RISK-01` 专项修复后构建 | `RISK-01` 独立提交 | `2026-11-29 17:53` | `0` | `3.58s` | `index-Bhi7mXxD.js 1,048.76 kB` / `index-DSqLWXto.css 38.27 kB` |
 
 > 注：Batch A 生产构建产物增加 `+2.29 kB`（gzip `+0.84 kB`）来自 `ApartmentIsoSvg.tsx`、`FloatingSmartControlPanel.tsx` 行为等价控制器抽离与 `entitiesBuilder.ts` `QA-04` 边界修复；`dist/` 仍保持 `base: './'`、0 `.map` 文件、0 外部 CDN/API 请求。
 
@@ -59,9 +60,9 @@
 
 - **原有基线回归测试**：**`76 / 76`** 通过（`ST-*`、`HE-*`、`AU-*`、`CM-*`、`PF-*`、`S6-*`、`M62-*`、`M63-*`、`M64-*`）
 - **第一轮 Stage 6 对抗式新增测试**：**`12 / 12`** 通过（`ADV-T01` – `ADV-T11`、`ADV-R03`）→ 第一轮小计 **`88 / 88`**
-- **本轮审查意见补强新增测试（Batch A）**：**`4 / 4`** 通过（`QA-T01` – `QA-T04`）
+- **本轮审查意见补强新增测试（Batch A + RISK-01）**：**`5 / 5`** 通过（`QA-T01` – `QA-T04` + `QA-T05`）
 - **本轮审查意见测试补强与描述对齐（Batch B）**：对既有 `ADV-R03`、`ADV-T03`、`ADV-T05`、`ADV-T06`、`ADV-T07`、`ADV-T11` 补齐缺失断言并逐项校准名称与注释，确保 0 夸大
-- **当前累计总计（`npm run test:core`）**：**`92 / 92` 通过（失败 `0`，退出码 `0`）**
+- **当前累计总计（`npm run test:core`）**：**`93 / 93` 通过（失败 `0`，退出码 `0`）**
 
 ---
 
@@ -103,10 +104,10 @@
    - `BV-06`（物理 PAD/手机三指→两指电容屏手势）
    - `BV-09` / `RISK-06` / `ART-06`（物理中低端手机 GPU：4 `PointLight` + `1024` 阴影 + `backdrop-filter` + 连续交互 FPS 与发热 + 切页资源释放）
    - `BV-04` / `BV-07` / `BV-11` 中的物理移动设备手势、真机横竖屏旋转与安全区排版检查
-2. **保留风险与 Batch D 实测确认项**：
-   - **`RISK-01`（Batch D 实测确认为真实 UI 遮挡）**：在 `820×900`（`761–1024px` 区间）触发自动降级时，`.scene3d-fallback-pill` 与左侧品牌栏重叠 `178.7px` 并被右侧面板遮挡 `88.0px`（“恢复 3D”按钮不可见），详见 `docs/audit/screenshots/risk01_narrow_pad_820x900_overlap.png`。建议在下一小步专项修复中将该横幅在 `761px–1024px` 移至底部安全区居中或下移至品牌栏下方。
-   - `RISK-05`：`TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史（待产品语义确认）
-   - `RISK-06` / `RISK-07` / `RISK-08`：其中 `RISK-07`（Keep-alive & `WEBGL_lose_context` & 初始化失败降级）与 `RISK-08`（StrictMode 10 次 2D↔3D 切换）在 Batch D PC 浏览器已实测通过（`BV-10 PASS`），`RISK-06`（物理低端手机 GPU）严格保持 `PENDING_DEVICE_VERIFICATION`
+2. **保留风险与实测状态**：
+   - **`RISK-01`（已完成生产修复与多视口实测闭环，物理 PAD 仍待真机复核）**：通过 `scene3d.css` 窄屏 PAD（`761–1120px`）与紧凑桌面（`1121–1320px`）定位调整解决重叠；`761/820/900/1024/1440/390` 全视口实测 0 重叠且“恢复 3D”可点击并成功恢复 3D（对比图 `risk01_narrow_pad_820x900_overlap.png` vs `risk01_fixed_*.png`）。
+   - `RISK-05`：`TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史（保留待产品决策）
+   - `RISK-06` / `RISK-07` / `RISK-08`：其中 `RISK-07`（Keep-alive & `WEBGL_lose_context` & 初始化失败降级）与 `RISK-08`（StrictMode 10 次 2D↔3D 切换）在 PC 浏览器已实测通过（`BV-10 PASS`）；`RISK-06`（物理低端手机 GPU 帧率与发热）严格保持 `PENDING_DEVICE_VERIFICATION`，不因 PC 浏览器通过而关闭
 3. **单独登记的后续改进事项（不混入本轮整改）**：
    - **车库东南侧任意非锚点空地绕行停泊车辆**：按评审决定，本轮已确认 5 房间全部核心业务锚点（25 对）与床/椅位点 100% 可达，不扩大固定路径节点图；若后续交互允许人物停驻于停泊车辆东/南侧任意空地（如 `(10.6, 11.2)`、`(8.1, 12.4)`），可单独评估新增合规绕车外围通道节点。
    - **`ART-01` / `ART-02` / `ART-03`**：2D 降级模式与 3D 在昼夜雨天、电视 3 频道渐变、插座锚点上的视觉表现差异。

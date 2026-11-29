@@ -7623,6 +7623,36 @@ runTest('QA-T04', 'Batch A (QA-04): planValidatedWaypointsFromPosition rejects e
   }
 });
 
+runTest('QA-T05', 'RISK-01: Narrow PAD (761-1120px) & compact desktop CSS keep .scene3d-fallback-pill and recovery CTA clear of brand pill and right panel', () => {
+  const scene3dCss = readFileSync(
+    resolve(process.cwd(), 'src', 'styles', 'scene3d.css'),
+    'utf8',
+  );
+
+  // Recovery button inside fallback pill must never shrink or clip
+  assert.ok(
+    scene3dCss.includes('.scene3d-fallback-pill .camera-hud-action') &&
+      scene3dCss.includes('flex-shrink: 0'),
+    'Fallback pill recovery button must declare flex-shrink: 0',
+  );
+
+  // Narrow PAD (761-1120px) must dock below brand pill (top >= 70px, left: 178px, transform: none) and bound max-width left of 306px right panel
+  const padIdx = scene3dCss.indexOf('@media (min-width: 761px) and (max-width: 1120px)');
+  assert.ok(padIdx >= 0, 'Narrow PAD media query (761px-1120px) must exist for .scene3d-fallback-pill');
+  const padSlice = scene3dCss.slice(padIdx, padIdx + 500);
+  assert.ok(padSlice.includes('top: 70px'), 'Narrow PAD fallback pill must sit below brand pill');
+  assert.ok(padSlice.includes('left: 178px'), 'Narrow PAD fallback pill must align clear of left nav (168px)');
+  assert.ok(padSlice.includes('transform: none'), 'Narrow PAD fallback pill must not center-overlap via translateX(-50%)');
+  assert.ok(padSlice.includes('max-width: calc(100% - 508px)'), 'Narrow PAD fallback pill must cap width clear of right panel');
+  assert.ok(padSlice.includes('white-space: normal'), 'Narrow PAD fallback pill text must wrap cleanly at 761px without clipping CTA');
+
+  // Compact desktop (1121-1320px) & wide desktop (>= 1321px) rules
+  const compactIdx = scene3dCss.indexOf('@media (min-width: 1121px) and (max-width: 1320px)');
+  assert.ok(compactIdx >= 0, 'Compact desktop media query (1121px-1320px) must exist');
+  const wideIdx = scene3dCss.indexOf('@media (min-width: 1321px)');
+  assert.ok(wideIdx >= 0, 'Wide desktop media query (>= 1321px) must preserve top-center fallback pill');
+});
+
 // =========================================================================
 // Report Summary
 // =========================================================================
