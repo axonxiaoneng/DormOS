@@ -12,7 +12,10 @@
 > **本轮审查意见整改提交链**：
 > - `90c95a4`：**Batch A** — `QA-01`（Engine 级多 Rig 部分初始化失败回滚测试与最小注入接口）、`QA-02`（2D `ApartmentIsoSvg` 输入中断生命周期测试与行为等价控制器抽离）、`QA-03`（Bottom Sheet 拖拽/capture/blur/恢复完整行为测试与控制器抽离）、`QA-04`（修复 `planValidatedWaypointsFromPosition` `dist<=0.04` 绕过起点/终点碰撞检查缺陷 + 回归测试）
 > - `1a850d2`：**Batch B** — `QA-05`（`ADV-T03` 真实 pan、`ADV-T05` 2D `renderedCam` 收敛、`ADV-T07` 3D twist/two-finger-pan 与 2D 3→2）、`QA-06`（`ADV-T06` 覆盖 `ac_living`+`ac_bedroom` 全 5 模式）、`QA-07`（`ADV-T11` 插座 `Box3` Y 轴与体积包覆）、`DOC-03` 测试描述校准
-> - **Batch C（本次文档提交）** — `DOC-01`（统一 `RISK-01`–`RISK-08` 编号映射与漂移纠偏）、`DOC-02`（构建运行分次记录对齐）、`DOC-03`（测试总数与口径对齐）、`ART-AUDIT`（四层结构升级）
+> - `19a0173`：**Batch C** — `DOC-01`（统一 `RISK-01`–`RISK-08` 编号映射与漂移纠偏）、`DOC-02`（构建运行分次记录对齐）、`DOC-03`（测试总数与口径对齐）、`ART-AUDIT`（四层结构升级）
+> - `464856b`：**Batch D** — PC Chrome 158 实机验证、WebGL 上下文丢失/恢复/初始化失败降级实测、StrictMode 压测与桌面多视角渲染截图归档（同时实机复现 `RISK-01` 重叠）
+> - `8753448`：**`RISK-01` 专项修复** — `scene3d.css` 窄屏 PAD（`761–1120px`）与紧凑桌面（`1121–1320px`）降级横幅无重叠布局修复、`QA-T05` 回归测试及 `761/820/900/1024/1440/390` 实测证据
+> - **本轮收尾提交** — 补齐 `1120/1121/1320/1321 × 900` 边界实测截图并正式关闭 `RISK-01`，同步四份交付文档状态消除陈旧待办表述
 > **配套交付文档**：
 > - `ADV_REMEDIATION_PLAN.md`（整改计划与统一风险定义）
 > - `ART_ASSET_AUDIT.md`（四层美术资产专项审计报告 v2.0）
@@ -28,14 +31,14 @@
 
 | 统一编号 | 真实原始来源与定义（不可覆盖） | 初版报告（`2fea6e8`）误编记录 | 处置状态 | 对应测试 / 清单项 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`RISK-01`** | 窄屏 PAD（`761px–1024px`）自动降级横幅 `.scene3d-fallback-pill` 可能与左侧品牌栏或右侧控制面板重叠（`scene3d.css:70-99`） | 曾被误覆写为移动端 GPU/单包体（实为 `RISK-06`），导致本项漏检 | **已独立修复（`scene3d.css` + `QA-T05`）**：在 `761–1120px` 停靠于品牌栏下方（`top: 70px; left: 178px; transform: none; max-width: calc(100% - 508px)`，文本自然换行、恢复按钮 `flex-shrink: 0`），并在 `1121–1320px` 同步防护，宽屏 `>=1321px` 与手机 `<=760px` 保持原位 | `QA-T05`（自动化 CSS 契约）+ `BV-11`（DevTools `761/820/900/1024/1440/390` 全 **`PASS`** + 前后对比截图；物理 PAD 保持 `PENDING_DEVICE_VERIFICATION`） |
-| **`RISK-02`** | 混合多指针并发 `pointerdown` 覆写 `activeDragMode` / 泄漏 `manualInteracting`（`scene3DInputController.ts`） | 一致 | **Batch 1 已修复**（`cedfb25`） | `ADV-T04`、`M64-01`、`BV-04` |
-| **`RISK-03`** | `DormScene3DEngine.init()` 中段及 Builder 构造中途抛错时的部分 GPU 资源残留 | 一致 | **Batch 1 已修复**（`cedfb25`），**Batch A 补齐 Engine 级回滚验证**（`90c95a4`） | `ADV-R03`（Builder）、`QA-T01`（Engine 多 Rig 回滚）、`M62-03`、`M63-03` |
-| **`RISK-04`** | `TICK_SIMULATION` / `CAR_UPDATE_CABIN_AC` 极端/非法数值输入（负数、`0`、`NaN`、越界温度）防护 | 一致 | **Batch 3 已修复**（`1563537`） | `ADV-T10`、`ST-05`、`ST-05B` |
-| **`RISK-05`** | `TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史 | 曾被误覆写为 Keep-alive/后台挂起（现已迁至 `RISK-07`） | `TRACKED`（待产品策略确认，不擅自改变既定事件总线历史语义） | 保留跟踪 |
-| **`RISK-06`** | 移动端中低端 GPU 渲染开销（`1024×1024 PCFShadowMap` + 4 盏实时 `PointLight` + 2 盏 `DirectionalLight` + `MeshPhysicalMaterial` + `backdrop-filter` + `DPR<=2` + 单 JS 包体 `1,048.76 kB`） | 曾被误覆写为 StrictMode/2D↔3D 切换（现已迁至 `RISK-08`），其原内容被误贴到 `RISK-01` | `TRACKED`（待物理中低端手机真机实测） | `BV-09`、`ART-06`（`PENDING_DEVICE_VERIFICATION`） |
-| **`RISK-07`** | （新增独立跟踪项）真实浏览器 Keep-alive 切页、后台节流与 `WEBGL_lose_context` 挂起恢复边界 | 初版误占 `RISK-05` | `TRACKED`（基线单测通过，待浏览器实测） | `M62-06`、`M62-07`、`BV-10` |
-| **`RISK-08`** | （新增独立跟踪项）React StrictMode 双调用与高频 2D↔3D 切换浏览器上下文压力 | 初版误占 `RISK-06` | `TRACKED`（基线单测通过，待浏览器实测） | `ST-11`、`S6-03`、`M62-07`、`BV-10` |
+| **`RISK-01`** | 窄屏 PAD（`761px–1024px`）自动降级横幅 `.scene3d-fallback-pill` 可能与左侧品牌栏或右侧控制面板重叠（`scene3d.css:70-99`） | 曾被误覆写为移动端 GPU/单包体（实为 `RISK-06`），导致本项漏检 | **已正式关闭（`8753448` + 4 边界补验）**：`761–1120px` 停靠品牌栏下方（`top: 70px; left: 178px; transform: none; max-width: calc(100% - 508px)`，文本换行、按钮 `flex-shrink: 0`）；`1121–1320px` 同步防护（`top: 72px; left: 222px; max-width: calc(100% - 582px)`）；宽屏 `>=1321px` 与手机 `<=760px` 保持原位 | `QA-T05` + `BV-11`（Chrome 全 10 视口 `390/761/820/900/1024/1120/1121/1320/1321/1440` 全部 **`PASS`**，物理 PAD 仍留 `PENDING_DEVICE_VERIFICATION`） |
+| **`RISK-02`** | 混合多指针并发 `pointerdown` 覆写 `activeDragMode` / 泄漏 `manualInteracting`（`scene3DInputController.ts`） | 一致 | **已关闭（Batch 1 `cedfb25`）** | `ADV-T04`、`M64-01`、`BV-04`（PC `PASS` / 真机 `PENDING_DEVICE_VERIFICATION`） |
+| **`RISK-03`** | `DormScene3DEngine.init()` 中段及 Builder 构造中途抛错时的部分 GPU 资源残留 | 一致 | **已关闭（Batch 1 `cedfb25` + Batch A `90c95a4`）** | `ADV-R03`（Builder）、`QA-T01`（Engine 多 Rig 回滚）、`M62-03`、`M63-03` |
+| **`RISK-04`** | `TICK_SIMULATION` / `CAR_UPDATE_CABIN_AC` 极端/非法数值输入（负数、`0`、`NaN`、越界温度）防护 | 一致 | **已关闭（Batch 3 `1563537`）** | `ADV-T10`、`ST-05`、`ST-05B` |
+| **`RISK-05`** | `TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史 | 曾被误覆写为 Keep-alive/后台挂起（现已迁至 `RISK-07`） | **未关闭（`OPEN — Product Decision`）**：待产品策略确认，不擅自改变既定事件总线历史语义 | 保留跟踪 |
+| **`RISK-06`** | 移动端中低端 GPU 渲染开销（`1024×1024 PCFShadowMap` + 4 盏实时 `PointLight` + 2 盏 `DirectionalLight` + `MeshPhysicalMaterial` + `backdrop-filter` + `DPR<=2` + 单 JS 包体 `1,048.76 kB`） | 曾被误覆写为 StrictMode/2D↔3D 切换（现已迁至 `RISK-08`），其原内容被误贴到 `RISK-01` | **未关闭（`PENDING_DEVICE_VERIFICATION`）**：待物理中低端手机真机实测帧率与发热，**不因 PC 浏览器通过而关闭** | `BV-09`、`ART-06`（`PENDING_DEVICE_VERIFICATION`） |
+| **`RISK-07`** | （新增独立跟踪项）真实浏览器 Keep-alive 切页、后台节流与 `WEBGL_lose_context` 挂起恢复边界 | 初版误占 `RISK-05` | **PC 桌面已验证关闭（`BV-10 PASS`）**；移动端真机挂起恢复保持 `PENDING_DEVICE_VERIFICATION` | `M62-06`、`M62-07`、`BV-10` |
+| **`RISK-08`** | （新增独立跟踪项）React StrictMode 双调用与高频 2D↔3D 切换浏览器上下文压力 | 初版误占 `RISK-06` | **PC 桌面已验证关闭（`BV-10 PASS`）**；移动端真机切换保持 `PENDING_DEVICE_VERIFICATION` | `ST-11`、`S6-03`、`M62-07`、`BV-10` |
 
 ---
 
@@ -52,7 +55,7 @@
 | 本轮 Batch A 后构建 | `90c95a4` | `2026-11-29 14:51` | `0` | `3.66s` | `index-DEPib7nq.js 1,048.76 kB` / `index-BAXPXB-f.css 37.74 kB` |
 | 本轮 Batch B 后构建 | `1a850d2` | `2026-11-29 14:54` | `0` | `3.74s` | `index-DEPib7nq.js 1,048.76 kB` / `index-BAXPXB-f.css 37.74 kB` |
 | 本轮 Batch D 终验构建 | `464856b` | `2026-11-29 15:18` | `0` | `3.81s` | `index-DEPib7nq.js 1,048.76 kB` / `index-BAXPXB-f.css 37.74 kB` |
-| `RISK-01` 专项修复后构建 | `RISK-01` 独立提交 | `2026-11-29 17:53` | `0` | `3.58s` | `index-Bhi7mXxD.js 1,048.76 kB` / `index-DSqLWXto.css 38.27 kB` |
+| `RISK-01` 专项修复提交构建 | `8753448` | `2026-11-29 17:58` | `0` | `3.50s` | `index-Bhi7mXxD.js 1,048.76 kB` / `index-DSqLWXto.css 38.27 kB` |
 
 > 注：Batch A 生产构建产物增加 `+2.29 kB`（gzip `+0.84 kB`）来自 `ApartmentIsoSvg.tsx`、`FloatingSmartControlPanel.tsx` 行为等价控制器抽离与 `entitiesBuilder.ts` `QA-04` 边界修复；`dist/` 仍保持 `base: './'`、0 `.map` 文件、0 外部 CDN/API 请求。
 
@@ -84,17 +87,17 @@
 
 | 问题编号 | 严重程度 | 修复提交 | 对应自动化回归测试 | 自动化状态 | 真实浏览器 / 设备验证状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **ADV-01** | High | `cedfb25`、`90c95a4` | `ADV-T01`、`QA-T04`、`M63-01` | `VERIFIED (Automated)` | 见 `BV-01` |
-| **ADV-02** | High | `cedfb25` | `ADV-T02`、`M63-02`、`S6-05` | `VERIFIED (Automated)` | 见 `BV-02` |
-| **ADV-03** | High | `8e1ae68` | `ADV-T03`、`S6-02` | `VERIFIED (Automated)` | 见 `BV-03` |
-| **ADV-04** | High | `cedfb25`、`90c95a4` | `ADV-T04`、`QA-T02`、`M62-05`、`M64-01` | `VERIFIED (Automated)` | 见 `BV-04` |
-| **ADV-05** | Medium | `8e1ae68` | `ADV-T05`、`CM-01`–`CM-09` | `VERIFIED (Automated)` | 见 `BV-05` |
+| **ADV-01** | High | `cedfb25`、`90c95a4` | `ADV-T01`、`QA-T04`、`M63-01` | `VERIFIED (Automated)` | `BV-01`：PC **`PASS`** / Mobile `PENDING_DEVICE_VERIFICATION` |
+| **ADV-02** | High | `cedfb25` | `ADV-T02`、`M63-02`、`S6-05` | `VERIFIED (Automated)` | `BV-02`：PC **`PASS`** |
+| **ADV-03** | High | `8e1ae68` | `ADV-T03`、`S6-02` | `VERIFIED (Automated)` | `BV-03`：PC **`PASS`** / PAD `PENDING_DEVICE_VERIFICATION` |
+| **ADV-04** | High | `cedfb25`、`90c95a4` | `ADV-T04`、`QA-T02`、`M62-05`、`M64-01` | `VERIFIED (Automated)` | `BV-04`：PC **`PASS`** / Mobile-PAD `PENDING_DEVICE_VERIFICATION` |
+| **ADV-05** | Medium | `8e1ae68` | `ADV-T05`、`CM-01`–`CM-09` | `VERIFIED (Automated)` | `BV-05`：PC **`PASS`** / Mobile 2D 捏合 `PENDING_DEVICE_VERIFICATION` |
 | **ADV-06** | Medium | `8e1ae68` | `ADV-T06`、`PF-01`–`PF-03` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure State Logic)` |
-| **ADV-07** | Medium | `8e1ae68` | `ADV-T07`、`M64-01` | `VERIFIED (Automated)` | 见 `BV-06`（`PENDING_DEVICE_VERIFICATION`） |
+| **ADV-07** | Medium | `8e1ae68` | `ADV-T07`、`M64-01` | `VERIFIED (Automated)` | `BV-06`：`PENDING_DEVICE_VERIFICATION`（需物理多指电容屏） |
 | **ADV-08** | Medium | `8e1ae68` | `ADV-T08`、`HE-02` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure State Logic)` |
-| **ADV-09** | Medium | `8e1ae68`、`90c95a4` | `ADV-T09`、`QA-T03` | `VERIFIED (Automated)` | 见 `BV-07` |
+| **ADV-09** | Medium | `8e1ae68`、`90c95a4` | `ADV-T09`、`QA-T03` | `VERIFIED (Automated)` | `BV-07`：DevTools **`PASS`** / 物理手机 `PENDING_DEVICE_VERIFICATION` |
 | **ADV-10** | Low | `1563537` | `ADV-T10`、`HE-02`、`ST-05` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure Storage/Reducer)` |
-| **ADV-11** | Low | `1563537` | `ADV-T11`、`M62-04` | `VERIFIED (Automated)` | 见 `BV-08` |
+| **ADV-11** | Low | `1563537` | `ADV-T11`、`M62-04` | `VERIFIED (Automated)` | `BV-08`：PC **`PASS`** |
 
 ---
 
@@ -105,7 +108,7 @@
    - `BV-09` / `RISK-06` / `ART-06`（物理中低端手机 GPU：4 `PointLight` + `1024` 阴影 + `backdrop-filter` + 连续交互 FPS 与发热 + 切页资源释放）
    - `BV-04` / `BV-07` / `BV-11` 中的物理移动设备手势、真机横竖屏旋转与安全区排版检查
 2. **保留风险与实测状态**：
-   - **`RISK-01`（已完成生产修复与多视口实测闭环，物理 PAD 仍待真机复核）**：通过 `scene3d.css` 窄屏 PAD（`761–1120px`）与紧凑桌面（`1121–1320px`）定位调整解决重叠；`761/820/900/1024/1440/390` 全视口实测 0 重叠且“恢复 3D”可点击并成功恢复 3D（对比图 `risk01_narrow_pad_820x900_overlap.png` vs `risk01_fixed_*.png`）。
+   - **`RISK-01`（已正式关闭；物理 PAD 仍留真机手感复核）**：通过 `scene3d.css` 窄屏 PAD（`761–1120px`）与紧凑桌面（`1121–1320px`）定位调整解决重叠；Chrome 全 10 视口（`390/761/820/900/1024/1120/1121/1320/1321/1440`）实测 0 重叠、正常 3D 与 2D 降级一致、“恢复 3D” `elementFromPoint` 命中且在 `820×900` / `1321×900` 均实测点击恢复 3D 成功（对比图 `risk01_narrow_pad_820x900_overlap.png` vs `risk01_fixed_*.png`）。
    - `RISK-05`：`TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史（保留待产品决策）
    - `RISK-06` / `RISK-07` / `RISK-08`：其中 `RISK-07`（Keep-alive & `WEBGL_lose_context` & 初始化失败降级）与 `RISK-08`（StrictMode 10 次 2D↔3D 切换）在 PC 浏览器已实测通过（`BV-10 PASS`）；`RISK-06`（物理低端手机 GPU 帧率与发热）严格保持 `PENDING_DEVICE_VERIFICATION`，不因 PC 浏览器通过而关闭
 3. **单独登记的后续改进事项（不混入本轮整改）**：

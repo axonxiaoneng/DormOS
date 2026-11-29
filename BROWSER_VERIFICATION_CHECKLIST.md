@@ -1,20 +1,20 @@
 # DormOS · 真实浏览器 / 设备验收清单（Browser & Device Verification Checklist v2.0）
 
-> **对应代码基线**：`1a850d2`（Batch A `90c95a4` + Batch B `1a850d2`）  
+> **对应代码基线**：`8753448`（Batch A `90c95a4` + Batch B `1a850d2` + Batch C `19a0173` + Batch D `464856b` + `RISK-01` 修复 `8753448` 及紧凑桌面 4 边界补验完成）  
 > **风险编号口径**：严格采用 `DOC-01` 统一风险编号表（`RISK-01`–`RISK-08`），绝不覆盖原始审计定义。  
 > **三类验证环境严格区分（绝不混为一谈）**：
-> 1. **`PC 桌面浏览器实测`**：在本机真实 Chrome / Edge（WebGL2）运行 `npm run preview` / `npm run dev` 的实机验证；
-> 2. **`DevTools 视口模拟验证`**：在 PC 浏览器中调整视口宽度至 `761–1024px` 或 `<=760px` 检查响应式布局与断点逻辑，**仅作布局/断点辅助验证，不能替代物理真机**；
+> 1. **`PC 桌面浏览器实测`**：在本机真实 Chrome 158（WebGL2）运行 `npm run preview` / `npm run dev` 的实机验证；
+> 2. **`DevTools 视口模拟验证`**：在 PC 浏览器中调整视口宽度至 `761–1321px` 或 `390×844` 检查响应式布局与断点逻辑，**仅作布局/断点辅助验证，不能替代物理真机**；
 > 3. **`物理手机 / PAD 真机验证`**：需真实 Android / iOS 手机与物理平板接入（`npm run preview:lan`）。本环境无物理移动硬件，相关项目统一标记为 **`PENDING_DEVICE_VERIFICATION`**，绝不用桌面机性能或模拟替代。
 
 ---
 
 ## 一、验证条件总览
 
-| 环境类别 | 当前是否具备验证条件 | 可验证范围与边界 |
+| 环境类别 | 当前执行与条件状态 | 可验证范围与边界 |
 | :--- | :--- | :--- |
-| **PC 桌面浏览器（Chrome / Edge，WebGL2）** | **具备（Batch D 将立即执行）** | WebGL 渲染、3D 寻路/车辆动画、鼠标微旋转与滚轮缩放、失焦恢复、2D/3D 切换与重置同步、`WEBGL_lose_context` 丢失/恢复/降级、StrictMode 切换、桌面端美术渲染多视角截图 |
-| **DevTools 响应式 / 视口模拟** | **具备（仅作布局与断点验证）** | 窄屏 PAD `761–1024px` 布局与降级横幅检查（`RISK-01`）、`<=760px` ↔ `>760px` Bottom Sheet 断点清理验证；**不可代替真机手势与移动 GPU 帧率** |
+| **PC 桌面浏览器（Chrome 158，WebGL2）** | **已完成实测（0 console/page errors）** | WebGL 渲染、3D 寻路/车辆动画、鼠标微旋转与滚轮缩放、失焦恢复、2D/3D 切换与重置同步、`WEBGL_lose_context` 丢失/恢复/降级、WebGL 初始化失败降级、StrictMode 切换、桌面端美术渲染多视角截图 |
+| **DevTools 响应式 / 视口模拟** | **已完成多视口实测（仅作布局与断点验证）** | 窄屏 PAD 与紧凑桌面 `761/820/900/1024/1120/1121/1320/1321/1440` 布局与降级横幅检查（`RISK-01` 已关闭）、`390×844` ↔ `1024×768` Bottom Sheet 断点清理验证；**不可代替真机手势与移动 GPU 帧率** |
 | **物理 PAD（iPadOS Safari / Android 平板）** | **无物理设备接入 → `PENDING_DEVICE_VERIFICATION`** | 真实电容屏三指→两指重锚定（`BV-06`）、双指扭转微旋转、系统手势 `touchcancel` |
 | **物理中低端手机（Android Chrome / iOS Safari）** | **无物理设备接入 → `PENDING_DEVICE_VERIFICATION`** | 真实移动端 GPU 负载（4 盏 `PointLight` + `1024` 阴影 + `backdrop-filter` + 连续交互 FPS 与发热 + 切页资源释放，`BV-09`/`RISK-06`）、真实横竖屏旋转与安全区排版 |
 
@@ -24,31 +24,31 @@
 
 ### BV-01 · 3D 人物门洞寻路防穿模与高频悬停/设备变更隔离
 - **关联项**：`ADV-01`（High）、`QA-04`
-- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`；Mobile 真机 `PENDING_DEVICE_VERIFICATION`
+- **当前状态**：PC 实测 **`PASS`**；Mobile 真机 **`PENDING_DEVICE_VERIFICATION`**
 - **操作步骤**：Home 页 3D 视图派人物去卧室 → 行走中高频鼠标滑过房间/设备并开关客厅灯 → 半途改派书房/车位。
 - **预期结果**：严格沿门洞平滑行走，不穿墙/沙发/茶几、不瞬移；改目标位置连续衔接。
 
 ### BV-02 · DormEV 驶离完整动画与中途状态变更连续性
 - **关联项**：`ADV-02`（High）
-- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`
+- **当前状态**：PC 实测 **`PASS`**（移动端 `NOT_REQUIRED`）
 - **操作步骤**：触发驾车外出 → 驶离 0.5s 内高频 hover / 切室内灯 → 隐藏后点击空车位 → 触发返程入库。
 - **预期结果**：连续驶离后隐藏（不首帧瞬隐），隐藏后点击空车位只选中车库（`AUD-007`），返程入库平滑对接。
 
 ### BV-03 · FollowHuman 模式下缩放保留微旋转视角
 - **关联项**：`ADV-03`（High）、`QA-05`
-- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`；PAD 真机 `PENDING_DEVICE_VERIFICATION`
+- **当前状态**：PC 实测 **`PASS`**；PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
 - **操作步骤**：`FollowHuman` 模式下右键微旋转约 15°–20° → 滚轮 / HUD 滑块 / `+`/`−` 缩放 → 点击“总览”或双击空白处。
 - **预期结果**：缩放期间保持微旋转角不回中；点击“总览”平滑回中。
 
 ### BV-04 · 拖拽 / 触控中途失焦、切标签与系统打断恢复
 - **关联项**：`ADV-04`（High）、`RISK-02`、`QA-02`
-- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`；Mobile/PAD 真机 `touchcancel` `PENDING_DEVICE_VERIFICATION`
+- **当前状态**：PC 实测 **`PASS`**；Mobile/PAD 真机 `touchcancel` **`PENDING_DEVICE_VERIFICATION`**
 - **操作步骤**：3D 与 2D 模式各测一次：放大后按住左键拖拽 / 右键旋转中途触发 `blur` 或切标签 → 返回后单击设备、拖动、滚轮缩放与人物跟随。
-- **预期结果**：光标恢复 `default`，无锁死，所有交互与 `FollowHuman` 立即可用。
+- **预期结果**：光标恢复正常，无锁死，所有交互与 `FollowHuman` 立即可用。
 
 ### BV-05 · 2D SVG 降级模式跨页缩放钳制与全局重置视图同步
 - **关联项**：`ADV-05`（Medium）、`QA-05`
-- **当前状态**：PC / DevTools 视口实测 `PENDING_BROWSER_VERIFICATION`
+- **当前状态**：PC 实测 **`PASS`**（缩放/跨页/重置）；DevTools 移动模拟 **`PARTIAL`**（移动态无双指捏合）；真机 2D 捏合 `>2.2×` **`PENDING_DEVICE_VERIFICATION`**（自动化 `ADV-T05` 已覆盖）
 - **操作步骤**：切至 2D 视图 → 窄视口放大至接近 `2.40×` → 切至其他页面后拉宽至 PC 宽度 → 返回 Home 核对 `viewBox` 与 HUD → 手动拖偏后多次点击全局重置。
 - **预期结果**：回 Home 后 2D `viewBox` 立即与 `<= 2.20×` 对齐；多次全局重置均立即回到初始视角。
 
@@ -60,13 +60,13 @@
 
 ### BV-07 · Mobile Bottom Sheet 拖拽中途切页 / 跨断点 / 失焦清理
 - **关联项**：`ADV-09`（Medium）、`QA-03`
-- **当前状态**：DevTools 视口模拟 `PENDING_BROWSER_VERIFICATION`；物理手机旋转/切后台 `PENDING_DEVICE_VERIFICATION`
+- **当前状态**：DevTools 视口模拟 **`PASS`**；物理手机旋转/切后台 **`PENDING_DEVICE_VERIFICATION`**
 - **操作步骤**：`<= 760px` 视口拖动抓手 `.fcp-sheet-grabber` 中途切页 / 拓宽至 `> 760px` / 失焦 → 检查 `.home-workspace` 类名与画布可点击性。
 - **预期结果**：无残留 `is-sheet-dragging`，画布立即可交互，恢复焦点后可重新正常拖动。
 
 ### BV-08 · 书房智能插座 3D 视觉贴合与镜头过渡帧零反向过冲
 - **关联项**：`ADV-11`（Low）、`QA-07`
-- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`
+- **当前状态**：PC 实测 **`PASS`**（移动端 `NOT_REQUIRED`）
 - **操作步骤**：3D 聚焦书房并放大微旋转，多角度观察 `plug_study` 贴合度与点击拾取联动显示器；连续切换总览/房间/跟随观察过渡首帧。
 - **预期结果**：插座稳贴玻璃桌面不悬空、点击命中准确、镜头过渡平滑无反向抖动。
 
@@ -81,19 +81,19 @@
 
 ### BV-10 · 真实浏览器 WebGL Context Lost / Restored / 自动降级、初始化失败降级、Keep-alive 与 StrictMode 压测
 - **关联项**：**`RISK-07`**（Keep-alive / 后台挂起，原误标 `RISK-05`）、**`RISK-08`**（StrictMode / 2D↔3D 切换，原误标 `RISK-06`）
-- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`
+- **当前状态**：PC 实测 **`PASS`**；物理移动端 **`PENDING_DEVICE_VERIFICATION`**
 - **操作步骤**：
   1. `WEBGL_lose_context` 触发 `loseContext()` → (a) 1s 内 `restoreContext()` 恢复 3D；(b) 超时 >2s 自动降级至 2D SVG 并显示降级横幅，点击“恢复 3D”重新挂载；
   2. 模拟/验证场景初始化失败后的 2D 自动降级表现；
-  3. 切至非 Home 页（Keep-alive）及后台标签页确认 3D 渲染循环停转（`0 rAF/s`）与切回同步；
+  3. 切至非 Home 页（Keep-alive）及后台标签页确认 3D 渲染循环停转与切回同步；
   4. `npm run dev`（StrictMode）连续快速 2D↔3D 切换 10 次核查 0 异常、0 上下文泄漏警告。
 
-### BV-11 · 窄屏 PAD（`761px–1024px`）降级横幅布局与美术资产 Layer 4 多视角渲染视觉核验
-- **关联项**：**`RISK-01`**（原始审计定义：窄屏 PAD `761–1024px` `.scene3d-fallback-pill` 与品牌栏/右侧控制面板防遮挡）、`ART-AUDIT`（Layer 4 `VQ-01`–`VQ-06`）
-- **当前状态**：PC / DevTools 视口模拟 `PENDING_BROWSER_VERIFICATION`；物理 PAD 真机 `PENDING_DEVICE_VERIFICATION`
+### BV-11 · 窄屏 PAD（`761–1120px`）与紧凑桌面（`1121–1320px`）降级横幅布局及美术资产 Layer 4 多视角视觉核验
+- **关联项**：**`RISK-01`**（原始审计定义：窄屏 PAD 降级横幅 `.scene3d-fallback-pill` 与品牌栏/右侧控制面板防遮挡，**现已修复并正式关闭**）、`ART-AUDIT`（Layer 4 `VQ-01`–`VQ-06`）
+- **当前状态**：PC 实测 **`PASS`**；DevTools 全 10 视口 **`PASS`**；物理 PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
 - **操作步骤**：
-  1. 将浏览器视口调至 `768×1024` 与 `900×700`（落在 `761–1024px` 区间），触发 2D 自动降级显示 `.scene3d-fallback-pill`，实测并截图检查是否与左侧品牌栏或右侧控制面板重叠；
-  2. 在桌面端 `1440×900` 采集 3D 总览、微旋转特写、书房插座特写、雨天+夜间全灯+电视切换状态、2D SVG 降级视图及车辆页完整渲染截图，逐项完成 `ART_ASSET_AUDIT.md` 第四层视觉质量检查。
+  1. 依次在 `761×900`、`820×900`、`900×900`、`1024×900`、`1120×900`、`1121×900`、`1320×900`、`1321×900`、`1440×900` 与 `390×844` 验证正常 3D、WebGL 上下文丢失 2D 自动降级及 WebGL 初始化失败 2D 降级布局，实测关键元素 BBox、重叠为 `0`、`elementFromPoint` 命中“恢复 3D”及真实点击恢复 3D；
+  2. 在桌面端 `1440×900` 采集 3D 总览、微旋转特写、书房插座特写、雨天+夜间全灯+电视切换状态、2D SVG 降级视图及车辆页渲染截图，逐项完成 `ART_ASSET_AUDIT.md` 第四层视觉质量检查。
 
 ---
 
@@ -118,4 +118,4 @@
 | **BV-08** | `ADV-11`, `QA-07` | **`PASS`** | — | `NOT_REQUIRED` | 书房 `1.98×` 微旋转特写证实 `plug_study` 紧贴书桌台面无悬空，开关联动显示器亮屏（`42W`, `#22c55e`, `monitorHasMap=true`），证据见 `docs/audit/screenshots/pc_3d_study_plug_closeup.png` |
 | **BV-09** | `RISK-06`, `ART-06` | `NOT_SUBSTITUTABLE` | `NOT_SUBSTITUTABLE` | **`PENDING_DEVICE_VERIFICATION`** | 物理中低端手机 4 `PointLight` + `1024` 阴影 + `backdrop-filter` + 连续交互 FPS 与发热，**绝不用桌面 RTX 5060 替代** |
 | **BV-10** | `RISK-07`, `RISK-08` | **`PASS`** | — | `PENDING_DEVICE_VERIFICATION` | 1) `WEBGL_lose_context` 500ms 内 `restoreContext()` 无缝恢复 3D；2) 多次丢失超时自动降级 2D 显示 `.scene3d-fallback-pill`，点“恢复 3D”恢复 `drawCalls=56`；3) 拦截 `getContext('webgl2'/'webgl')=null` 实测初始化失败平滑降级 2D，0 控制台错误；4) Keep-alive 切页保持活跃上下文 `1`；5) `http://127.0.0.1:5173/` StrictMode 连续 10 次 2D↔3D 切换 0 报错、0 上下文泄漏警告 |
-| **BV-11** | `RISK-01`, `VQ-01`–`VQ-06` | **`PASS`（`VQ-01`–`VQ-05` + `1440×900` 回归）** | **`PASS`（`RISK-01` 修复后 `761/820/900/1024/390` 全零重叠）** | `PENDING_DEVICE_VERIFICATION` | 修复前：`risk01_narrow_pad_820x900_overlap.png` 复现重叠；修复后（`scene3d.css`）：`761×900`、`820×900`、`900×900`、`1024×900`、`1440×900`、`390×844` 全部实测 0 重叠（nav/brand/panel/HUD），`elementFromPoint` 验证“恢复 3D”按钮完全可见可点击，`820×900` 实测点击“恢复 3D”成功恢复 WebGL（`drawCalls=57`），WebGL 初始化失败 2D 降级同样 0 重叠且 0 控制台报错；证据见 `docs/audit/screenshots/risk01_fixed_*.png` |
+| **BV-11** | `RISK-01`, `VQ-01`–`VQ-06` | **`PASS`（`VQ-01`–`VQ-05` + `1120/1121/1320/1321/1440` 正常 3D 与 2D 降级一致）** | **`PASS`（`RISK-01` 正式关闭：`390/761/820/900/1024/1120/1121/1320/1321/1440` 全 10 视口零重叠）** | `PENDING_DEVICE_VERIFICATION` | 修复前：`risk01_narrow_pad_820x900_overlap.png` 复现重叠；修复后（`8753448`）：全 10 个视口（含 `1120/1121/1320/1321 × 900` 边界）实测 0 重叠（nav/brand/panel/HUD），`elementFromPoint` 验证“恢复 3D”按钮 100% 可点击，`820×900` 与 `1321×900` 实测点击“恢复 3D”成功恢复 WebGL（`drawCalls=57/56`），WebGL 初始化失败 2D 降级同样 0 重叠且 0 控制台报错；证据见 `docs/audit/screenshots/risk01_fixed_*.png` |

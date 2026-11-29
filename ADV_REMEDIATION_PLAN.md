@@ -356,14 +356,14 @@
 
 | 风险编号 | 风险描述 | 归属批次 / 处理策略 |
 | --- | --- | --- |
-| `RISK-01` | 窄屏 PAD（761px–1024px）自动降级横幅 `.scene3d-fallback-pill` 可能与品牌栏或右侧控制面板重叠 | 保留跟踪，待真机/窄屏 PAD 浏览器实测后评估微调定位 |
-| `RISK-02` | 混合设备非触控并发 `pointerdown` 覆写 `activeDragMode` | **第一批随 `ADV-04` 闭环** |
-| `RISK-03` | Builder 中途抛错与 Engine 分段初始化失败时的部分资源残留 | **第一批专项闭环**（含完整回滚与 `ADV-R03` 测试） |
-| `RISK-04` | `TICK_SIMULATION` / `CAR_UPDATE_CABIN_AC` 数值边界与非法输入防护 | **第三批随 `ADV-10` 闭环** |
-| `RISK-05` | `TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史 | 保留待产品策略确认，不擅自改动既定事件历史语义 |
-| `RISK-06` | 移动端中低端 GPU 4 盏 `PointLight` + `1024` 阴影 + `backdrop-filter` 帧率压力（含单包体 `1,046–1,049 kB` 首屏解析开销） | 保留待物理中低端手机真机性能实测（对应 `BV-09`、`ART-06`） |
-| `RISK-07` | （Stage 6 审查阶段新增独立观测项，不覆盖原 `RISK-05`）真实浏览器 Keep-alive 切页、后台节流与 `WEBGL_lose_context` 挂起恢复边界 | 保留跟踪，纳入 `BV-10` 浏览器实测 |
-| `RISK-08` | （Stage 6 审查阶段新增独立观测项，不覆盖原 `RISK-06`）React StrictMode 双调用与高频 2D↔3D 切换浏览器上下文压力 | 保留跟踪，纳入 `BV-10` 浏览器实测 |
+| `RISK-01` | 窄屏 PAD（761px–1024px）自动降级横幅 `.scene3d-fallback-pill` 可能与品牌栏或右侧控制面板重叠 | **已于提交 `8753448` 完成生产修复（`scene3d.css` + `QA-T05`），并经 Chrome `761/820/900/1024/1120/1121/1320/1321/1440/390` 全 10 视口零重叠与点击恢复 3D 实测正式关闭**（物理 PAD 真机手感保留于 `BV-11` `PENDING_DEVICE_VERIFICATION`） |
+| `RISK-02` | 混合设备非触控并发 `pointerdown` 覆写 `activeDragMode` | **第一批随 `ADV-04` 闭环**（`cedfb25`；PC 实测 `BV-04 PASS`，真机 `touchcancel` 保持 `PENDING_DEVICE_VERIFICATION`） |
+| `RISK-03` | Builder 中途抛错与 Engine 分段初始化失败时的部分资源残留 | **第一批专项闭环**（`cedfb25` + Batch A `90c95a4` 补齐 Engine 级多 Rig 回滚测试 `QA-T01`） |
+| `RISK-04` | `TICK_SIMULATION` / `CAR_UPDATE_CABIN_AC` 数值边界与非法输入防护 | **第三批随 `ADV-10` 闭环**（`1563537`） |
+| `RISK-05` | `TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史 | **保留未关闭**：待产品策略决策，不擅自改动既定事件历史语义 |
+| `RISK-06` | 移动端中低端 GPU 4 盏 `PointLight` + `1024` 阴影 + `backdrop-filter` 帧率压力（含单包体 `1,048.76 kB` 首屏解析开销） | **保留未关闭**：`PENDING_DEVICE_VERIFICATION`（待物理中低端手机真机性能与发热实测，对应 `BV-09`、`ART-06`，严禁用桌面机替代） |
+| `RISK-07` | （Stage 6 审查阶段新增独立观测项，不覆盖原 `RISK-05`）真实浏览器 Keep-alive 切页、后台节流与 `WEBGL_lose_context` 挂起恢复边界 | **PC 桌面浏览器 `BV-10` 已实测通过**（`WEBGL_lose_context` 恢复/超时降级/初始化失败降级/Keep-alive 均通过）；移动端真机保持 `PENDING_DEVICE_VERIFICATION` |
+| `RISK-08` | （Stage 6 审查阶段新增独立观测项，不覆盖原 `RISK-06`）React StrictMode 双调用与高频 2D↔3D 切换浏览器上下文压力 | **PC 桌面浏览器 `BV-10` 已实测通过**（StrictMode 连续 10 次 2D↔3D 切换 0 报错、0 上下文泄漏警告）；移动端真机保持 `PENDING_DEVICE_VERIFICATION` |
 
 ### 风险编号一致性校正声明（DOC-01）
 
