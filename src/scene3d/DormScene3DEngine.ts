@@ -102,6 +102,13 @@ export interface DormScene3DEngineCallbacks {
   onSelectDevice?: (deviceId: string, roomId: RoomId) => void;
 }
 
+export interface DormScene3DInitOverrides {
+  createRenderer?: () => WebGLRenderer;
+  buildApartment?: () => ProceduralApartmentRig;
+  buildDevices?: () => ProceduralDevicesRig;
+  buildEntities?: () => ProceduralEntitiesRig;
+}
+
 export interface DormScene3DEngineOptions {
   container: HTMLElement;
   initialCameraState: CameraState;
@@ -112,6 +119,8 @@ export interface DormScene3DEngineOptions {
   isHomeActive: boolean;
   clockRef: { current: ClockBridgeSnapshot };
   callbacks?: DormScene3DEngineCallbacks;
+  /** Optional dependency overrides for automated partial-init rollback tests; omitted in production. */
+  initOverrides?: DormScene3DInitOverrides;
 }
 
 function prefersReducedMotion(): boolean {
@@ -231,11 +240,13 @@ export class DormScene3DEngine {
 
   private readonly handleContextLostBound: (e: Event) => void;
   private readonly handleContextRestoredBound: () => void;
+  private readonly initOverrides?: DormScene3DInitOverrides;
 
   constructor(options: DormScene3DEngineOptions) {
     this.container = options.container;
     this.clockRef = options.clockRef;
     this.callbacks = options.callbacks ?? {};
+    this.initOverrides = options.initOverrides;
     this.minZoom = options.minZoom;
     this.maxZoom = options.maxZoom;
     this.zoomEnabled = options.zoomEnabled;
@@ -254,11 +265,13 @@ export class DormScene3DEngine {
 
   private init(initialCameraState: CameraState): void {
     try {
-      const renderer = new WebGLRenderer({
-        antialias: true,
-        alpha: true,
-        powerPreference: 'high-performance',
-      });
+      const renderer = this.initOverrides?.createRenderer
+        ? this.initOverrides.createRenderer()
+        : new WebGLRenderer({
+            antialias: true,
+            alpha: true,
+            powerPreference: 'high-performance',
+          });
       const gl = renderer.getContext();
       if (!gl || gl.isContextLost()) {
         renderer.dispose();
@@ -302,11 +315,17 @@ export class DormScene3DEngine {
 
       // Build M6.2/M6.3 procedural apartment, 10 interactive smart devices, and 3D human/EV entities.
       // Attach each rig immediately after creation so partial init failure rolls back cleanly (RISK-03).
-      this.apartmentRig = buildProceduralApartment();
+      this.apartmentRig = this.initOverrides?.buildApartment
+        ? this.initOverrides.buildApartment()
+        : buildProceduralApartment();
       this.scene.add(this.apartmentRig.root);
-      this.devicesRig = buildProceduralDevices();
+      this.devicesRig = this.initOverrides?.buildDevices
+        ? this.initOverrides.buildDevices()
+        : buildProceduralDevices();
       this.scene.add(this.devicesRig.root);
-      this.entitiesRig = buildProceduralEntities();
+      this.entitiesRig = this.initOverrides?.buildEntities
+        ? this.initOverrides.buildEntities()
+        : buildProceduralEntities();
       this.scene.add(this.entitiesRig.root);
 
       this.applyVisualState(true);

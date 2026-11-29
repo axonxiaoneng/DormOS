@@ -145,6 +145,519 @@ function prefersReducedMotion(): boolean {
   );
 }
 
+export function resolveIsoSvgCameraSync(params: {
+  currentCam: RenderedCamera;
+  cameraState: CameraState;
+  lastTransitionId: number;
+  isIdle: boolean;
+  reducedMotion?: boolean;
+}): {
+  kind: 'noop' | 'snap' | 'animate';
+  nextCam: RenderedCamera;
+  nextTransitionId: number;
+} {
+  const target = toRenderedCamera(
+    params.cameraState.viewBox,
+    params.cameraState.zoom,
+  );
+  if (params.cameraState.transitionId === params.lastTransitionId) {
+    // ADV-05 safety net: if cameraState viewBox/zoom drifted while idle (no active animation or manual input),
+    // immediately realign renderedCam so 2D SVG never stays out of sync with CameraContext.
+    if (params.isIdle) {
+      const cur = params.currentCam;
+      const drifted =
+        Math.abs(cur.x - target.x) > 0.25 ||
+        Math.abs(cur.y - target.y) > 0.25 ||
+        Math.abs(cur.w - target.w) > 0.25 ||
+        Math.abs(cur.h - target.h) > 0.25 ||
+        Math.abs(cur.zoom - target.zoom) > 0.005;
+      if (drifted) {
+        return {
+          kind: 'snap',
+          nextCam: target,
+          nextTransitionId: params.lastTransitionId,
+        };
+      }
+    }
+    return {
+      kind: 'noop',
+      nextCam: params.currentCam,
+      nextTransitionId: params.lastTransitionId,
+    };
+  }
+
+  const targetTransitionId = params.cameraState.transitionId;
+  const start = params.currentCam;
+  const alreadyAtTarget =
+    Math.abs(start.x - target.x) < 0.25 &&
+    Math.abs(start.y - target.y) < 0.25 &&
+    Math.abs(start.zoom - target.zoom) < 0.005;
+
+  if (
+    alreadyAtTarget ||
+    params.cameraState.transitionDurationMs <= 0 ||
+    (params.reducedMotion ?? prefersReducedMotion())
+  ) {
+    return {
+      kind: 'snap',
+      nextCam: target,
+      nextTransitionId: targetTransitionId,
+    };
+  }
+
+  return {
+    kind: 'animate',
+    nextCam: target,
+    nextTransitionId: targetTransitionId,
+  };
+}
+
+export interface IsoSvgInputControllerHandle {
+  resetAllInputSessions: () => void;
+  hasActiveInputSession: () => boolean;
+  detach: () => void;
+}
+
+export interface IsoSvgInputControllerOptions {
+  svg: SVGSVGElement;
+  win?: Pick<Window, 'addEventListener' | 'removeEventListener'>;
+  doc?: Pick<Document, 'addEventListener' | 'removeEventListener' | 'hidden'> | null;
+  getRenderedCam: () => RenderedCamera;
+  commitRenderedCam: (cam: RenderedCamera) => void;
+  getZoomEnabled: () => boolean;
+  getZoomBounds: () => { min: number; max: number };
+  cancelCameraAnimation: () => void;
+  onLinearZoomChange?: (
+    zoom: number,
+    options?: { customViewBox?: CameraViewBox; immediate?: boolean },
+  ) => void;
+  onManualPanChange?: (viewBox: CameraViewBox, zoom: number) => void;
+  onManualInteractingChange?: (interacting: boolean) => void;
+  setIsMousePanning?: (panning: boolean) => void;
+  setSuppressClickUntil?: (untilMs: number) => void;
+}
+
+/**
+ * QA-02 / ADV-04 / ADV-07: Production DOM input session controller for 2D ApartmentIsoSvg.
+ * Extracted verbatim from ApartmentIsoSvg's input effect so automated tests exercise the exact
+ * listener bindings (including `touchcancel`, `blur`, `visibilitychange`, unmount cleanup, and 3->2 re-anchoring).
+ */
+export function attachIsoSvgInputListeners(
+  options: IsoSvgInputControllerOptions,
+): IsoSvgInputControllerHandle {
+  const { svg } = options;
+  const win =
+    options.win ?? (typeof window !== 'undefined' ? window : undefined);
+  const doc =
+    options.doc !== undefined
+      ? options.doc
+      : typeof document !== 'undefined'
+        ? document
+        : null;
+
+  let pinchSession: PinchSession | null = null;
+  let panSession: PanSession | null = null;
+  let mousePan: PanSession | null = null;
+  let gestureAnchor: {
+    startZoom: number;
+    anchorSvgX: number;
+    anchorSvgY: number;
+    clientX: number;
+    clientY: number;
+  } | null = null;
+  let touchActive = false;
+
+  const resetAllInputSessions = () => {
+    pinchSession = null;
+    panSession = null;
+    mousePan = null;
+    gestureAnchor = null;
+    touchActive = false;
+    options.onManualInteractingChange?.(false);
+    options.setIsMousePanning?.(false);
+  };
+
+  const hasActiveInputSession = () =>
+    touchActive ||
+    pinchSession !== null ||
+    panSession !== null ||
+    mousePan !== null ||
+    gestureAnchor !== null;
+
+  const commitLinearZoomCam = (nextCam: RenderedCamera) => {
+    options.cancelCameraAnimation();
+    options.commitRenderedCam(nextCam);
+    options.onLinearZoomChange?.(nextCam.zoom, {
+      customViewBox: {
+        x: nextCam.x,
+        y: nextCam.y,
+        w: nextCam.w,
+        h: nextCam.h,
+      },
+      immediate: true,
+    });
+  };
+
+  const commitManualPanCam = (nextCam: RenderedCamera) => {
+    options.cancelCameraAnimation();
+    options.commitRenderedCam(nextCam);
+    options.onManualPanChange?.(
+      { x: nextCam.x, y: nextCam.y, w: nextCam.w, h: nextCam.h },
+      nextCam.zoom,
+    );
+  };
+
+  const startPinchFromTouches = (t1: Touch, t2: Touch) => {
+    const dist = Math.max(
+      10,
+      Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY),
+    );
+    const midX = (t1.clientX + t2.clientX) / 2;
+    const midY = (t1.clientY + t2.clientY) / 2;
+    const cam = options.getRenderedCam();
+    const { svgX, svgY } = clientToSvgPoint(svg, cam, midX, midY);
+    pinchSession = {
+      startDist: dist,
+      startZoom: cam.zoom,
+      startMidX: midX,
+      startMidY: midY,
+      anchorSvgX: svgX,
+      anchorSvgY: svgY,
+      pannedDuringPinch: false,
+    };
+    panSession = null;
+  };
+
+  const handleTouchStart = (e: TouchEvent) => {
+    if (e.touches.length >= 2) {
+      // Always prevent native webpage pinch-zoom on the scene container
+      e.preventDefault();
+      touchActive = true;
+      if (!options.getZoomEnabled()) {
+        pinchSession = null;
+        panSession = null;
+        return;
+      }
+      options.cancelCameraAnimation();
+      startPinchFromTouches(e.touches[0], e.touches[1]);
+      return;
+    }
+
+    if (e.touches.length === 1) {
+      touchActive = true;
+      const { min } = options.getZoomBounds();
+      const cam = options.getRenderedCam();
+      if (options.getZoomEnabled() && cam.zoom > min + 0.01) {
+        const t0 = e.touches[0];
+        panSession = {
+          startClientX: t0.clientX,
+          startClientY: t0.clientY,
+          startCam: cam,
+          moved: false,
+        };
+      } else {
+        panSession = null;
+      }
+    }
+  };
+
+  const handleTouchMove = (e: TouchEvent) => {
+    const { min, max } = options.getZoomBounds();
+    if (e.touches.length >= 2) {
+      // Always block browser webpage zoom during multi-touch on the scene
+      e.preventDefault();
+      if (!options.getZoomEnabled()) {
+        pinchSession = null;
+        return;
+      }
+      if (!pinchSession) {
+        options.cancelCameraAnimation();
+        startPinchFromTouches(e.touches[0], e.touches[1]);
+        return;
+      }
+      const t1 = e.touches[0];
+      const t2 = e.touches[1];
+      const dist = Math.max(
+        10,
+        Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY),
+      );
+      const midX = (t1.clientX + t2.clientX) / 2;
+      const midY = (t1.clientY + t2.clientY) / 2;
+      const session = pinchSession;
+      const targetZoom = session.startZoom * (dist / session.startDist);
+      const midDrift = Math.hypot(
+        midX - session.startMidX,
+        midY - session.startMidY,
+      );
+      if (midDrift >= 36 && targetZoom > min + 0.05) {
+        session.pannedDuringPinch = true;
+      }
+      const nextCam = zoomCameraToAnchor(
+        svg,
+        session.anchorSvgX,
+        session.anchorSvgY,
+        midX,
+        midY,
+        targetZoom,
+        min,
+        max,
+      );
+      if (session.pannedDuringPinch) {
+        options.onManualInteractingChange?.(true);
+        commitManualPanCam(nextCam);
+      } else {
+        commitLinearZoomCam(nextCam);
+      }
+      options.setSuppressClickUntil?.(performance.now() + 200);
+      return;
+    }
+
+    if (e.touches.length === 1 && panSession && options.getZoomEnabled()) {
+      const t0 = e.touches[0];
+      const pan = panSession;
+      const dx = t0.clientX - pan.startClientX;
+      const dy = t0.clientY - pan.startClientY;
+      if (pan.moved || Math.hypot(dx, dy) >= PAN_THRESHOLD_PX) {
+        if (!pan.moved) {
+          pan.moved = true;
+          options.onManualInteractingChange?.(true);
+        }
+        e.preventDefault();
+        const { scale } = getSvgViewportMetrics(svg, pan.startCam);
+        const clamped = clampViewBoxFromTopLeft(
+          pan.startCam.x - dx / scale,
+          pan.startCam.y - dy / scale,
+          pan.startCam.zoom,
+          min,
+          max,
+        );
+        commitManualPanCam(toRenderedCamera(clamped.viewBox, clamped.zoom));
+        options.setSuppressClickUntil?.(performance.now() + 200);
+      }
+    }
+  };
+
+  const handleTouchEnd = (e: TouchEvent) => {
+    const { min } = options.getZoomBounds();
+    if (e.type === 'touchcancel' && e.touches.length === 0) {
+      resetAllInputSessions();
+      return;
+    }
+    if (e.touches.length >= 2) {
+      // ADV-07: Re-anchor pinch session to remaining two fingers when dropping from 3+ touches
+      if (options.getZoomEnabled()) {
+        startPinchFromTouches(e.touches[0], e.touches[1]);
+      } else {
+        pinchSession = null;
+      }
+      return;
+    }
+    if (e.touches.length < 2) {
+      pinchSession = null;
+    }
+    const cam = options.getRenderedCam();
+    if (
+      e.touches.length === 1 &&
+      options.getZoomEnabled() &&
+      cam.zoom > min + 0.01
+    ) {
+      const t0 = e.touches[0];
+      panSession = {
+        startClientX: t0.clientX,
+        startClientY: t0.clientY,
+        startCam: cam,
+        moved: false,
+      };
+    } else if (e.touches.length === 0) {
+      panSession = null;
+      touchActive = false;
+      options.onManualInteractingChange?.(false);
+    }
+  };
+
+  // PC / Trackpad Continuous Linear Wheel Zoom (uniform deltaZoom per wheel step, zero exponential jumpiness)
+  const handleWheel = (e: WheelEvent) => {
+    if (e.ctrlKey) {
+      e.preventDefault();
+    }
+    if (!options.getZoomEnabled()) return;
+    e.preventDefault();
+    const { min, max } = options.getZoomBounds();
+    const cam = options.getRenderedCam();
+    const { svgX, svgY } = clientToSvgPoint(svg, cam, e.clientX, e.clientY);
+    const linearStep = e.ctrlKey ? 0.0035 : 0.0014;
+    const targetZoom = cam.zoom - e.deltaY * linearStep;
+    const nextCam = zoomCameraToAnchor(
+      svg,
+      svgX,
+      svgY,
+      e.clientX,
+      e.clientY,
+      targetZoom,
+      min,
+      max,
+    );
+    commitLinearZoomCam(nextCam);
+  };
+
+  // PC Mouse Drag-to-Pan when zoomed in (with 6px threshold so clicks on rooms/devices never conflict)
+  const handleMouseDown = (e: globalThis.MouseEvent) => {
+    if (e.button !== 0 || touchActive) return;
+    const { min } = options.getZoomBounds();
+    const cam = options.getRenderedCam();
+    if (!options.getZoomEnabled() || cam.zoom <= min + 0.01) {
+      mousePan = null;
+      return;
+    }
+    // Prevent native text-selection / drag-and-drop over SVG labels from swallowing mouseup
+    e.preventDefault();
+    mousePan = {
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startCam: cam,
+      moved: false,
+    };
+  };
+
+  const handleWindowMouseUp = () => {
+    if (!mousePan) return;
+    mousePan = null;
+    options.onManualInteractingChange?.(false);
+    options.setIsMousePanning?.(false);
+  };
+
+  const handleWindowMouseMove = (e: globalThis.MouseEvent) => {
+    const pan = mousePan;
+    if (!pan || !options.getZoomEnabled()) return;
+    // Defensive release: if primary button is no longer held (e.g. released off-window), end pan immediately
+    if ((e.buttons & 1) === 0) {
+      handleWindowMouseUp();
+      return;
+    }
+    const dx = e.clientX - pan.startClientX;
+    const dy = e.clientY - pan.startClientY;
+    if (!pan.moved && Math.hypot(dx, dy) < PAN_THRESHOLD_PX) {
+      return;
+    }
+    if (!pan.moved) {
+      pan.moved = true;
+      options.onManualInteractingChange?.(true);
+      options.setIsMousePanning?.(true);
+    }
+    const { min, max } = options.getZoomBounds();
+    const { scale } = getSvgViewportMetrics(svg, pan.startCam);
+    const clamped = clampViewBoxFromTopLeft(
+      pan.startCam.x - dx / scale,
+      pan.startCam.y - dy / scale,
+      pan.startCam.zoom,
+      min,
+      max,
+    );
+    commitManualPanCam(toRenderedCamera(clamped.viewBox, clamped.zoom));
+    options.setSuppressClickUntil?.(performance.now() + 200);
+  };
+
+  // Safari / iOS WebKit gesture events (always prevent webpage zoom)
+  const handleGestureStart = (rawEvent: Event) => {
+    rawEvent.preventDefault();
+    if (touchActive || !options.getZoomEnabled()) {
+      gestureAnchor = null;
+      return;
+    }
+    options.cancelCameraAnimation();
+    const ge = rawEvent as GestureLikeEvent;
+    const rect = svg.getBoundingClientRect();
+    const cx = ge.clientX ?? rect.left + rect.width / 2;
+    const cy = ge.clientY ?? rect.top + rect.height / 2;
+    const cam = options.getRenderedCam();
+    const { svgX, svgY } = clientToSvgPoint(svg, cam, cx, cy);
+    gestureAnchor = {
+      startZoom: cam.zoom,
+      anchorSvgX: svgX,
+      anchorSvgY: svgY,
+      clientX: cx,
+      clientY: cy,
+    };
+  };
+
+  const handleGestureChange = (rawEvent: Event) => {
+    rawEvent.preventDefault();
+    if (touchActive || !options.getZoomEnabled() || !gestureAnchor) {
+      return;
+    }
+    const { min, max } = options.getZoomBounds();
+    const ge = rawEvent as GestureLikeEvent;
+    const scale = ge.scale ?? 1;
+    const anchor = gestureAnchor;
+    const nextCam = zoomCameraToAnchor(
+      svg,
+      anchor.anchorSvgX,
+      anchor.anchorSvgY,
+      ge.clientX ?? anchor.clientX,
+      ge.clientY ?? anchor.clientY,
+      anchor.startZoom * scale,
+      min,
+      max,
+    );
+    commitLinearZoomCam(nextCam);
+    options.setSuppressClickUntil?.(performance.now() + 200);
+  };
+
+  const handleGestureEnd = (rawEvent: Event) => {
+    rawEvent.preventDefault();
+    gestureAnchor = null;
+  };
+
+  const handleVisibilityInterrupt = () => {
+    if (doc && doc.hidden) {
+      resetAllInputSessions();
+    }
+  };
+
+  svg.addEventListener('touchstart', handleTouchStart, { passive: false });
+  svg.addEventListener('touchmove', handleTouchMove, { passive: false });
+  svg.addEventListener('touchend', handleTouchEnd, { passive: false });
+  svg.addEventListener('touchcancel', handleTouchEnd, { passive: false });
+  svg.addEventListener('wheel', handleWheel, { passive: false });
+  svg.addEventListener('mousedown', handleMouseDown);
+  win?.addEventListener('mousemove', handleWindowMouseMove);
+  win?.addEventListener('mouseup', handleWindowMouseUp);
+  // ADV-04: window blur & page hide abort BOTH mouse and touch sessions cleanly
+  win?.addEventListener('blur', resetAllInputSessions);
+  if (doc && typeof doc.addEventListener === 'function') {
+    doc.addEventListener('visibilitychange', handleVisibilityInterrupt);
+  }
+  svg.addEventListener('gesturestart', handleGestureStart, { passive: false });
+  svg.addEventListener('gesturechange', handleGestureChange, { passive: false });
+  svg.addEventListener('gestureend', handleGestureEnd, { passive: false });
+
+  const detach = () => {
+    options.cancelCameraAnimation();
+    resetAllInputSessions();
+    svg.removeEventListener('touchstart', handleTouchStart);
+    svg.removeEventListener('touchmove', handleTouchMove);
+    svg.removeEventListener('touchend', handleTouchEnd);
+    svg.removeEventListener('touchcancel', handleTouchEnd);
+    svg.removeEventListener('wheel', handleWheel);
+    svg.removeEventListener('mousedown', handleMouseDown);
+    win?.removeEventListener('mousemove', handleWindowMouseMove);
+    win?.removeEventListener('mouseup', handleWindowMouseUp);
+    win?.removeEventListener('blur', resetAllInputSessions);
+    if (doc && typeof doc.removeEventListener === 'function') {
+      doc.removeEventListener('visibilitychange', handleVisibilityInterrupt);
+    }
+    svg.removeEventListener('gesturestart', handleGestureStart);
+    svg.removeEventListener('gesturechange', handleGestureChange);
+    svg.removeEventListener('gestureend', handleGestureEnd);
+  };
+
+  return {
+    resetAllInputSessions,
+    hasActiveInputSession,
+    detach,
+  };
+}
+
 interface ApartmentIsoSvgProps {
   /** Decoupled smart camera target state */
   cameraState: CameraState;
@@ -230,17 +743,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
   const onManualInteractingRef = useRef(onManualInteractingChange);
   const onAnimatingChangeRef = useRef(onAnimatingChange);
 
-  const pinchSessionRef = useRef<PinchSession | null>(null);
-  const panSessionRef = useRef<PanSession | null>(null);
-  const mousePanRef = useRef<PanSession | null>(null);
-  const gestureAnchorRef = useRef<{
-    startZoom: number;
-    anchorSvgX: number;
-    anchorSvgY: number;
-    clientX: number;
-    clientY: number;
-  } | null>(null);
-  const touchActiveRef = useRef<boolean>(false);
+  const inputControllerRef = useRef<IsoSvgInputControllerHandle | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
 
   const animRafRef = useRef<number | null>(null);
@@ -277,55 +780,44 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
 
   // Smoothly animate programmatic camera transitions (FollowHuman, FocusRoom, Overview)
   useEffect(() => {
-    const target = toRenderedCamera(cameraState.viewBox, cameraState.zoom);
-    if (cameraState.transitionId === lastTransitionIdRef.current) {
-      // ADV-05 safety net: if cameraState viewBox/zoom drifted while idle (no active animation or manual input),
-      // immediately realign renderedCam so 2D SVG never stays out of sync with CameraContext.
-      const isIdle =
-        activeAnimTransitionIdRef.current === null &&
-        animRafRef.current === null &&
-        animDelayRef.current === null &&
-        !touchActiveRef.current &&
-        !pinchSessionRef.current &&
-        !panSessionRef.current &&
-        !mousePanRef.current &&
-        !gestureAnchorRef.current;
-      if (isIdle) {
-        const cur = renderedCamRef.current;
-        const drifted =
-          Math.abs(cur.x - target.x) > 0.25 ||
-          Math.abs(cur.y - target.y) > 0.25 ||
-          Math.abs(cur.w - target.w) > 0.25 ||
-          Math.abs(cur.h - target.h) > 0.25 ||
-          Math.abs(cur.zoom - target.zoom) > 0.005;
-        if (drifted) {
-          renderedCamRef.current = target;
-          setRenderedCam(target);
-        }
+    const isIdle =
+      activeAnimTransitionIdRef.current === null &&
+      animRafRef.current === null &&
+      animDelayRef.current === null &&
+      !(inputControllerRef.current?.hasActiveInputSession() ?? false);
+
+    const syncPlan = resolveIsoSvgCameraSync({
+      currentCam: renderedCamRef.current,
+      cameraState,
+      lastTransitionId: lastTransitionIdRef.current,
+      isIdle,
+    });
+
+    if (syncPlan.kind === 'noop') {
+      return;
+    }
+
+    const isSameTransition =
+      syncPlan.nextTransitionId === lastTransitionIdRef.current;
+    lastTransitionIdRef.current = syncPlan.nextTransitionId;
+
+    if (syncPlan.kind === 'snap') {
+      if (!isSameTransition) {
+        cancelCameraAnimation();
+      }
+      renderedCamRef.current = syncPlan.nextCam;
+      setRenderedCam(syncPlan.nextCam);
+      if (!isSameTransition) {
+        onAnimatingChangeRef.current?.(false, syncPlan.nextTransitionId);
       }
       return;
     }
-    const targetTransitionId = cameraState.transitionId;
-    lastTransitionIdRef.current = targetTransitionId;
+
+    const targetTransitionId = syncPlan.nextTransitionId;
+    const target = syncPlan.nextCam;
     cancelCameraAnimation();
 
     const start = renderedCamRef.current;
-
-    const alreadyAtTarget =
-      Math.abs(start.x - target.x) < 0.25 &&
-      Math.abs(start.y - target.y) < 0.25 &&
-      Math.abs(start.zoom - target.zoom) < 0.005;
-
-    if (
-      alreadyAtTarget ||
-      cameraState.transitionDurationMs <= 0 ||
-      prefersReducedMotion()
-    ) {
-      renderedCamRef.current = target;
-      setRenderedCam(target);
-      onAnimatingChangeRef.current?.(false, targetTransitionId);
-      return;
-    }
 
     const startCx = start.x + start.w / 2;
     const startCy = start.y + start.h / 2;
@@ -405,13 +897,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
   ]);
 
   const resetAllInputSessions = useCallback(() => {
-    pinchSessionRef.current = null;
-    panSessionRef.current = null;
-    mousePanRef.current = null;
-    gestureAnchorRef.current = null;
-    touchActiveRef.current = false;
-    onManualInteractingRef.current?.(false);
-    setIsMousePanning(false);
+    inputControllerRef.current?.resetAllInputSessions();
   }, []);
 
   // Immediately drop any active manual gesture when mobile Bottom Sheet expands/drags or forced overview activates
@@ -425,382 +911,39 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
     const svg = svgRef.current;
     if (!svg) return;
 
-    const commitLinearZoomCam = (nextCam: RenderedCamera) => {
-      cancelCameraAnimation();
-      renderedCamRef.current = nextCam;
-      setRenderedCam(nextCam);
-      onLinearZoomRef.current?.(nextCam.zoom, {
-        customViewBox: {
-          x: nextCam.x,
-          y: nextCam.y,
-          w: nextCam.w,
-          h: nextCam.h,
-        },
-        immediate: true,
-      });
-    };
-
-    const commitManualPanCam = (nextCam: RenderedCamera) => {
-      cancelCameraAnimation();
-      renderedCamRef.current = nextCam;
-      setRenderedCam(nextCam);
-      onManualPanRef.current?.(
-        { x: nextCam.x, y: nextCam.y, w: nextCam.w, h: nextCam.h },
-        nextCam.zoom,
-      );
-    };
-
-    const startPinchFromTouches = (t1: Touch, t2: Touch) => {
-      const dist = Math.max(
-        10,
-        Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY),
-      );
-      const midX = (t1.clientX + t2.clientX) / 2;
-      const midY = (t1.clientY + t2.clientY) / 2;
-      const cam = renderedCamRef.current;
-      const { svgX, svgY } = clientToSvgPoint(svg, cam, midX, midY);
-      pinchSessionRef.current = {
-        startDist: dist,
-        startZoom: cam.zoom,
-        startMidX: midX,
-        startMidY: midY,
-        anchorSvgX: svgX,
-        anchorSvgY: svgY,
-        pannedDuringPinch: false,
-      };
-      panSessionRef.current = null;
-    };
-
-    const handleTouchStart = (e: TouchEvent) => {
-      if (e.touches.length >= 2) {
-        // Always prevent native webpage pinch-zoom on the scene container
-        e.preventDefault();
-        touchActiveRef.current = true;
-        if (!zoomEnabledRef.current) {
-          pinchSessionRef.current = null;
-          panSessionRef.current = null;
-          return;
-        }
-        cancelCameraAnimation();
-        startPinchFromTouches(e.touches[0], e.touches[1]);
-        return;
-      }
-
-      if (e.touches.length === 1) {
-        touchActiveRef.current = true;
-        const { min } = zoomBoundsRef.current;
-        if (zoomEnabledRef.current && renderedCamRef.current.zoom > min + 0.01) {
-          const t0 = e.touches[0];
-          panSessionRef.current = {
-            startClientX: t0.clientX,
-            startClientY: t0.clientY,
-            startCam: renderedCamRef.current,
-            moved: false,
-          };
-        } else {
-          panSessionRef.current = null;
-        }
-      }
-    };
-
-    const handleTouchMove = (e: TouchEvent) => {
-      const { min, max } = zoomBoundsRef.current;
-      if (e.touches.length >= 2) {
-        // Always block browser webpage zoom during multi-touch on the scene
-        e.preventDefault();
-        if (!zoomEnabledRef.current) {
-          pinchSessionRef.current = null;
-          return;
-        }
-        if (!pinchSessionRef.current) {
-          cancelCameraAnimation();
-          startPinchFromTouches(e.touches[0], e.touches[1]);
-          return;
-        }
-        const t1 = e.touches[0];
-        const t2 = e.touches[1];
-        const dist = Math.max(
-          10,
-          Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY),
-        );
-        const midX = (t1.clientX + t2.clientX) / 2;
-        const midY = (t1.clientY + t2.clientY) / 2;
-        const session = pinchSessionRef.current;
-        const targetZoom = session.startZoom * (dist / session.startDist);
-        const midDrift = Math.hypot(
-          midX - session.startMidX,
-          midY - session.startMidY,
-        );
-        if (midDrift >= 36 && targetZoom > min + 0.05) {
-          session.pannedDuringPinch = true;
-        }
-        const nextCam = zoomCameraToAnchor(
-          svg,
-          session.anchorSvgX,
-          session.anchorSvgY,
-          midX,
-          midY,
-          targetZoom,
-          min,
-          max,
-        );
-        if (session.pannedDuringPinch) {
-          onManualInteractingRef.current?.(true);
-          commitManualPanCam(nextCam);
-        } else {
-          commitLinearZoomCam(nextCam);
-        }
-        suppressClickUntilRef.current = performance.now() + 200;
-        return;
-      }
-
-      if (e.touches.length === 1 && panSessionRef.current && zoomEnabledRef.current) {
-        const t0 = e.touches[0];
-        const pan = panSessionRef.current;
-        const dx = t0.clientX - pan.startClientX;
-        const dy = t0.clientY - pan.startClientY;
-        if (pan.moved || Math.hypot(dx, dy) >= PAN_THRESHOLD_PX) {
-          if (!pan.moved) {
-            pan.moved = true;
-            onManualInteractingRef.current?.(true);
-          }
-          e.preventDefault();
-          const { scale } = getSvgViewportMetrics(svg, pan.startCam);
-          const clamped = clampViewBoxFromTopLeft(
-            pan.startCam.x - dx / scale,
-            pan.startCam.y - dy / scale,
-            pan.startCam.zoom,
-            min,
-            max,
-          );
-          commitManualPanCam(toRenderedCamera(clamped.viewBox, clamped.zoom));
-          suppressClickUntilRef.current = performance.now() + 200;
-        }
-      }
-    };
-
-    const handleTouchEnd = (e: TouchEvent) => {
-      const { min } = zoomBoundsRef.current;
-      if (e.type === 'touchcancel' && e.touches.length === 0) {
-        resetAllInputSessions();
-        return;
-      }
-      if (e.touches.length >= 2) {
-        // ADV-07: Re-anchor pinch session to remaining two fingers when dropping from 3+ touches
-        if (zoomEnabledRef.current) {
-          startPinchFromTouches(e.touches[0], e.touches[1]);
-        } else {
-          pinchSessionRef.current = null;
-        }
-        return;
-      }
-      if (e.touches.length < 2) {
-        pinchSessionRef.current = null;
-      }
-      if (
-        e.touches.length === 1 &&
-        zoomEnabledRef.current &&
-        renderedCamRef.current.zoom > min + 0.01
-      ) {
-        const t0 = e.touches[0];
-        panSessionRef.current = {
-          startClientX: t0.clientX,
-          startClientY: t0.clientY,
-          startCam: renderedCamRef.current,
-          moved: false,
-        };
-      } else if (e.touches.length === 0) {
-        panSessionRef.current = null;
-        touchActiveRef.current = false;
-        onManualInteractingRef.current?.(false);
-      }
-    };
-
-    // PC / Trackpad Continuous Linear Wheel Zoom (uniform deltaZoom per wheel step, zero exponential jumpiness)
-    const handleWheel = (e: WheelEvent) => {
-      if (e.ctrlKey) {
-        e.preventDefault();
-      }
-      if (!zoomEnabledRef.current) return;
-      e.preventDefault();
-      const { min, max } = zoomBoundsRef.current;
-      const cam = renderedCamRef.current;
-      const { svgX, svgY } = clientToSvgPoint(svg, cam, e.clientX, e.clientY);
-      const linearStep = e.ctrlKey ? 0.0035 : 0.0014;
-      const targetZoom = cam.zoom - e.deltaY * linearStep;
-      const nextCam = zoomCameraToAnchor(
-        svg,
-        svgX,
-        svgY,
-        e.clientX,
-        e.clientY,
-        targetZoom,
-        min,
-        max,
-      );
-      commitLinearZoomCam(nextCam);
-    };
-
-    // PC Mouse Drag-to-Pan when zoomed in (with 6px threshold so clicks on rooms/devices never conflict)
-    const handleMouseDown = (e: globalThis.MouseEvent) => {
-      if (e.button !== 0 || touchActiveRef.current) return;
-      const { min } = zoomBoundsRef.current;
-      if (!zoomEnabledRef.current || renderedCamRef.current.zoom <= min + 0.01) {
-        mousePanRef.current = null;
-        return;
-      }
-      // Prevent native text-selection / drag-and-drop over SVG labels from swallowing mouseup
-      e.preventDefault();
-      mousePanRef.current = {
-        startClientX: e.clientX,
-        startClientY: e.clientY,
-        startCam: renderedCamRef.current,
-        moved: false,
-      };
-    };
-
-    const handleWindowMouseUp = () => {
-      if (!mousePanRef.current) return;
-      mousePanRef.current = null;
-      onManualInteractingRef.current?.(false);
-      setIsMousePanning(false);
-    };
-
-    const handleWindowMouseMove = (e: globalThis.MouseEvent) => {
-      const pan = mousePanRef.current;
-      if (!pan || !zoomEnabledRef.current) return;
-      // Defensive release: if primary button is no longer held (e.g. released off-window), end pan immediately
-      if ((e.buttons & 1) === 0) {
-        handleWindowMouseUp();
-        return;
-      }
-      const dx = e.clientX - pan.startClientX;
-      const dy = e.clientY - pan.startClientY;
-      if (!pan.moved && Math.hypot(dx, dy) < PAN_THRESHOLD_PX) {
-        return;
-      }
-      if (!pan.moved) {
-        pan.moved = true;
-        onManualInteractingRef.current?.(true);
-        setIsMousePanning(true);
-      }
-      const { min, max } = zoomBoundsRef.current;
-      const { scale } = getSvgViewportMetrics(svg, pan.startCam);
-      const clamped = clampViewBoxFromTopLeft(
-        pan.startCam.x - dx / scale,
-        pan.startCam.y - dy / scale,
-        pan.startCam.zoom,
-        min,
-        max,
-      );
-      commitManualPanCam(toRenderedCamera(clamped.viewBox, clamped.zoom));
-      suppressClickUntilRef.current = performance.now() + 200;
-    };
-
-    // Safari / iOS WebKit gesture events (always prevent webpage zoom)
-    const handleGestureStart = (rawEvent: Event) => {
-      rawEvent.preventDefault();
-      if (touchActiveRef.current || !zoomEnabledRef.current) {
-        gestureAnchorRef.current = null;
-        return;
-      }
-      cancelCameraAnimation();
-      const ge = rawEvent as GestureLikeEvent;
-      const rect = svg.getBoundingClientRect();
-      const cx = ge.clientX ?? rect.left + rect.width / 2;
-      const cy = ge.clientY ?? rect.top + rect.height / 2;
-      const cam = renderedCamRef.current;
-      const { svgX, svgY } = clientToSvgPoint(svg, cam, cx, cy);
-      gestureAnchorRef.current = {
-        startZoom: cam.zoom,
-        anchorSvgX: svgX,
-        anchorSvgY: svgY,
-        clientX: cx,
-        clientY: cy,
-      };
-    };
-
-    const handleGestureChange = (rawEvent: Event) => {
-      rawEvent.preventDefault();
-      if (
-        touchActiveRef.current ||
-        !zoomEnabledRef.current ||
-        !gestureAnchorRef.current
-      ) {
-        return;
-      }
-      const { min, max } = zoomBoundsRef.current;
-      const ge = rawEvent as GestureLikeEvent;
-      const scale = ge.scale ?? 1;
-      const anchor = gestureAnchorRef.current;
-      const nextCam = zoomCameraToAnchor(
-        svg,
-        anchor.anchorSvgX,
-        anchor.anchorSvgY,
-        ge.clientX ?? anchor.clientX,
-        ge.clientY ?? anchor.clientY,
-        anchor.startZoom * scale,
-        min,
-        max,
-      );
-      commitLinearZoomCam(nextCam);
-      suppressClickUntilRef.current = performance.now() + 200;
-    };
-
-    const handleGestureEnd = (rawEvent: Event) => {
-      rawEvent.preventDefault();
-      gestureAnchorRef.current = null;
-    };
-
-    const handleVisibilityInterrupt = () => {
-      if (typeof document !== 'undefined' && document.hidden) {
-        resetAllInputSessions();
-      }
-    };
-
-    svg.addEventListener('touchstart', handleTouchStart, { passive: false });
-    svg.addEventListener('touchmove', handleTouchMove, { passive: false });
-    svg.addEventListener('touchend', handleTouchEnd, { passive: false });
-    svg.addEventListener('touchcancel', handleTouchEnd, { passive: false });
-    svg.addEventListener('wheel', handleWheel, { passive: false });
-    svg.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('mousemove', handleWindowMouseMove);
-    window.addEventListener('mouseup', handleWindowMouseUp);
-    // ADV-04: window blur & page hide abort BOTH mouse and touch sessions cleanly
-    window.addEventListener('blur', resetAllInputSessions);
-    if (
-      typeof document !== 'undefined' &&
-      typeof document.addEventListener === 'function'
-    ) {
-      document.addEventListener('visibilitychange', handleVisibilityInterrupt);
-    }
-    svg.addEventListener('gesturestart', handleGestureStart, { passive: false });
-    svg.addEventListener('gesturechange', handleGestureChange, { passive: false });
-    svg.addEventListener('gestureend', handleGestureEnd, { passive: false });
+    const handle = attachIsoSvgInputListeners({
+      svg,
+      getRenderedCam: () => renderedCamRef.current,
+      commitRenderedCam: (nextCam) => {
+        renderedCamRef.current = nextCam;
+        setRenderedCam(nextCam);
+      },
+      getZoomEnabled: () => zoomEnabledRef.current,
+      getZoomBounds: () => zoomBoundsRef.current,
+      cancelCameraAnimation,
+      onLinearZoomChange: (zoom, opts) => {
+        onLinearZoomRef.current?.(zoom, opts);
+      },
+      onManualPanChange: (viewBox, zoom) => {
+        onManualPanRef.current?.(viewBox, zoom);
+      },
+      onManualInteractingChange: (interacting) => {
+        onManualInteractingRef.current?.(interacting);
+      },
+      setIsMousePanning,
+      setSuppressClickUntil: (untilMs) => {
+        suppressClickUntilRef.current = untilMs;
+      },
+    });
+    inputControllerRef.current = handle;
 
     return () => {
-      cancelCameraAnimation();
-      resetAllInputSessions();
-      svg.removeEventListener('touchstart', handleTouchStart);
-      svg.removeEventListener('touchmove', handleTouchMove);
-      svg.removeEventListener('touchend', handleTouchEnd);
-      svg.removeEventListener('touchcancel', handleTouchEnd);
-      svg.removeEventListener('wheel', handleWheel);
-      svg.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('mousemove', handleWindowMouseMove);
-      window.removeEventListener('mouseup', handleWindowMouseUp);
-      window.removeEventListener('blur', resetAllInputSessions);
-      if (
-        typeof document !== 'undefined' &&
-        typeof document.removeEventListener === 'function'
-      ) {
-        document.removeEventListener('visibilitychange', handleVisibilityInterrupt);
+      handle.detach();
+      if (inputControllerRef.current === handle) {
+        inputControllerRef.current = null;
       }
-      svg.removeEventListener('gesturestart', handleGestureStart);
-      svg.removeEventListener('gesturechange', handleGestureChange);
-      svg.removeEventListener('gestureend', handleGestureEnd);
     };
-  }, [cancelCameraAnimation, resetAllInputSessions]);
+  }, [cancelCameraAnimation]);
 
   const handleSvgClickCapture = useCallback((e: MouseEvent<SVGSVGElement>) => {
     if (performance.now() < suppressClickUntilRef.current) {

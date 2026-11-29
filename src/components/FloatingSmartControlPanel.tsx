@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useRef,
   useState,
@@ -79,6 +78,281 @@ interface DragSession {
   hasMoved: boolean;
 }
 
+export interface BottomSheetGrabberTarget {
+  setPointerCapture: (pointerId: number) => void;
+  hasPointerCapture: (pointerId: number) => boolean;
+  releasePointerCapture: (pointerId: number) => void;
+}
+
+export interface BottomSheetDragControllerDeps {
+  getViewportWidth: () => number;
+  getExpanded: () => boolean;
+  getWorkspaceHeight: () => number | null;
+  getPanelHeight: () => number | null;
+  getGrabberEl: () => BottomSheetGrabberTarget | null;
+  onDragChange: (metrics: SheetDragMetrics | null) => void;
+  onToggleExpanded: () => void;
+  onDragCommit: (nextExpanded: boolean, durationMs: number) => void;
+  now?: () => number;
+}
+
+export interface BottomSheetDragController {
+  handlePointerDown: (e: {
+    pointerType: string;
+    button: number;
+    pointerId: number;
+    clientY: number;
+    currentTarget: Pick<BottomSheetGrabberTarget, 'setPointerCapture'>;
+  }) => void;
+  handlePointerMove: (e: { pointerId: number; clientY: number }) => void;
+  finishDragSession: (
+    e: {
+      pointerId: number;
+      currentTarget: Pick<
+        BottomSheetGrabberTarget,
+        'hasPointerCapture' | 'releasePointerCapture'
+      >;
+    },
+    cancelled: boolean,
+  ) => void;
+  abortDragSession: () => void;
+  syncHomeActive: (isHomeActive: boolean) => void;
+  attachWindowListeners: (
+    win?: Pick<Window, 'addEventListener' | 'removeEventListener'>,
+  ) => () => void;
+  isSessionActive: () => boolean;
+}
+
+/**
+ * QA-03 / ADV-09: Production drag-session lifecycle controller for Mobile Bottom Sheet.
+ * Extracted verbatim from FloatingSmartControlPanel so behavioral tests execute the exact
+ * pointer-capture acquisition, window blur / resize / page-leave abort, releasePointerCapture,
+ * onDragChange(null) notification, and post-abort drag recovery path.
+ */
+export function createBottomSheetDragController(
+  deps: BottomSheetDragControllerDeps,
+): BottomSheetDragController {
+  let session: DragSession | null = null;
+  const getNow = deps.now ?? (() => performance.now());
+
+  const abortDragSession = () => {
+    const active = session;
+    if (!active) {
+      return;
+    }
+    session = null;
+    try {
+      const grabberEl = deps.getGrabberEl();
+      if (grabberEl && grabberEl.hasPointerCapture(active.pointerId)) {
+        grabberEl.releasePointerCapture(active.pointerId);
+      }
+    } catch {
+      // Safe fallback if pointer capture is already released or synthetic
+    }
+    deps.onDragChange(null);
+  };
+
+  const syncHomeActive = (isHomeActive: boolean) => {
+    if (
+      shouldAbortBottomSheetDrag({
+        isHomeActive,
+        viewportWidth: deps.getViewportWidth(),
+      })
+    ) {
+      abortDragSession();
+    }
+  };
+
+  const attachWindowListeners = (
+    win?: Pick<Window, 'addEventListener' | 'removeEventListener'>,
+  ) => {
+    const targetWin =
+      win ?? (typeof window !== 'undefined' ? window : undefined);
+    if (!targetWin) {
+      return () => {
+        abortDragSession();
+      };
+    }
+    const handleResize = () => {
+      if (
+        shouldAbortBottomSheetDrag({
+          isHomeActive: true,
+          viewportWidth: deps.getViewportWidth(),
+        })
+      ) {
+        abortDragSession();
+      }
+    };
+    const handleBlur = () => {
+      if (
+        shouldAbortBottomSheetDrag({
+          isHomeActive: true,
+          viewportWidth: deps.getViewportWidth(),
+          isWindowBlurred: true,
+        })
+      ) {
+        abortDragSession();
+      }
+    };
+    targetWin.addEventListener('resize', handleResize);
+    targetWin.addEventListener('blur', handleBlur);
+    return () => {
+      targetWin.removeEventListener('resize', handleResize);
+      targetWin.removeEventListener('blur', handleBlur);
+      abortDragSession();
+    };
+  };
+
+  const handlePointerDown: BottomSheetDragController['handlePointerDown'] = (
+    e,
+  ) => {
+    if (deps.getViewportWidth() > MOBILE_BREAKPOINT) {
+      return;
+    }
+    if (e.pointerType === 'mouse' && e.button !== 0) {
+      return;
+    }
+    const wsHeight = deps.getWorkspaceHeight();
+    const panelHeight = deps.getPanelHeight();
+    if (wsHeight === null || panelHeight === null) {
+      return;
+    }
+
+    const minHeight = SHEET_COLLAPSED_H;
+    const maxHeight = Math.max(
+      minHeight + 120,
+      Math.min(Math.round(wsHeight * 0.6), 440),
+    );
+    const liveHeight = Math.max(minHeight, Math.min(maxHeight, panelHeight));
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safe fallback if synthetic pointer event has no active browser capture
+    }
+
+    session = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      startHeight: liveHeight,
+      minHeight,
+      maxHeight,
+      currentHeight: liveHeight,
+      lastY: e.clientY,
+      lastTime: getNow(),
+      velocity: 0,
+      hasMoved: false,
+    };
+  };
+
+  const handlePointerMove: BottomSheetDragController['handlePointerMove'] = (
+    e,
+  ) => {
+    const active = session;
+    if (!active || active.pointerId !== e.pointerId) {
+      return;
+    }
+
+    const deltaFromStart = active.startY - e.clientY; // positive = drag upward
+    if (!active.hasMoved && Math.abs(deltaFromStart) < DRAG_ACTIVATION_PX) {
+      return;
+    }
+    active.hasMoved = true;
+
+    const now = getNow();
+    const dt = Math.max(4, now - active.lastTime);
+    const instantV = (active.lastY - e.clientY) / dt;
+    // If finger paused for >90ms before release, decay velocity smoothly to zero
+    active.velocity =
+      now - active.lastTime > 90
+        ? instantV * 0.25
+        : active.velocity * 0.35 + instantV * 0.65;
+    active.lastY = e.clientY;
+    active.lastTime = now;
+
+    const clamped = Math.max(
+      active.minHeight,
+      Math.min(active.maxHeight, active.startHeight + deltaFromStart),
+    );
+    active.currentHeight = clamped;
+
+    const span = Math.max(1, active.maxHeight - active.minHeight);
+    const progress = (clamped - active.minHeight) / span;
+
+    deps.onDragChange({
+      active: true,
+      heightPx: clamped,
+      progress,
+    });
+  };
+
+  const finishDragSession: BottomSheetDragController['finishDragSession'] = (
+    e,
+    cancelled,
+  ) => {
+    const active = session;
+    if (!active || active.pointerId !== e.pointerId) {
+      return;
+    }
+    session = null;
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore release errors on synthetic events
+    }
+
+    if (cancelled) {
+      deps.onDragChange(null);
+      return;
+    }
+
+    // Pure tap on grabber bar without drag movement -> toggle cleanly
+    if (!active.hasMoved) {
+      deps.onToggleExpanded();
+      return;
+    }
+
+    // Check if pointer rested still before releasing (if idle > 120ms, treat release velocity as ~0)
+    const idleMs = getNow() - active.lastTime;
+    const effectiveVelocity = idleMs > 120 ? 0 : active.velocity;
+    const span = Math.max(1, active.maxHeight - active.minHeight);
+    const progress = (active.currentHeight - active.minHeight) / span;
+    const travel = active.currentHeight - active.startHeight;
+
+    let targetExpanded: boolean;
+    if (effectiveVelocity >= VELOCITY_SNAP_THRESHOLD) {
+      targetExpanded = true;
+    } else if (effectiveVelocity <= -VELOCITY_SNAP_THRESHOLD) {
+      targetExpanded = false;
+    } else if (!deps.getExpanded()) {
+      targetExpanded = progress >= 0.35 || travel >= 64;
+    } else {
+      targetExpanded = !(progress <= 0.65 || travel <= -64);
+    }
+
+    const remainingRatio = targetExpanded ? 1 - progress : progress;
+    const baseMs = 190 + remainingRatio * 150;
+    const velocityAdjustedMs = Math.round(
+      Math.max(170, Math.min(340, baseMs / (1 + Math.abs(effectiveVelocity) * 0.45))),
+    );
+
+    deps.onDragCommit(targetExpanded, velocityAdjustedMs);
+  };
+
+  return {
+    handlePointerDown,
+    handlePointerMove,
+    finishDragSession,
+    abortDragSession,
+    syncHomeActive,
+    attachWindowListeners,
+    isSessionActive: () => session !== null,
+  };
+}
+
 interface FloatingSmartControlPanelProps {
   expanded: boolean;
   isDragging: boolean;
@@ -128,76 +402,44 @@ export function FloatingSmartControlPanel({
   const grabberRef = useRef<HTMLButtonElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
-  const dragRef = useRef<DragSession | null>(null);
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
   const onDragChangeRef = useRef(onDragChange);
   onDragChangeRef.current = onDragChange;
+  const onToggleExpandedRef = useRef(onToggleExpanded);
+  onToggleExpandedRef.current = onToggleExpanded;
+  const onDragCommitRef = useRef(onDragCommit);
+  onDragCommitRef.current = onDragCommit;
 
-  const abortDragSession = useCallback(() => {
-    const session = dragRef.current;
-    if (!session) {
-      return;
-    }
-    dragRef.current = null;
-    try {
-      const grabberEl = grabberRef.current;
-      if (grabberEl && grabberEl.hasPointerCapture(session.pointerId)) {
-        grabberEl.releasePointerCapture(session.pointerId);
-      }
-    } catch {
-      // Safe fallback if pointer capture is already released or synthetic
-    }
-    onDragChangeRef.current(null);
-  }, []);
+  const dragControllerRef = useRef<BottomSheetDragController | null>(null);
+  if (!dragControllerRef.current) {
+    dragControllerRef.current = createBottomSheetDragController({
+      getViewportWidth: () =>
+        typeof window === 'undefined' ? MOBILE_BREAKPOINT : window.innerWidth,
+      getExpanded: () => expandedRef.current,
+      getWorkspaceHeight: () =>
+        workspaceRef.current
+          ? workspaceRef.current.getBoundingClientRect().height
+          : null,
+      getPanelHeight: () =>
+        panelRef.current ? panelRef.current.getBoundingClientRect().height : null,
+      getGrabberEl: () => grabberRef.current,
+      onDragChange: (metrics) => onDragChangeRef.current(metrics),
+      onToggleExpanded: () => onToggleExpandedRef.current(),
+      onDragCommit: (nextExpanded, durationMs) =>
+        onDragCommitRef.current(nextExpanded, durationMs),
+    });
+  }
 
   // ADV-09: Abort active drag session cleanly when Home page becomes inactive
   useEffect(() => {
-    if (
-      shouldAbortBottomSheetDrag({
-        isHomeActive,
-        viewportWidth:
-          typeof window === 'undefined' ? MOBILE_BREAKPOINT : window.innerWidth,
-      })
-    ) {
-      abortDragSession();
-    }
-  }, [isHomeActive, abortDragSession]);
+    dragControllerRef.current?.syncHomeActive(isHomeActive);
+  }, [isHomeActive]);
 
   // ADV-09: Abort active drag session on viewport widening past mobile breakpoint, window blur, or unmount
   useEffect(() => {
-    if (typeof window === 'undefined') {
-      return () => {
-        abortDragSession();
-      };
-    }
-    const handleResize = () => {
-      if (
-        shouldAbortBottomSheetDrag({
-          isHomeActive: true,
-          viewportWidth: window.innerWidth,
-        })
-      ) {
-        abortDragSession();
-      }
-    };
-    const handleBlur = () => {
-      if (
-        shouldAbortBottomSheetDrag({
-          isHomeActive: true,
-          viewportWidth: window.innerWidth,
-          isWindowBlurred: true,
-        })
-      ) {
-        abortDragSession();
-      }
-    };
-    window.addEventListener('resize', handleResize);
-    window.addEventListener('blur', handleBlur);
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      window.removeEventListener('blur', handleBlur);
-      abortDragSession();
-    };
-  }, [abortDragSession]);
+    return dragControllerRef.current?.attachWindowListeners();
+  }, []);
 
   // Only concrete device selection expands the panel and scrolls the inner container to the target card
   useEffect(() => {
@@ -251,142 +493,18 @@ export function FloatingSmartControlPanel({
   }, [selectedRoomId]);
 
   const handleGrabberPointerDown = (e: PointerEvent<HTMLButtonElement>) => {
-    if (typeof window !== 'undefined' && window.innerWidth > MOBILE_BREAKPOINT) {
-      return;
-    }
-    if (e.pointerType === 'mouse' && e.button !== 0) {
-      return;
-    }
-    const workspaceEl = workspaceRef.current;
-    const panelEl = panelRef.current;
-    if (!workspaceEl || !panelEl) {
-      return;
-    }
-
-    const wsHeight = workspaceEl.getBoundingClientRect().height;
-    const minHeight = SHEET_COLLAPSED_H;
-    const maxHeight = Math.max(
-      minHeight + 120,
-      Math.min(Math.round(wsHeight * 0.6), 440),
-    );
-    const liveHeight = Math.max(
-      minHeight,
-      Math.min(maxHeight, panelEl.getBoundingClientRect().height),
-    );
-
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Safe fallback if synthetic pointer event has no active browser capture
-    }
-
-    dragRef.current = {
-      pointerId: e.pointerId,
-      startY: e.clientY,
-      startHeight: liveHeight,
-      minHeight,
-      maxHeight,
-      currentHeight: liveHeight,
-      lastY: e.clientY,
-      lastTime: performance.now(),
-      velocity: 0,
-      hasMoved: false,
-    };
+    dragControllerRef.current?.handlePointerDown(e);
   };
 
   const handleGrabberPointerMove = (e: PointerEvent<HTMLButtonElement>) => {
-    const session = dragRef.current;
-    if (!session || session.pointerId !== e.pointerId) {
-      return;
-    }
-
-    const deltaFromStart = session.startY - e.clientY; // positive = drag upward
-    if (!session.hasMoved && Math.abs(deltaFromStart) < DRAG_ACTIVATION_PX) {
-      return;
-    }
-    session.hasMoved = true;
-
-    const now = performance.now();
-    const dt = Math.max(4, now - session.lastTime);
-    const instantV = (session.lastY - e.clientY) / dt;
-    // If finger paused for >90ms before release, decay velocity smoothly to zero
-    session.velocity =
-      now - session.lastTime > 90
-        ? instantV * 0.25
-        : session.velocity * 0.35 + instantV * 0.65;
-    session.lastY = e.clientY;
-    session.lastTime = now;
-
-    const clamped = Math.max(
-      session.minHeight,
-      Math.min(session.maxHeight, session.startHeight + deltaFromStart),
-    );
-    session.currentHeight = clamped;
-
-    const span = Math.max(1, session.maxHeight - session.minHeight);
-    const progress = (clamped - session.minHeight) / span;
-
-    onDragChange({
-      active: true,
-      heightPx: clamped,
-      progress,
-    });
+    dragControllerRef.current?.handlePointerMove(e);
   };
 
   const finishDragSession = (
     e: PointerEvent<HTMLButtonElement>,
     cancelled: boolean,
   ) => {
-    const session = dragRef.current;
-    if (!session || session.pointerId !== e.pointerId) {
-      return;
-    }
-    dragRef.current = null;
-
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // Ignore release errors on synthetic events
-    }
-
-    if (cancelled) {
-      onDragChange(null);
-      return;
-    }
-
-    // Pure tap on grabber bar without drag movement -> toggle cleanly
-    if (!session.hasMoved) {
-      onToggleExpanded();
-      return;
-    }
-
-    // Check if pointer rested still before releasing (if idle > 120ms, treat release velocity as ~0)
-    const idleMs = performance.now() - session.lastTime;
-    const effectiveVelocity = idleMs > 120 ? 0 : session.velocity;
-    const span = Math.max(1, session.maxHeight - session.minHeight);
-    const progress = (session.currentHeight - session.minHeight) / span;
-    const travel = session.currentHeight - session.startHeight;
-
-    let targetExpanded: boolean;
-    if (effectiveVelocity >= VELOCITY_SNAP_THRESHOLD) {
-      targetExpanded = true;
-    } else if (effectiveVelocity <= -VELOCITY_SNAP_THRESHOLD) {
-      targetExpanded = false;
-    } else if (!expanded) {
-      targetExpanded = progress >= 0.35 || travel >= 64;
-    } else {
-      targetExpanded = !(progress <= 0.65 || travel <= -64);
-    }
-
-    const remainingRatio = targetExpanded ? 1 - progress : progress;
-    const baseMs = 190 + remainingRatio * 150;
-    const velocityAdjustedMs = Math.round(
-      Math.max(170, Math.min(340, baseMs / (1 + Math.abs(effectiveVelocity) * 0.45))),
-    );
-
-    onDragCommit(targetExpanded, velocityAdjustedMs);
+    dragControllerRef.current?.finishDragSession(e, cancelled);
   };
 
   const handleGrabberKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {

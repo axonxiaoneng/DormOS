@@ -364,10 +364,6 @@ export function planValidatedWaypointsFromPosition(
     return { waypoints: [], blocked: true };
   }
 
-  if (Math.hypot(currentPos.x - targetPoint.x, currentPos.z - targetPoint.z) <= 0.04) {
-    return { waypoints: [], blocked: false };
-  }
-
   const baseObstacles: SpatialObstacle2D[] = [
     ...APARTMENT_WALL_OBSTACLES,
     ...APARTMENT_FURNITURE_OBSTACLES,
@@ -400,6 +396,25 @@ export function planValidatedWaypointsFromPosition(
       return true;
     });
 
+  // QA-04: Validate start AND target legality BEFORE any near-distance fast return so embedded positions
+  // inside walls or non-exempt furniture never falsely report `blocked: false`.
+  const strictStartObstacles = filterObstacles(true, false);
+  for (const obs of strictStartObstacles) {
+    if (pointInsideExpandedAABB(currentPos.x, currentPos.z, obs, HUMAN_COLLISION_RADIUS * 0.85)) {
+      return { waypoints: [], blocked: true };
+    }
+  }
+  const strictEndObstacles = filterObstacles(false, true);
+  for (const obs of strictEndObstacles) {
+    if (pointInsideExpandedAABB(targetPoint.x, targetPoint.z, obs, HUMAN_COLLISION_RADIUS * 0.85)) {
+      return { waypoints: [], blocked: true };
+    }
+  }
+
+  if (Math.hypot(currentPos.x - targetPoint.x, currentPos.z - targetPoint.z) <= 0.04) {
+    return { waypoints: [], blocked: false };
+  }
+
   const nodes: Waypoint2D[] = [
     { x: currentPos.x, z: currentPos.z }, // 0: start
     ...CORRIDOR_SPINE.map((p) => ({ x: p.x, z: p.z })), // 1..9: doorway/aisle spine
@@ -412,14 +427,6 @@ export function planValidatedWaypointsFromPosition(
   ];
   const startIdx = 0;
   const targetIdx = nodes.length - 1;
-
-  // Reject if start itself is embedded inside a non-exempt solid obstacle (wall/sofa/etc.)
-  const strictObstacles = filterObstacles(true, false);
-  for (const obs of strictObstacles) {
-    if (pointInsideExpandedAABB(currentPos.x, currentPos.z, obs, HUMAN_COLLISION_RADIUS * 0.85)) {
-      return { waypoints: [], blocked: true };
-    }
-  }
 
   // Build exact collision-verified adjacency via Dijkstra over the 16-node visibility graph
   const n = nodes.length;

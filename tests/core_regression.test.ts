@@ -68,6 +68,7 @@ import {
   isSimulationClockActive,
 } from '../src/core/initialState';
 import {
+  Box3,
   AmbientLight,
   BoxGeometry,
   BufferAttribute,
@@ -87,6 +88,7 @@ import {
   SphereGeometry,
   Texture,
   Vector3,
+  type WebGLRenderer,
 } from 'three';
 import {
   applyRenderPreferenceChange,
@@ -138,7 +140,14 @@ import {
   DormScene3DEngine,
   shouldRecenterMicroRotationForCameraTransition,
 } from '../src/scene3d/DormScene3DEngine';
-import { shouldAbortBottomSheetDrag } from '../src/components/FloatingSmartControlPanel';
+import {
+  attachIsoSvgInputListeners,
+  resolveIsoSvgCameraSync,
+} from '../src/components/ApartmentIsoSvg';
+import {
+  createBottomSheetDragController,
+  shouldAbortBottomSheetDrag,
+} from '../src/components/FloatingSmartControlPanel';
 import {
   applyMicroRotationDelta,
   classifyTwoFingerGesture,
@@ -6583,6 +6592,711 @@ runTest('ADV-T11', 'Batch 3 (ADV-11): Study smart plug rests flush on desk bound
   assert.equal(Number.isFinite(nanGuard.rawT), true);
   assert.equal(Number.isFinite(nanGuard.eased), true);
   assert.equal(nanGuard.eased, 0);
+});
+
+// =========================================================================
+// 17. Stage 6 Review Remediation — Batch A (QA-T01..QA-T04)
+// =========================================================================
+
+runTest('QA-T01', 'Batch A (QA-01): Engine partial init failure rolls back prior rigs once, cleans canvas, and restores activeWebGLContexts', () => {
+  const baselineContexts = getActiveWebGLContextCount();
+  const baseState = createInitialState();
+  const initialCamera = buildOverviewState('pc');
+
+  const createMockCanvasAndRenderer = () => {
+    const canvasListeners = new Map<string, Set<EventListener>>();
+    const mockCanvas: {
+      className: string;
+      style: Record<string, string>;
+      width: number;
+      height: number;
+      parentNode: { removeChild: (child: unknown) => void } | null;
+      attributes: Record<string, string>;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: (t: string, cb: EventListener) => void;
+      removeEventListener: (t: string, cb: EventListener) => void;
+    } = {
+      className: '',
+      style: {},
+      width: 1280,
+      height: 800,
+      parentNode: null,
+      attributes: {},
+      setAttribute(k, v) {
+        this.attributes[k] = v;
+      },
+      addEventListener(t, cb) {
+        if (!canvasListeners.has(t)) canvasListeners.set(t, new Set());
+        canvasListeners.get(t)!.add(cb);
+      },
+      removeEventListener(t, cb) {
+        canvasListeners.get(t)?.delete(cb);
+      },
+    };
+
+    const children: unknown[] = [];
+    const mockContainer = {
+      clientWidth: 1280,
+      clientHeight: 800,
+      appendChild(child: typeof mockCanvas) {
+        children.push(child);
+        child.parentNode = mockContainer;
+        return child;
+      },
+      removeChild(child: unknown) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        if (child === mockCanvas) mockCanvas.parentNode = null;
+        return child;
+      },
+      children,
+    };
+
+    let rendererDisposeCalls = 0;
+    let forceContextLossCalls = 0;
+    const mockRenderer = {
+      domElement: mockCanvas,
+      outputColorSpace: '',
+      shadowMap: { enabled: false, type: 0 },
+      getContext: () => ({ isContextLost: () => false }),
+      setPixelRatio: () => undefined,
+      setClearColor: () => undefined,
+      setSize: () => undefined,
+      render: () => undefined,
+      dispose: () => {
+        rendererDisposeCalls += 1;
+      },
+      forceContextLoss: () => {
+        forceContextLossCalls += 1;
+      },
+    };
+
+    return {
+      mockContainer,
+      mockRenderer: mockRenderer as unknown as WebGLRenderer,
+      getRendererDisposeCalls: () => rendererDisposeCalls,
+      getForceContextLossCalls: () => forceContextLossCalls,
+    };
+  };
+
+  const trackObjectTreeDisposals = (root: { traverse: (cb: (obj: unknown) => void) => void }) => {
+    const geoCounts = new Map<BufferGeometry, number>();
+    const matCounts = new Map<Material, number>();
+    const texCounts = new Map<Texture, number>();
+    const lightCounts = new Map<Light, number>();
+    const instCounts = new Map<InstancedMesh, number>();
+
+    const wrap = <T extends { dispose: () => void }>(map: Map<T, number>, item: T) => {
+      if (map.has(item)) return;
+      map.set(item, 0);
+      const orig = item.dispose.bind(item);
+      item.dispose = () => {
+        map.set(item, (map.get(item) ?? 0) + 1);
+        orig();
+      };
+    };
+
+    root.traverse((obj: unknown) => {
+      const meshLike = obj as {
+        geometry?: BufferGeometry;
+        material?: Material | Material[];
+        isInstancedMesh?: boolean;
+        isLight?: boolean;
+      };
+      if (meshLike.isInstancedMesh) {
+        wrap(instCounts, obj as InstancedMesh);
+      }
+      if (meshLike.isLight) {
+        wrap(lightCounts, obj as Light);
+      }
+      if (meshLike.geometry instanceof BufferGeometry) {
+        wrap(geoCounts, meshLike.geometry);
+      }
+      const mats = Array.isArray(meshLike.material)
+        ? meshLike.material
+        : meshLike.material
+          ? [meshLike.material]
+          : [];
+      for (const m of mats) {
+        if (m instanceof Material) {
+          wrap(matCounts, m);
+          for (const val of Object.values(m as unknown as Record<string, unknown>)) {
+            if (val instanceof Texture) {
+              wrap(texCounts, val);
+            }
+          }
+        }
+      }
+    });
+
+    return { geoCounts, matCounts, texCounts, lightCounts, instCounts };
+  };
+
+  const assertAllDisposedExactlyOnce = (
+    label: string,
+    maps: ReturnType<typeof trackObjectTreeDisposals>,
+    expectNonEmpty: boolean,
+  ) => {
+    if (expectNonEmpty) {
+      assert.ok(maps.geoCounts.size > 0, `${label}: must track at least one geometry`);
+      assert.ok(maps.matCounts.size > 0, `${label}: must track at least one material`);
+    }
+    for (const [, count] of maps.geoCounts) assert.equal(count, 1, `${label}: geometry disposed ${count} times`);
+    for (const [, count] of maps.matCounts) assert.equal(count, 1, `${label}: material disposed ${count} times`);
+    for (const [, count] of maps.texCounts) assert.equal(count, 1, `${label}: texture disposed ${count} times`);
+    for (const [, count] of maps.lightCounts) assert.equal(count, 1, `${label}: light disposed ${count} times`);
+    for (const [, count] of maps.instCounts) assert.equal(count, 1, `${label}: instancedMesh disposed ${count} times`);
+  };
+
+  // Case 1: Rig 1 (apartmentRig) succeeds -> Rig 2 (devicesRig) throws mid-construction
+  {
+    const { mockContainer, mockRenderer, getRendererDisposeCalls, getForceContextLossCalls } =
+      createMockCanvasAndRenderer();
+    let apartmentTracked: ReturnType<typeof trackObjectTreeDisposals> | null = null;
+    let failedDevicesTracked: ReturnType<typeof trackObjectTreeDisposals> | null = null;
+    let initFailedErr: unknown = null;
+
+    const engine = new DormScene3DEngine({
+      container: mockContainer as unknown as HTMLElement,
+      initialCameraState: initialCamera,
+      initialCoreVisuals: {
+        devices: baseState.home.devices,
+        human: baseState.human,
+        car: baseState.car,
+        weather: baseState.environment.weather,
+        presence: baseState.home.presence,
+        selectedRoomId: 'living',
+        selectedDeviceId: null,
+      },
+      minZoom: 1,
+      maxZoom: 2.2,
+      zoomEnabled: true,
+      isHomeActive: true,
+      clockRef: {
+        current: {
+          simMinutes: baseState.environment.simMinutes,
+          ambientLux: baseState.environment.ambientLux,
+          timeScale: 1,
+          isClockRunning: false,
+          isPageVisible: true,
+        },
+      },
+      callbacks: {
+        onInitFailed: (err) => {
+          initFailedErr = err;
+        },
+      },
+      initOverrides: {
+        createRenderer: () => mockRenderer,
+        buildApartment: () => {
+          const rig = buildProceduralApartment();
+          apartmentTracked = trackObjectTreeDisposals(rig.root);
+          return rig;
+        },
+        buildDevices: () =>
+          buildProceduralDevices({
+            onBeforeFinalize: (root) => {
+              failedDevicesTracked = trackObjectTreeDisposals(root);
+              throw new Error('QA-01 injected devicesRig failure');
+            },
+          }),
+      },
+    });
+
+    assert.ok(initFailedErr instanceof Error && initFailedErr.message.includes('devicesRig'));
+    assert.ok(apartmentTracked, 'apartmentRig must have succeeded before devicesRig threw');
+    assert.ok(failedDevicesTracked, 'devicesRig must have allocated resources before throwing');
+    assertAllDisposedExactlyOnce('Case1 apartmentRig', apartmentTracked, true);
+    assertAllDisposedExactlyOnce('Case1 failed devicesRig', failedDevicesTracked, true);
+    assert.equal(getRendererDisposeCalls(), 1);
+    assert.equal(getForceContextLossCalls(), 1);
+    assert.equal(mockContainer.children.length, 0);
+    assert.equal(getActiveWebGLContextCount(), baselineContexts);
+
+    // Repeat dispose() must be idempotent with zero double-dispose
+    engine.dispose();
+    assertAllDisposedExactlyOnce('Case1 apartmentRig after repeat dispose', apartmentTracked, true);
+    assert.equal(getRendererDisposeCalls(), 1);
+    assert.equal(getActiveWebGLContextCount(), baselineContexts);
+  }
+
+  // Case 2: Rig 1 (apartmentRig) + Rig 2 (devicesRig) succeed -> Rig 3 (entitiesRig) throws mid-construction
+  {
+    const { mockContainer, mockRenderer, getRendererDisposeCalls, getForceContextLossCalls } =
+      createMockCanvasAndRenderer();
+    let apartmentTracked: ReturnType<typeof trackObjectTreeDisposals> | null = null;
+    let devicesTracked: ReturnType<typeof trackObjectTreeDisposals> | null = null;
+    let failedEntitiesTracked: ReturnType<typeof trackObjectTreeDisposals> | null = null;
+    let initFailedErr: unknown = null;
+
+    const engine = new DormScene3DEngine({
+      container: mockContainer as unknown as HTMLElement,
+      initialCameraState: initialCamera,
+      initialCoreVisuals: {
+        devices: baseState.home.devices,
+        human: baseState.human,
+        car: baseState.car,
+        weather: baseState.environment.weather,
+        presence: baseState.home.presence,
+        selectedRoomId: 'living',
+        selectedDeviceId: null,
+      },
+      minZoom: 1,
+      maxZoom: 2.2,
+      zoomEnabled: true,
+      isHomeActive: true,
+      clockRef: {
+        current: {
+          simMinutes: baseState.environment.simMinutes,
+          ambientLux: baseState.environment.ambientLux,
+          timeScale: 1,
+          isClockRunning: false,
+          isPageVisible: true,
+        },
+      },
+      callbacks: {
+        onInitFailed: (err) => {
+          initFailedErr = err;
+        },
+      },
+      initOverrides: {
+        createRenderer: () => mockRenderer,
+        buildApartment: () => {
+          const rig = buildProceduralApartment();
+          apartmentTracked = trackObjectTreeDisposals(rig.root);
+          return rig;
+        },
+        buildDevices: () => {
+          const rig = buildProceduralDevices();
+          devicesTracked = trackObjectTreeDisposals(rig.root);
+          return rig;
+        },
+        buildEntities: () =>
+          buildProceduralEntities({
+            onBeforeFinalize: (root) => {
+              failedEntitiesTracked = trackObjectTreeDisposals(root);
+              throw new Error('QA-01 injected entitiesRig failure');
+            },
+          }),
+      },
+    });
+
+    assert.ok(initFailedErr instanceof Error && initFailedErr.message.includes('entitiesRig'));
+    assert.ok(apartmentTracked && devicesTracked && failedEntitiesTracked);
+    assertAllDisposedExactlyOnce('Case2 apartmentRig', apartmentTracked, true);
+    assertAllDisposedExactlyOnce('Case2 devicesRig', devicesTracked, true);
+    assertAllDisposedExactlyOnce('Case2 failed entitiesRig', failedEntitiesTracked, true);
+    assert.equal(getRendererDisposeCalls(), 1);
+    assert.equal(getForceContextLossCalls(), 1);
+    assert.equal(mockContainer.children.length, 0);
+    assert.equal(getActiveWebGLContextCount(), baselineContexts);
+
+    engine.dispose();
+    assertAllDisposedExactlyOnce('Case2 devicesRig after repeat dispose', devicesTracked, true);
+    assert.equal(getActiveWebGLContextCount(), baselineContexts);
+  }
+});
+
+runTest('QA-T02', 'Batch A (QA-02): 2D ApartmentIsoSvg binds touchcancel/blur/visibilitychange, cleans sessions on interrupt, unbinds on unmount, and recovers pinch/pan', () => {
+  type ListenerMap = Map<string, Set<(ev: unknown) => void>>;
+  const createEventTarget = () => {
+    const map: ListenerMap = new Map();
+    return {
+      map,
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type)!.add(cb);
+      },
+      removeEventListener(type: string, cb: (ev: unknown) => void) {
+        map.get(type)?.delete(cb);
+        if (map.get(type)?.size === 0) map.delete(type);
+      },
+      emit(type: string, ev: unknown) {
+        for (const cb of [...(map.get(type) ?? [])]) {
+          cb(ev);
+        }
+      },
+      totalListeners(): number {
+        let sum = 0;
+        for (const set of map.values()) sum += set.size;
+        return sum;
+      },
+    };
+  };
+
+  const svgTarget = createEventTarget();
+  const winTarget = createEventTarget();
+  const docTarget = createEventTarget();
+  let docHidden = false;
+
+  const mockSvg = {
+    addEventListener: svgTarget.addEventListener,
+    removeEventListener: svgTarget.removeEventListener,
+    getBoundingClientRect: () => ({
+      left: 0,
+      top: 0,
+      width: 900,
+      height: 600,
+      right: 900,
+      bottom: 600,
+    }),
+  } as unknown as SVGSVGElement;
+
+  const mockWin = {
+    addEventListener: winTarget.addEventListener,
+    removeEventListener: winTarget.removeEventListener,
+  } as unknown as Pick<Window, 'addEventListener' | 'removeEventListener'>;
+
+  const mockDoc = {
+    addEventListener: docTarget.addEventListener,
+    removeEventListener: docTarget.removeEventListener,
+    get hidden() {
+      return docHidden;
+    },
+  } as unknown as Pick<Document, 'addEventListener' | 'removeEventListener' | 'hidden'>;
+
+  let currentCam = {
+    x: BASE_VIEWBOX.x,
+    y: BASE_VIEWBOX.y,
+    w: BASE_VIEWBOX.w,
+    h: BASE_VIEWBOX.h,
+    zoom: 1,
+  };
+  const zoomCalls: number[] = [];
+  const panCalls: Array<{ x: number; y: number; zoom: number }> = [];
+  const interactingLog: boolean[] = [];
+  const mousePanningLog: boolean[] = [];
+
+  const controller = attachIsoSvgInputListeners({
+    svg: mockSvg,
+    win: mockWin,
+    doc: mockDoc,
+    getRenderedCam: () => currentCam,
+    commitRenderedCam: (next) => {
+      currentCam = next;
+    },
+    getZoomEnabled: () => true,
+    getZoomBounds: () => ({ min: 1, max: 2.2 }),
+    cancelCameraAnimation: () => undefined,
+    onLinearZoomChange: (zoom) => zoomCalls.push(zoom),
+    onManualPanChange: (vb, zoom) => panCalls.push({ x: vb.x, y: vb.y, zoom }),
+    onManualInteractingChange: (v) => interactingLog.push(v),
+    setIsMousePanning: (v) => mousePanningLog.push(v),
+  });
+
+  // 1. Verify genuine event registration (touchcancel, blur, visibilitychange)
+  assert.equal(svgTarget.map.get('touchcancel')?.size, 1, 'touchcancel listener must be genuinely registered on svg');
+  assert.equal(winTarget.map.get('blur')?.size, 1, 'blur listener must be registered on window');
+  assert.equal(docTarget.map.get('visibilitychange')?.size, 1, 'visibilitychange listener must be registered on document');
+
+  const mkTouchEvent = (type: string, pts: Array<[number, number]>) => ({
+    type,
+    touches: pts.map(([clientX, clientY], idx) => ({ identifier: idx + 1, clientX, clientY })),
+    preventDefault: () => undefined,
+  });
+
+  // 2. Pinch in progress -> touchcancel clears session cleanly -> recovers pinch afterwards
+  svgTarget.emit('touchstart', mkTouchEvent('touchstart', [[300, 300], [400, 300]]));
+  svgTarget.emit('touchmove', mkTouchEvent('touchmove', [[260, 300], [440, 300]]));
+  assert.equal(controller.hasActiveInputSession(), true);
+  assert.ok(currentCam.zoom > 1.5, 'pinch should zoom in before touchcancel');
+
+  svgTarget.emit('touchcancel', mkTouchEvent('touchcancel', []));
+  assert.equal(controller.hasActiveInputSession(), false, 'touchcancel must reset all active input sessions');
+  assert.equal(interactingLog[interactingLog.length - 1], false);
+
+  // Recover with a fresh 1-finger touch pan after touchcancel (zoom is > 1.5)
+  const panBefore = panCalls.length;
+  svgTarget.emit('touchstart', mkTouchEvent('touchstart', [[450, 300]]));
+  svgTarget.emit('touchmove', mkTouchEvent('touchmove', [[410, 275]]));
+  assert.ok(panCalls.length > panBefore, 'pan must work normally after touchcancel recovery');
+  assert.equal(interactingLog[interactingLog.length - 1], true);
+
+  // 3. visibilitychange (hidden=true) clears active touch pan session
+  docHidden = true;
+  docTarget.emit('visibilitychange', { type: 'visibilitychange' });
+  assert.equal(controller.hasActiveInputSession(), false, 'visibilitychange(hidden) must clear touch pan session');
+  assert.equal(interactingLog[interactingLog.length - 1], false);
+  docHidden = false;
+
+  // 4. Mouse pan -> window blur clears mouse pan session & panning indicator
+  svgTarget.emit('mousedown', { button: 0, clientX: 400, clientY: 300, preventDefault: () => undefined });
+  winTarget.emit('mousemove', { buttons: 1, clientX: 350, clientY: 260 });
+  assert.equal(controller.hasActiveInputSession(), true);
+  assert.equal(mousePanningLog[mousePanningLog.length - 1], true);
+
+  winTarget.emit('blur', { type: 'blur' });
+  assert.equal(controller.hasActiveInputSession(), false, 'window blur must clear mouse pan session');
+  assert.equal(mousePanningLog[mousePanningLog.length - 1], false);
+  assert.equal(interactingLog[interactingLog.length - 1], false);
+
+  // 5. Post-blur recovery: both pinch and pan work again
+  const zoomBeforeRecovery = zoomCalls.length;
+  svgTarget.emit('touchstart', mkTouchEvent('touchstart', [[350, 300], [450, 300]]));
+  svgTarget.emit('touchmove', mkTouchEvent('touchmove', [[370, 300], [430, 300]]));
+  svgTarget.emit('touchend', mkTouchEvent('touchend', []));
+  assert.ok(zoomCalls.length > zoomBeforeRecovery, 'pinch must recover cleanly after blur');
+
+  // 6. Unmount detach unbinds EVERY listener on svg, window, and document
+  controller.detach();
+  assert.equal(svgTarget.totalListeners(), 0, 'detach must remove all svg listeners');
+  assert.equal(winTarget.totalListeners(), 0, 'detach must remove all window listeners');
+  assert.equal(docTarget.totalListeners(), 0, 'detach must remove all document listeners');
+
+  const zoomCountAfterDetach = zoomCalls.length;
+  svgTarget.emit('touchstart', mkTouchEvent('touchstart', [[300, 300], [400, 300]]));
+  svgTarget.emit('touchmove', mkTouchEvent('touchmove', [[250, 300], [450, 300]]));
+  assert.equal(zoomCalls.length, zoomCountAfterDetach, 'detached controller must ignore further events');
+});
+
+runTest('QA-T03', 'Batch A (QA-03): Bottom Sheet full behavioral lifecycle (pointer capture, blur/resize/page-leave abort, releasePointerCapture, onDragChange(null), refocus drag)', () => {
+  const captured = new Set<number>();
+  const setCaptureLog: number[] = [];
+  const releaseCaptureLog: number[] = [];
+  const grabberEl = {
+    setPointerCapture(id: number) {
+      captured.add(id);
+      setCaptureLog.push(id);
+    },
+    hasPointerCapture(id: number) {
+      return captured.has(id);
+    },
+    releasePointerCapture(id: number) {
+      captured.delete(id);
+      releaseCaptureLog.push(id);
+    },
+  };
+
+  const winListeners = new Map<string, Set<() => void>>();
+  const mockWin = {
+    addEventListener(type: string, cb: () => void) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)!.add(cb);
+    },
+    removeEventListener(type: string, cb: () => void) {
+      winListeners.get(type)?.delete(cb);
+      if (winListeners.get(type)?.size === 0) winListeners.delete(type);
+    },
+    emit(type: string) {
+      for (const cb of [...(winListeners.get(type) ?? [])]) cb();
+    },
+  };
+
+  let viewportWidth = 390;
+  let expanded = false;
+  let nowMs = 1000;
+  const dragChanges: Array<{ active: boolean; heightPx: number; progress: number } | null> = [];
+  const dragCommits: Array<{ nextExpanded: boolean; durationMs: number }> = [];
+  let toggleCount = 0;
+
+  const controller = createBottomSheetDragController({
+    getViewportWidth: () => viewportWidth,
+    getExpanded: () => expanded,
+    getWorkspaceHeight: () => 720,
+    getPanelHeight: () => (expanded ? 420 : 60),
+    getGrabberEl: () => grabberEl,
+    onDragChange: (m) => dragChanges.push(m),
+    onToggleExpanded: () => {
+      toggleCount += 1;
+      expanded = !expanded;
+    },
+    onDragCommit: (nextExpanded, durationMs) => {
+      dragCommits.push({ nextExpanded, durationMs });
+      expanded = nextExpanded;
+    },
+    now: () => nowMs,
+  });
+
+  const detachWin = controller.attachWindowListeners(
+    mockWin as unknown as Pick<Window, 'addEventListener' | 'removeEventListener'>,
+  );
+
+  // 1. Start drag -> acquires pointer capture -> pointermove reports live drag metrics
+  controller.handlePointerDown({
+    pointerType: 'touch',
+    button: 0,
+    pointerId: 11,
+    clientY: 680,
+    currentTarget: grabberEl,
+  });
+  assert.deepEqual(setCaptureLog, [11]);
+  assert.equal(grabberEl.hasPointerCapture(11), true);
+  assert.equal(controller.isSessionActive(), true);
+
+  nowMs += 20;
+  controller.handlePointerMove({ pointerId: 11, clientY: 560 });
+  assert.equal(dragChanges.length, 1);
+  assert.equal(dragChanges[0]?.active, true);
+  assert.ok((dragChanges[0]?.heightPx ?? 0) > 150);
+
+  // 2. Window blur mid-drag -> releases pointer capture & invokes onDragChange(null)
+  mockWin.emit('blur');
+  assert.deepEqual(releaseCaptureLog, [11]);
+  assert.equal(grabberEl.hasPointerCapture(11), false);
+  assert.equal(controller.isSessionActive(), false);
+  assert.equal(dragChanges[dragChanges.length - 1], null, 'window blur must invoke onDragChange(null)');
+
+  // 3. Stale pointermove after blur is ignored
+  const dragLenAfterBlur = dragChanges.length;
+  nowMs += 20;
+  controller.handlePointerMove({ pointerId: 11, clientY: 420 });
+  assert.equal(dragChanges.length, dragLenAfterBlur);
+
+  // 4. After regaining focus, user can start a fresh drag and commit expansion normally
+  nowMs += 50;
+  controller.handlePointerDown({
+    pointerType: 'touch',
+    button: 0,
+    pointerId: 12,
+    clientY: 680,
+    currentTarget: grabberEl,
+  });
+  assert.equal(grabberEl.hasPointerCapture(12), true);
+  nowMs += 30;
+  controller.handlePointerMove({ pointerId: 12, clientY: 460 });
+  assert.equal(dragChanges[dragChanges.length - 1]?.active, true);
+  nowMs += 20;
+  controller.finishDragSession({ pointerId: 12, currentTarget: grabberEl }, false);
+  assert.equal(grabberEl.hasPointerCapture(12), false);
+  assert.equal(controller.isSessionActive(), false);
+  assert.equal(dragCommits.length, 1);
+  assert.equal(dragCommits[0]?.nextExpanded, true);
+  assert.equal(toggleCount, 0);
+
+  // 5. Active drag aborted cleanly on !isHomeActive and on resize > 760px
+  controller.handlePointerDown({
+    pointerType: 'touch',
+    button: 0,
+    pointerId: 13,
+    clientY: 320,
+    currentTarget: grabberEl,
+  });
+  assert.equal(grabberEl.hasPointerCapture(13), true);
+  controller.syncHomeActive(false);
+  assert.equal(grabberEl.hasPointerCapture(13), false);
+  assert.equal(dragChanges[dragChanges.length - 1], null);
+
+  controller.handlePointerDown({
+    pointerType: 'touch',
+    button: 0,
+    pointerId: 14,
+    clientY: 320,
+    currentTarget: grabberEl,
+  });
+  viewportWidth = 900;
+  mockWin.emit('resize');
+  assert.equal(grabberEl.hasPointerCapture(14), false);
+  assert.equal(dragChanges[dragChanges.length - 1], null);
+
+  // 6. Unmount cleanup removes all window listeners
+  detachWin();
+  assert.equal(winListeners.size, 0, 'cleanup must remove resize and blur listeners');
+});
+
+runTest('QA-T04', 'Batch A (QA-04): planValidatedWaypointsFromPosition rejects embedded start/target even when dist<=0.04 and preserves 5-room core connectivity', () => {
+  // 1. Embedded start inside solid wall with near target (dist = 0.02 <= 0.04) MUST be blocked
+  const insideWallNear = planValidatedWaypointsFromPosition(
+    { x: 7.0, z: 5.0 },
+    { x: 7.02, z: 5.0, poseKind: 'standing' },
+  );
+  assert.equal(insideWallNear.blocked, true, 'embedded wall start with dist<=0.04 must return blocked=true');
+  assert.equal(insideWallNear.waypoints.length, 0);
+
+  // 2. Embedded start inside non-exempt furniture (sofa) with dist<=0.04 MUST be blocked
+  const insideSofaNear = planValidatedWaypointsFromPosition(
+    { x: 6.5, z: 6.0 },
+    { x: 6.52, z: 6.0, poseKind: 'standing' },
+  );
+  assert.equal(insideSofaNear.blocked, true, 'embedded sofa start with dist<=0.04 must return blocked=true');
+  assert.equal(insideSofaNear.waypoints.length, 0);
+
+  // 3. Embedded start inside parked EV when carAtHome=true with dist<=0.04 MUST be blocked
+  const insideCarNear = planValidatedWaypointsFromPosition(
+    { x: 8.1, z: 11.2 },
+    { x: 8.11, z: 11.2, poseKind: 'standing' },
+    { carAtHome: true },
+  );
+  assert.equal(insideCarNear.blocked, true, 'embedded parked-car start with dist<=0.04 must return blocked=true');
+
+  // 4. Valid start near wall with illegal target embedded inside wall at dist<=0.04 MUST be blocked
+  const validStartIllegalTargetNear = planValidatedWaypointsFromPosition(
+    { x: 7.0, z: 4.65 },
+    { x: 7.0, z: 4.69, poseKind: 'standing' },
+  );
+  assert.equal(validStartIllegalTargetNear.blocked, true, 'near target embedded in wall must return blocked=true');
+
+  // 5. Non-exempt standing pose on top of furniture_bed MUST be blocked
+  const standOnBed = planValidatedWaypointsFromPosition(
+    { x: 1.75, z: 1.75 },
+    { x: 1.75, z: 1.75, poseKind: 'standing' },
+  );
+  assert.equal(standOnBed.blocked, true, 'standing pose inside bed must return blocked=true');
+
+  // 6. All legitimate room anchors & bed/chair pose anchors remain unblocked at dist=0 and tiny valid offset
+  const rooms: RoomId[] = ['living', 'bedroom', 'study', 'entryway', 'garage'];
+  for (const r of rooms) {
+    const a = ROOM_STAND_ANCHORS[r];
+    const stay = planValidatedWaypointsFromPosition(
+      { x: a.x, z: a.z },
+      { x: a.x, z: a.z, poseKind: 'standing' },
+    );
+    assert.equal(stay.blocked, false, `anchor ${r} stay-in-place must succeed`);
+    const nudge = planValidatedWaypointsFromPosition(
+      { x: a.x, z: a.z },
+      { x: a.x + 0.02, z: a.z, poseKind: 'standing' },
+    );
+    assert.equal(nudge.blocked, false, `anchor ${r} tiny valid nudge must succeed`);
+  }
+  assert.equal(
+    planValidatedWaypointsFromPosition(
+      { x: 1.75, z: 1.75 },
+      { x: 1.75, z: 1.75, poseKind: 'lying_bed' },
+    ).blocked,
+    false,
+  );
+  assert.equal(
+    planValidatedWaypointsFromPosition(
+      { x: 9.05, z: 2.85 },
+      { x: 9.05, z: 2.85, poseKind: 'sitting_study' },
+    ).blocked,
+    false,
+  );
+
+  // 7. Complete 5x5 core room anchor connectivity under both carAtHome=true & false with strict segment check
+  for (const carAtHome of [true, false]) {
+    const fullObstacles: SpatialObstacle2D[] = [
+      ...APARTMENT_WALL_OBSTACLES,
+      ...APARTMENT_FURNITURE_OBSTACLES,
+      ...(carAtHome ? [PARKED_CAR_OBSTACLE_2D] : []),
+    ];
+    for (const fromRoom of rooms) {
+      for (const toRoom of rooms) {
+        const start = ROOM_STAND_ANCHORS[fromRoom];
+        const goal = ROOM_STAND_ANCHORS[toRoom];
+        const plan = planValidatedWaypointsFromPosition(
+          { x: start.x, z: start.z },
+          { x: goal.x, z: goal.z, poseKind: 'standing' },
+          { carAtHome },
+        );
+        assert.equal(
+          plan.blocked,
+          false,
+          `core route ${fromRoom}->${toRoom} (carAtHome=${carAtHome}) must be reachable`,
+        );
+        let prevX = start.x;
+        let prevZ = start.z;
+        for (const wp of plan.waypoints) {
+          assert.equal(
+            isSegmentClearOfObstacles(prevX, prevZ, wp.x, wp.z, fullObstacles, HUMAN_COLLISION_RADIUS),
+            true,
+            `segment (${prevX},${prevZ})->(${wp.x},${wp.z}) on ${fromRoom}->${toRoom} must clear all obstacles`,
+          );
+          prevX = wp.x;
+          prevZ = wp.z;
+        }
+      }
+    }
+  }
 });
 
 // =========================================================================
