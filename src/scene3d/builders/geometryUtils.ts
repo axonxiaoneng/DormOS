@@ -34,6 +34,22 @@ const MATERIAL_TEXTURE_SLOTS = [
 // standalone rig disposal + scene-wide tree disposal even with partial seen sets).
 const disposedResources = new WeakSet<object>();
 
+export function disposeGeometryOnce(
+  geo: BufferGeometry | null | undefined,
+  seenGeometries?: Set<BufferGeometry>,
+): boolean {
+  if (!geo || typeof geo.dispose !== 'function') {
+    return false;
+  }
+  seenGeometries?.add(geo);
+  if (disposedResources.has(geo)) {
+    return false;
+  }
+  disposedResources.add(geo);
+  geo.dispose();
+  return true;
+}
+
 export function disposeTextureOnce(
   tex: Texture | null | undefined,
   seenTextures?: Set<Texture>,
@@ -110,11 +126,7 @@ export function disposeObjectTree(
     const mesh = obj as Mesh;
     const geo = mesh.geometry as BufferGeometry | undefined;
     if (geo && typeof geo.dispose === 'function' && !seenGeometries.has(geo)) {
-      seenGeometries.add(geo);
-      if (!disposedResources.has(geo)) {
-        disposedResources.add(geo);
-        geo.dispose();
-      }
+      disposeGeometryOnce(geo, seenGeometries);
     }
 
     const mat = (mesh as { material?: Material | Material[] }).material;
@@ -167,62 +179,73 @@ export function mergeColoredGeometries(
   const scaleVec = new Vector3();
   const colorObj = new Color();
 
-  for (const part of parts) {
-    const src = part.geometry.index
-      ? part.geometry.toNonIndexed()
-      : part.geometry.clone();
+  try {
+    for (const part of parts) {
+      let src: BufferGeometry | null = null;
+      try {
+        src = part.geometry.index
+          ? part.geometry.toNonIndexed()
+          : part.geometry.clone();
 
-    if (part.position || part.rotation || part.scale) {
-      posVec.set(...(part.position ?? [0, 0, 0]));
-      if (part.rotation) {
-        const [rx, ry, rz] = part.rotation;
-        // Apply simple XYZ Euler via Matrix4
-        mat4.makeRotationX(rx);
-        const my = new Matrix4().makeRotationY(ry);
-        const mz = new Matrix4().makeRotationZ(rz);
-        mat4.multiply(my).multiply(mz);
-        quat.setFromRotationMatrix(mat4);
-      } else {
-        quat.identity();
+        if (part.position || part.rotation || part.scale) {
+          posVec.set(...(part.position ?? [0, 0, 0]));
+          if (part.rotation) {
+            const [rx, ry, rz] = part.rotation;
+            // Apply simple XYZ Euler via Matrix4
+            mat4.makeRotationX(rx);
+            const my = new Matrix4().makeRotationY(ry);
+            const mz = new Matrix4().makeRotationZ(rz);
+            mat4.multiply(my).multiply(mz);
+            quat.setFromRotationMatrix(mat4);
+          } else {
+            quat.identity();
+          }
+          scaleVec.set(...(part.scale ?? [1, 1, 1]));
+          mat4.compose(posVec, quat, scaleVec);
+          src.applyMatrix4(mat4);
+        }
+
+        if (!src.getAttribute('normal')) {
+          src.computeVertexNormals();
+        }
+
+        const posAttr = src.getAttribute('position');
+        const normAttr = src.getAttribute('normal');
+        const vertCount = posAttr.count;
+
+        const posArr = new Float32Array(vertCount * 3);
+        const normArr = new Float32Array(vertCount * 3);
+        const colArr = new Float32Array(vertCount * 3);
+
+        colorObj.setHex(part.color);
+
+        for (let i = 0; i < vertCount; i += 1) {
+          posArr[i * 3] = posAttr.getX(i);
+          posArr[i * 3 + 1] = posAttr.getY(i);
+          posArr[i * 3 + 2] = posAttr.getZ(i);
+
+          normArr[i * 3] = normAttr.getX(i);
+          normArr[i * 3 + 1] = normAttr.getY(i);
+          normArr[i * 3 + 2] = normAttr.getZ(i);
+
+          colArr[i * 3] = colorObj.r;
+          colArr[i * 3 + 1] = colorObj.g;
+          colArr[i * 3 + 2] = colorObj.b;
+        }
+
+        nonIndexedParts.push({ pos: posArr, norm: normArr, col: colArr, vertCount });
+        totalVerts += vertCount;
+      } finally {
+        disposeGeometryOnce(src);
+        disposeGeometryOnce(part.geometry);
       }
-      scaleVec.set(...(part.scale ?? [1, 1, 1]));
-      mat4.compose(posVec, quat, scaleVec);
-      src.applyMatrix4(mat4);
     }
-
-    if (!src.getAttribute('normal')) {
-      src.computeVertexNormals();
+  } catch (err) {
+    // Rollback ownership guarantee (RISK-03): dispose all remaining unprocessed source geometries
+    for (const part of parts) {
+      disposeGeometryOnce(part.geometry);
     }
-
-    const posAttr = src.getAttribute('position');
-    const normAttr = src.getAttribute('normal');
-    const vertCount = posAttr.count;
-
-    const posArr = new Float32Array(vertCount * 3);
-    const normArr = new Float32Array(vertCount * 3);
-    const colArr = new Float32Array(vertCount * 3);
-
-    colorObj.setHex(part.color);
-
-    for (let i = 0; i < vertCount; i += 1) {
-      posArr[i * 3] = posAttr.getX(i);
-      posArr[i * 3 + 1] = posAttr.getY(i);
-      posArr[i * 3 + 2] = posAttr.getZ(i);
-
-      normArr[i * 3] = normAttr.getX(i);
-      normArr[i * 3 + 1] = normAttr.getY(i);
-      normArr[i * 3 + 2] = normAttr.getZ(i);
-
-      colArr[i * 3] = colorObj.r;
-      colArr[i * 3 + 1] = colorObj.g;
-      colArr[i * 3 + 2] = colorObj.b;
-    }
-
-    nonIndexedParts.push({ pos: posArr, norm: normArr, col: colArr, vertCount });
-    totalVerts += vertCount;
-
-    src.dispose();
-    part.geometry.dispose();
+    throw err;
   }
 
   const mergedPos = new Float32Array(totalVerts * 3);

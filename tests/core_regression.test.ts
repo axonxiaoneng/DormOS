@@ -113,10 +113,14 @@ import {
 import {
   buildProceduralEntities,
   HUMAN_COLLISION_RADIUS,
+  isSegmentClearOfObstacles,
   PARKED_CAR_OBSTACLE_2D,
   planHumanWaypoints,
+  planValidatedWaypointsFromPosition,
   resolveHumanPoseTarget,
+  resolveNextCarAnimationState,
   ROOM_STAND_ANCHORS,
+  type CarAnimationPhase,
 } from '../src/scene3d/builders/entitiesBuilder';
 import {
   boxPart,
@@ -5412,6 +5416,537 @@ runTest('M64-01', 'M6.4: PC contextmenu/micro-rotate + PAD & Mobile full TouchEv
     (globalThis as { window?: unknown }).window = prevWindow;
     tapDevice.geometry.dispose();
     tapMat.dispose();
+  }
+});
+
+// =========================================================================
+// 14. Stage 6 Adversarial Remediation — Batch 1 (ADV-T01, ADV-T02, ADV-T04, ADV-R03)
+// =========================================================================
+
+runTest('ADV-T01', 'Batch 1 (ADV-01): Idempotent syncEntities, hover/device isolation, mid-walk collision-validated replanning, motion continuity, & blocked-path no-teleport', () => {
+  const rig = buildProceduralEntities();
+  const devRig = buildProceduralDevices();
+  try {
+    const s0 = createInitialState(); // human in living (6.75, 8.55)
+    rig.syncEntities(s0.human, s0.car, { immediate: true });
+    devRig.syncDevices(s0.home.devices, true, null, null);
+
+    // 1. First syncEntities: living -> study (sitting_study)
+    const sStudy = dormOSReducer(s0, { type: 'MANUAL_SET_ACTIVITY', activity: 'studying' });
+    rig.syncEntities(sStudy.human, sStudy.car, { immediate: false });
+    const wpAfterFirst = rig.getEntityTelemetry().human.remainingWaypoints;
+    assert.ok(wpAfterFirst >= 3, `Expected doorway-routed path >= 3 waypoints, got ${wpAfterFirst}`);
+
+    // 2. Identical 2nd syncEntities (simulating store.tsx selectedRoomId sync) must preserve queue
+    rig.syncEntities(sStudy.human, sStudy.car, { immediate: false });
+    assert.equal(
+      rig.getEntityTelemetry().human.remainingWaypoints,
+      wpAfterFirst,
+      'Duplicate syncEntities must not collapse doorway waypoint queue',
+    );
+
+    const walkSpeed = 3.4;
+    const dt = 0.05;
+    const maxAllowedStep = walkSpeed * dt + 0.025; // accounting for 2-decimal telemetry rounding
+    const strictWallsAndFurniture: SpatialObstacle2D[] = [
+      ...APARTMENT_WALL_OBSTACLES,
+      ...APARTMENT_FURNITURE_OBSTACLES.filter(
+        (o) => o.id !== 'furniture_study_chair' && o.id !== 'furniture_bed',
+      ),
+      PARKED_CAR_OBSTACLE_2D,
+    ];
+
+    const traceStepAndAssert = (label: string, steps: number, startTimeSec: number) => {
+      let prev = rig.getEntityTelemetry().human;
+      for (let i = 0; i < steps; i += 1) {
+        rig.updateFrame(dt, startTimeSec + i * dt);
+        const cur = rig.getEntityTelemetry().human;
+        const stepDist = Math.hypot(cur.worldX - prev.worldX, cur.worldZ - prev.worldZ);
+        assert.ok(
+          stepDist <= maxAllowedStep,
+          `${label} frame ${i}: motion discontinuity / teleport detected (stepDist=${stepDist.toFixed(3)} > ${maxAllowedStep.toFixed(3)})`,
+        );
+        assert.equal(
+          isSegmentClearOfObstacles(
+            prev.worldX,
+            prev.worldZ,
+            cur.worldX,
+            cur.worldZ,
+            strictWallsAndFurniture,
+            HUMAN_COLLISION_RADIUS,
+          ),
+          true,
+          `${label} frame ${i}: segment (${prev.worldX},${prev.worldZ})->(${cur.worldX},${cur.worldZ}) collided with wall/furniture`,
+        );
+        prev = cur;
+      }
+      return prev;
+    };
+
+    // 3. Walk part-way toward study while interleaving hover & device changes + repeat sync
+    traceStepAndAssert('toward_study_part1', 10, 0);
+    rig.setVehicleHovered(true);
+    const sLightOff = dormOSReducer(sStudy, {
+      type: 'UPDATE_DEVICE',
+      deviceId: 'light_living',
+      patch: { on: false },
+    });
+    devRig.syncDevices(sLightOff.home.devices, true, 'light_living', 'light_living');
+    rig.syncEntities(sLightOff.human, sLightOff.car, { immediate: false });
+    rig.setVehicleHovered(false);
+    const midPos = traceStepAndAssert('toward_study_part2', 12, 0.5);
+    assert.equal(midPos.isWalking, true, 'Human should still be walking mid-route before redirect');
+
+    // 4. Genuine NEW move command mid-walk: redirect straight to bedroom (resting)
+    const sBedroom = dormOSReducer(sLightOff, { type: 'MANUAL_MOVE_HUMAN', roomId: 'bedroom' });
+    const posBeforeReplan = rig.getEntityTelemetry().human;
+    rig.syncEntities(sBedroom.human, sBedroom.car, { immediate: false });
+    const posAfterReplan = rig.getEntityTelemetry().human;
+    // Replan must NOT teleport humanPos
+    assert.equal(posAfterReplan.worldX, posBeforeReplan.worldX);
+    assert.equal(posAfterReplan.worldZ, posBeforeReplan.worldZ);
+    assert.equal(posAfterReplan.pathBlocked, false);
+    assert.ok(posAfterReplan.remainingWaypoints >= 2, 'Redirect to bedroom must route via doorway spine');
+
+    // Walk halfway to bedroom, then redirect again to entryway
+    traceStepAndAssert('redirect_to_bedroom_half', 20, 1.2);
+    const sEntry = dormOSReducer(sBedroom, { type: 'MANUAL_MOVE_HUMAN', roomId: 'entryway' });
+    rig.syncEntities(sEntry.human, sEntry.car, { immediate: false });
+    const arrivedEntry = traceStepAndAssert('redirect_to_entryway_complete', 120, 2.2);
+    assert.equal(arrivedEntry.isWalking, false, 'Human must finish walking to entryway');
+    assert.ok(
+      Math.hypot(
+        arrivedEntry.worldX - ROOM_STAND_ANCHORS.entryway.x,
+        arrivedEntry.worldZ - ROOM_STAND_ANCHORS.entryway.z,
+      ) < 0.08,
+      'Human must arrive accurately at entryway anchor',
+    );
+
+    // 5. No-teleport blocked-path failure policy: start enclosed inside solid obstacle returns blocked=true, empty queue
+    const blockedPlan = planValidatedWaypointsFromPosition(
+      { x: 7.0, z: 5.0 }, // embedded inside wall_living_ac
+      { x: ROOM_STAND_ANCHORS.study.x, z: ROOM_STAND_ANCHORS.study.z, poseKind: 'standing' },
+    );
+    assert.equal(blockedPlan.blocked, true, 'Trapped start must fail safely with blocked=true');
+    assert.deepEqual(blockedPlan.waypoints, [], 'Blocked path must not emit a teleport waypoint');
+
+    // Also verify walled-off target (extra enclosing barrier) fails safely without teleport
+    const walledTargetPlan = planValidatedWaypointsFromPosition(
+      { x: ROOM_STAND_ANCHORS.living.x, z: ROOM_STAND_ANCHORS.living.z },
+      { x: ROOM_STAND_ANCHORS.study.x, z: ROOM_STAND_ANCHORS.study.z, poseKind: 'standing' },
+      {
+        extraObstacles: [
+          // Seal study doorway [9.2, 11.91] at z=5.0 completely
+          { id: 'test_seal_study_door', category: 'wall', minX: 9.0, maxX: 12.1, minZ: 4.85, maxZ: 5.15 },
+        ],
+      },
+    );
+    assert.equal(walledTargetPlan.blocked, true, 'Sealed doorway must return blocked=true rather than clipping/teleporting');
+    assert.deepEqual(walledTargetPlan.waypoints, []);
+  } finally {
+    devRig.disposeResources();
+    rig.disposeResources();
+  }
+});
+
+runTest('ADV-T02', 'Batch 1 (ADV-02): Complete 24-combo car animation FSM matrix, repeat-sync departure survival, mid-animation reversals, & AUD-007 unpickable contract', () => {
+  // 1. Exhaustive 24-combination transition matrix: phase(4) x nextLocation(3) x immediate(2)
+  const phases: CarAnimationPhase[] = ['parked', 'departing', 'away_hidden', 'approaching'];
+  const locations: CarLocation[] = ['home', 'away', 'approaching'];
+  for (const phase of phases) {
+    for (const nextLoc of locations) {
+      for (const immediate of [false, true]) {
+        const curX =
+          phase === 'parked'
+            ? 8.1
+            : phase === 'departing'
+              ? 4.2
+              : phase === 'approaching'
+                ? 5.0
+                : -2.4;
+        const out = resolveNextCarAnimationState(
+          { phase, x: curX, visible: phase !== 'away_hidden' },
+          nextLoc,
+          immediate,
+        );
+        if (immediate) {
+          if (nextLoc === 'away') {
+            assert.equal(out.phase, 'away_hidden');
+            assert.equal(out.visible, false);
+          } else if (nextLoc === 'approaching') {
+            assert.equal(out.phase, 'approaching');
+            assert.equal(out.visible, true);
+          } else {
+            assert.equal(out.phase, 'parked');
+            assert.equal(out.visible, true);
+            assert.equal(out.x, 8.1);
+          }
+        } else {
+          if (nextLoc === 'away') {
+            if (phase === 'away_hidden') {
+              assert.equal(out.phase, 'away_hidden');
+              assert.equal(out.visible, false);
+            } else {
+              assert.equal(out.phase, 'departing');
+              assert.equal(out.visible, true);
+              assert.equal(out.x, curX, `Departure from ${phase} must preserve continuous x=${curX}`);
+            }
+          } else if (nextLoc === 'approaching') {
+            assert.equal(out.phase, 'approaching');
+            assert.equal(out.visible, true);
+            if (phase === 'departing' || phase === 'approaching' || phase === 'parked') {
+              assert.equal(out.x, curX, `Mid-motion reversal ${phase}->approaching must keep continuous x`);
+            }
+          } else {
+            // nextLoc === 'home'
+            assert.equal(out.visible, true);
+            if (phase === 'parked') {
+              assert.equal(out.phase, 'parked');
+              assert.equal(out.x, 8.1);
+            } else if (phase === 'departing' || phase === 'approaching') {
+              assert.equal(out.phase, 'approaching');
+              assert.equal(out.x, curX, `Mid-motion reversal ${phase}->home must keep continuous x`);
+            } else {
+              assert.equal(out.phase, 'approaching');
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Real rig: pre-frame-1 repeat sync + mid-departure repeat sync + natural completion + AUD-007 unpickable
+  const rig = buildProceduralEntities();
+  try {
+    const s0 = createInitialState();
+    rig.syncEntities(s0.human, s0.car, { immediate: true });
+    const sTrip = dormOSReducer(s0, { type: 'CAR_START_TRIP' });
+
+    // 1st sync + immediate 2nd & 3rd sync before any frame renders
+    rig.syncEntities(sTrip.human, sTrip.car, { immediate: false });
+    rig.syncEntities(sTrip.human, sTrip.car, { immediate: false });
+    rig.syncEntities(sTrip.human, sTrip.car, { immediate: false });
+    let tel = rig.getEntityTelemetry().car;
+    assert.equal(tel.animPhase, 'departing');
+    assert.equal(tel.visible, true);
+    assert.equal(tel.worldX, 8.1);
+    assert.equal(tel.pickable, false, 'AUD-007: departing away vehicle must remain unpickable');
+
+    // Step mid-departure, fire repeat syncs, verify continuous motion & unpickable
+    for (let i = 0; i < 6; i += 1) {
+      rig.updateFrame(0.05, i * 0.05);
+    }
+    const midX = rig.getEntityTelemetry().car.worldX;
+    assert.ok(midX < 8.0 && midX > -2.0, `Expected mid-departure x in (-2, 8), got ${midX}`);
+    rig.syncEntities(sTrip.human, sTrip.car, { immediate: false });
+    assert.equal(rig.getEntityTelemetry().car.worldX, midX, 'Mid-departure repeat sync must not teleport car');
+    assert.equal(rig.getEntityTelemetry().car.animPhase, 'departing');
+    assert.equal(rig.getEntityTelemetry().car.pickable, false);
+
+    // Let departure finish naturally
+    for (let i = 6; i < 30; i += 1) {
+      rig.updateFrame(0.05, i * 0.05);
+    }
+    tel = rig.getEntityTelemetry().car;
+    assert.equal(tel.animPhase, 'away_hidden');
+    assert.equal(tel.visible, false);
+    assert.equal(tel.pickable, false);
+
+    // 3. Mid-departure reversal (departing -> approaching -> home) preserves continuous x
+    const sHome = dormOSReducer(sTrip, { type: 'CAR_COMPLETE_RETURN' });
+    rig.syncEntities(sHome.human, sHome.car, { immediate: true });
+    const sTrip2 = dormOSReducer(sHome, { type: 'CAR_START_TRIP' });
+    rig.syncEntities(sTrip2.human, sTrip2.car, { immediate: false });
+    for (let i = 0; i < 5; i += 1) rig.updateFrame(0.05, i * 0.05);
+    const revStartX = rig.getEntityTelemetry().car.worldX;
+    assert.ok(revStartX > 2.0 && revStartX < 7.0);
+
+    const sApproach = dormOSReducer(sTrip2, { type: 'CAR_APPROACH_HOME' });
+    rig.syncEntities(sApproach.human, sApproach.car, { immediate: false });
+    assert.equal(rig.getEntityTelemetry().car.worldX, revStartX, 'Reversing departing->approaching must not jump');
+    assert.equal(rig.getEntityTelemetry().car.animPhase, 'approaching');
+    rig.updateFrame(0.05, 0.3);
+    assert.ok(rig.getEntityTelemetry().car.worldX > revStartX, 'Car must reverse smoothly back toward bay');
+  } finally {
+    rig.disposeResources();
+  }
+});
+
+runTest('ADV-T04', 'Batch 1 (ADV-04 & RISK-02): Input interrupt recovery (blur/visibility/touchcancel/pointercancel), multi-pointer classification, hybrid handoff, & post-interrupt usability', () => {
+  type Listener = (e: unknown) => void;
+  const makeTarget = () => {
+    const map = new Map<string, Set<Listener>>();
+    return {
+      style: { cursor: 'default' },
+      hidden: false,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      addEventListener(type: string, fn: Listener) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: Listener) {
+        map.get(type)?.delete(fn);
+      },
+      dispatch(type: string, event: Record<string, unknown>) {
+        for (const fn of map.get(type) ?? []) fn(event);
+      },
+      listenerCount() {
+        let total = 0;
+        for (const s of map.values()) total += s.size;
+        return total;
+      },
+    };
+  };
+
+  const mockCanvas = makeTarget();
+  const mockWin = makeTarget();
+  const mockDoc = makeTarget();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { window?: unknown }).window = mockWin;
+  (globalThis as { document?: unknown }).document = mockDoc;
+
+  const interactingLog: boolean[] = [];
+  let rotateCalls = 0;
+  let pinchCalls = 0;
+
+  try {
+    const ctrl = new Scene3DInputController({
+      canvas: mockCanvas as unknown as HTMLCanvasElement,
+      getCamera: () => null,
+      getPickLayers: () => ({ devices: [], vehicles: [], rooms: [] }),
+      getZoomState: () => ({ zoom: 1.0, minZoom: 1.0, maxZoom: 2.2 }),
+      getDeviceProfile: () => 'pc',
+      getPanStartTarget: () => new Vector3(6, 0.6, 6.5),
+      getPanScale: () => 0.02,
+      onWheelZoom: () => {},
+      onPinchZoom: () => { pinchCalls += 1; },
+      onPanDelta: () => {},
+      onMicroRotateDelta: () => { rotateCalls += 1; },
+      onManualInteractingChange: (v) => interactingLog.push(v),
+    });
+
+    // 1. Touch session interrupted by window.blur -> releases manualInteracting & touchActive
+    mockCanvas.dispatch('touchstart', {
+      touches: [{ clientX: 300, clientY: 300 }, { clientX: 500, clientY: 300 }],
+      preventDefault: () => {},
+    });
+    assert.deepEqual(interactingLog, [true]);
+    mockWin.dispatch('blur', { type: 'blur' });
+    assert.deepEqual(interactingLog, [true, false], 'window.blur during touch must release manualInteracting');
+
+    // Immediately verify mouse micro-rotation works after blur recovery
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 10, clientX: 400, clientY: 300, pointerType: 'mouse' });
+    mockWin.dispatch('pointermove', { pointerId: 10, clientX: 430, clientY: 310, pointerType: 'mouse' });
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 10, clientX: 430, clientY: 310, target: mockCanvas });
+    assert.equal(rotateCalls, 1, 'Mouse interaction must immediately recover after touch blur interrupt');
+    assert.deepEqual(interactingLog, [true, false, true, false]);
+
+    // 2. Touch interrupted by document.visibilitychange(hidden) & touchcancel
+    interactingLog.length = 0;
+    mockCanvas.dispatch('touchstart', {
+      touches: [{ clientX: 300, clientY: 300 }, { clientX: 500, clientY: 300 }],
+      preventDefault: () => {},
+    });
+    mockDoc.hidden = true;
+    mockDoc.dispatch('visibilitychange', { type: 'visibilitychange' });
+    mockDoc.hidden = false;
+    assert.deepEqual(interactingLog, [true, false], 'visibilitychange(hidden) must release active touch session');
+
+    interactingLog.length = 0;
+    mockCanvas.dispatch('touchstart', {
+      touches: [{ clientX: 300, clientY: 300 }, { clientX: 500, clientY: 300 }],
+      preventDefault: () => {},
+    });
+    mockCanvas.dispatch('touchcancel', { type: 'touchcancel', touches: [], changedTouches: [], preventDefault: () => {} });
+    assert.deepEqual(interactingLog, [true, false], 'touchcancel must cleanly release active touch session');
+
+    // 3. Mouse drag interrupted by pointercancel
+    interactingLog.length = 0;
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 20, clientX: 400, clientY: 300, pointerType: 'mouse' });
+    mockWin.dispatch('pointermove', { pointerId: 20, clientX: 440, clientY: 310, pointerType: 'mouse' });
+    mockWin.dispatch('pointercancel', { type: 'pointercancel', pointerId: 20 });
+    assert.deepEqual(interactingLog, [true, false], 'pointercancel must cleanly release mouse drag');
+
+    // 4. Multi-pointer classification: duplicate pointerdown (same ID) & concurrent secondary non-touch pointer
+    //    must NOT clobber active drag or leak manualInteracting
+    interactingLog.length = 0;
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 30, clientX: 400, clientY: 300, pointerType: 'mouse' });
+    mockWin.dispatch('pointermove', { pointerId: 30, clientX: 430, clientY: 300, pointerType: 'mouse' });
+    // Duplicate same-ID right-button down + concurrent secondary pen pointer down
+    mockCanvas.dispatch('pointerdown', { button: 2, pointerId: 30, clientX: 430, clientY: 300, pointerType: 'mouse' });
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 31, clientX: 450, clientY: 300, pointerType: 'pen' });
+    // Secondary pen up must NOT terminate primary mouse drag
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 31, clientX: 450, clientY: 300, target: mockCanvas });
+    assert.deepEqual(interactingLog, [true]);
+    // Primary pointer up cleanly closes drag and releases manualInteracting
+    mockWin.dispatch('pointerup', { type: 'pointerup', pointerId: 30, clientX: 430, clientY: 300, target: mockCanvas });
+    assert.deepEqual(interactingLog, [true, false], 'Concurrent non-touch pointerdown must not leak manualInteracting');
+
+    // 5. Hybrid device handoff: active mouse drag -> touchstart smoothly hands off & allows legitimate multi-touch pinch
+    interactingLog.length = 0;
+    pinchCalls = 0;
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 40, clientX: 400, clientY: 300, pointerType: 'mouse' });
+    mockWin.dispatch('pointermove', { pointerId: 40, clientX: 430, clientY: 300, pointerType: 'mouse' });
+    // Finger touches screen while mouse drag active
+    mockCanvas.dispatch('touchstart', {
+      touches: [{ clientX: 300, clientY: 300 }, { clientX: 500, clientY: 300 }],
+      preventDefault: () => {},
+    });
+    mockCanvas.dispatch('touchmove', {
+      touches: [{ clientX: 260, clientY: 300 }, { clientX: 540, clientY: 300 }],
+      preventDefault: () => {},
+    });
+    mockCanvas.dispatch('touchend', { type: 'touchend', touches: [], changedTouches: [], preventDefault: () => {} });
+    assert.equal(pinchCalls, 1, 'Hybrid handoff must allow legitimate multi-touch pinch');
+    assert.equal(interactingLog[interactingLog.length - 1], false, 'manualInteracting must end false after hybrid handoff');
+
+    ctrl.dispose();
+    assert.equal(mockCanvas.listenerCount(), 0);
+    assert.equal(mockWin.listenerCount(), 0);
+    assert.equal(mockDoc.listenerCount(), 0);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { document?: unknown }).document = prevDocument;
+  }
+});
+
+runTest('ADV-R03', 'Batch 1 (RISK-03): Partial initialization failure rollback disposes 100% of allocated geometries/materials/textures/lights/InstancedMesh strictly once', () => {
+  // 1. mergeColoredGeometries mid-loop throw disposes ALL source geometries strictly once
+  const g1 = new BoxGeometry(1, 1, 1);
+  const g2 = new BoxGeometry(1, 1, 1);
+  const g3 = new BoxGeometry(1, 1, 1);
+  let d1 = 0;
+  let d2 = 0;
+  let d3 = 0;
+  const o1 = g1.dispose.bind(g1); g1.dispose = () => { d1 += 1; o1(); };
+  const o2 = g2.dispose.bind(g2); g2.dispose = () => { d2 += 1; o2(); };
+  const o3 = g3.dispose.bind(g3); g3.dispose = () => { d3 += 1; o3(); };
+  g2.toNonIndexed = () => { throw new Error('Simulated merge failure'); };
+  assert.throws(() => {
+    mergeColoredGeometries([
+      { geometry: g1, color: 0xffffff },
+      { geometry: g2, color: 0xffffff },
+      { geometry: g3, color: 0xffffff },
+    ]);
+  }, /Simulated merge failure/);
+  assert.deepEqual([d1, d2, d3], [1, 1, 1], 'Every source geometry must dispose strictly once on mid-merge throw');
+
+  // Helper to instrument all GPU resources attached to a builder's root right before throwing
+  const instrumentAndThrow = (label: string, onInspect?: (counts: {
+    geos: Map<BufferGeometry, number>;
+    mats: Map<Material, number>;
+    texs: Map<Texture, number>;
+    lights: Map<Light, number>;
+    instanced: Map<InstancedMesh, number>;
+  }) => void) => {
+    const geos = new Map<BufferGeometry, number>();
+    const mats = new Map<Material, number>();
+    const texs = new Map<Texture, number>();
+    const lights = new Map<Light, number>();
+    const instanced = new Map<InstancedMesh, number>();
+    return {
+      geos,
+      mats,
+      texs,
+      lights,
+      instanced,
+      hook(root: import('three').Group) {
+        root.traverse((obj) => {
+          if (obj instanceof Light && !lights.has(obj)) {
+            lights.set(obj, 0);
+            const orig = obj.dispose.bind(obj);
+            obj.dispose = () => { lights.set(obj, (lights.get(obj) ?? 0) + 1); orig(); };
+          }
+          if (obj instanceof InstancedMesh && !instanced.has(obj)) {
+            instanced.set(obj, 0);
+            const orig = obj.dispose.bind(obj);
+            obj.dispose = () => { instanced.set(obj, (instanced.get(obj) ?? 0) + 1); orig(); };
+          }
+          const geo = (obj as Mesh).geometry as BufferGeometry | undefined;
+          if (geo && !geos.has(geo)) {
+            geos.set(geo, 0);
+            const orig = geo.dispose.bind(geo);
+            geo.dispose = () => { geos.set(geo, (geos.get(geo) ?? 0) + 1); orig(); };
+          }
+          const matRaw = (obj as { material?: Material | Material[] }).material;
+          const matList = Array.isArray(matRaw) ? matRaw : matRaw ? [matRaw] : [];
+          for (const m of matList) {
+            if (!mats.has(m)) {
+              mats.set(m, 0);
+              const orig = m.dispose.bind(m);
+              m.dispose = () => { mats.set(m, (mats.get(m) ?? 0) + 1); orig(); };
+            }
+            const anyMat = m as unknown as Record<string, unknown>;
+            for (const slot of ['map', 'emissiveMap']) {
+              const t = anyMat[slot];
+              if (t instanceof Texture && !texs.has(t)) {
+                texs.set(t, 0);
+                const orig = t.dispose.bind(t);
+                t.dispose = () => { texs.set(t, (texs.get(t) ?? 0) + 1); orig(); };
+              }
+            }
+          }
+        });
+        onInspect?.({ geos, mats, texs, lights, instanced });
+        throw new Error(`Simulated mid-build failure in ${label}`);
+      },
+    };
+  };
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const noop = () => {};
+  const fakeGrad = { addColorStop: noop };
+  const fakeCtx = {
+    createRadialGradient: () => fakeGrad,
+    createLinearGradient: () => fakeGrad,
+    fillRect: noop,
+    beginPath: noop,
+    moveTo: noop,
+    quadraticCurveTo: noop,
+    lineTo: noop,
+    closePath: noop,
+    fill: noop,
+    arc: noop,
+    stroke: noop,
+    ellipse: noop,
+  };
+  (globalThis as { document?: unknown }).document = {
+    createElement: (tag: string) =>
+      tag === 'canvas' ? { width: 0, height: 0, getContext: () => fakeCtx } : {},
+  };
+
+  try {
+    // 2. Apartment builder rollback
+    const aptTrap = instrumentAndThrow('apartment');
+    assert.throws(() => buildProceduralApartment({ onBeforeFinalize: aptTrap.hook }), /apartment/);
+    assert.ok(aptTrap.geos.size >= 8 && aptTrap.lights.size >= 4);
+    for (const [, c] of aptTrap.geos) assert.equal(c, 1);
+    for (const [, c] of aptTrap.mats) assert.equal(c, 1);
+    for (const [, c] of aptTrap.lights) assert.equal(c, 1);
+
+    // 3. Devices builder rollback (includes CanvasTextures & PointLights)
+    const devTrap = instrumentAndThrow('devices');
+    assert.throws(() => buildProceduralDevices({ onBeforeFinalize: devTrap.hook }), /devices/);
+    assert.ok(devTrap.geos.size >= 10 && devTrap.texs.size >= 2 && devTrap.lights.size === 4);
+    for (const [, c] of devTrap.geos) assert.equal(c, 1);
+    for (const [, c] of devTrap.mats) assert.equal(c, 1);
+    for (const [, c] of devTrap.texs) assert.equal(c, 1);
+    for (const [, c] of devTrap.lights) assert.equal(c, 1);
+
+    // 4. Entities builder rollback (includes InstancedMesh)
+    const entTrap = instrumentAndThrow('entities');
+    assert.throws(() => buildProceduralEntities({ onBeforeFinalize: entTrap.hook }), /entities/);
+    assert.ok(entTrap.geos.size >= 10 && entTrap.instanced.size === 1);
+    for (const [, c] of entTrap.geos) assert.equal(c, 1);
+    for (const [, c] of entTrap.mats) assert.equal(c, 1);
+    for (const [, c] of entTrap.instanced) assert.equal(c, 1);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
   }
 });
 

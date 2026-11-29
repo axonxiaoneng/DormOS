@@ -226,6 +226,8 @@ export class Scene3DInputController {
   private readonly handlePointerMoveBound: (e: PointerEvent) => void;
   private readonly handlePointerUpBound: (e: Event) => void;
   private readonly handlePointerLeaveBound: () => void;
+  private readonly handleSessionInterruptBound: () => void;
+  private readonly handleVisibilityChangeBound: () => void;
   private readonly handleTouchStartBound: (e: TouchEvent) => void;
   private readonly handleTouchMoveBound: (e: TouchEvent) => void;
   private readonly handleTouchEndBound: (e: TouchEvent) => void;
@@ -239,6 +241,16 @@ export class Scene3DInputController {
     this.handlePointerMoveBound = (e: PointerEvent) => this.onPointerMove(e);
     this.handlePointerUpBound = (e: Event) => this.onPointerUp(e);
     this.handlePointerLeaveBound = () => this.clearHover();
+    this.handleSessionInterruptBound = () => {
+      this.cancelActiveSession();
+      this.clearHover();
+    };
+    this.handleVisibilityChangeBound = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.cancelActiveSession();
+        this.clearHover();
+      }
+    };
     this.handleTouchStartBound = (e: TouchEvent) => this.onTouchStart(e);
     this.handleTouchMoveBound = (e: TouchEvent) => this.onTouchMove(e);
     this.handleTouchEndBound = (e: TouchEvent) => this.onTouchEnd(e);
@@ -266,7 +278,17 @@ export class Scene3DInputController {
       window.addEventListener('pointermove', this.handlePointerMoveBound);
       window.addEventListener('pointerup', this.handlePointerUpBound);
       window.addEventListener('pointercancel', this.handlePointerUpBound);
-      window.addEventListener('blur', this.handlePointerUpBound);
+      // ADV-04: window blur aborts BOTH pointer & touch sessions cleanly
+      window.addEventListener('blur', this.handleSessionInterruptBound);
+    }
+    if (
+      typeof document !== 'undefined' &&
+      typeof document.addEventListener === 'function'
+    ) {
+      document.addEventListener(
+        'visibilitychange',
+        this.handleVisibilityChangeBound,
+      );
     }
   }
 
@@ -423,16 +445,36 @@ export class Scene3DInputController {
     this.options.onWheelZoom(e.deltaY);
   }
 
+  private resetPointerSession(releaseManualInteracting = true): void {
+    const hadDrag = this.activeDragMode !== 'none';
+    this.pointerDownActive = false;
+    this.activePointerId = null;
+    this.activeDragMode = 'none';
+    this.panAllowedForSession = false;
+    this.rotateAllowedForSession = false;
+    if (releaseManualInteracting && hadDrag) {
+      this.setManualInteracting(false);
+    }
+    this.options.canvas.style.cursor = 'default';
+  }
+
   private onPointerDown(e: PointerEvent): void {
-    if (
-      !this.isHomeActive ||
-      this.disposed ||
-      this.touchActive ||
-      e.pointerType === 'touch'
-    ) {
+    // 1. Legitimate multi-touch pointers (`pointerType === 'touch'`) are handled strictly
+    //    by the TouchEvent multi-finger pipeline and are never blocked by pointerDownActive.
+    if (!this.isHomeActive || this.disposed || e.pointerType === 'touch') {
+      return;
+    }
+    // 2. Hybrid device concurrency: while active touch fingers are on screen, ignore stray mouse/pen down.
+    if (this.touchActive) {
       return;
     }
     if (e.button !== 0 && e.button !== 2) {
+      return;
+    }
+    // 3. Duplicate pointerdown for the same active pointerId (e.g. chorded button / duplicate dispatch)
+    //    OR illegal concurrent secondary non-touch pointer (e.g. mouse + stylus simultaneously):
+    //    preserve the primary drag session without clobbering activeDragMode or leaking manualInteracting.
+    if (this.pointerDownActive) {
       return;
     }
 
@@ -633,6 +675,11 @@ export class Scene3DInputController {
     if (!this.isHomeActive || this.disposed) {
       return;
     }
+    // ADV-04 hybrid device handoff: if a mouse/pen drag was still open when touch starts,
+    // cleanly close the pointer session before entering touch mode.
+    if (this.pointerDownActive) {
+      this.resetPointerSession(true);
+    }
     this.touchActive = true;
     this.clearHover();
 
@@ -751,6 +798,10 @@ export class Scene3DInputController {
     if (!this.touchActive) {
       return;
     }
+    if (e.type === 'touchcancel' && e.touches.length === 0) {
+      this.cancelActiveSession();
+      return;
+    }
     if (e.touches.length >= 2) {
       return;
     }
@@ -844,7 +895,16 @@ export class Scene3DInputController {
       window.removeEventListener('pointermove', this.handlePointerMoveBound);
       window.removeEventListener('pointerup', this.handlePointerUpBound);
       window.removeEventListener('pointercancel', this.handlePointerUpBound);
-      window.removeEventListener('blur', this.handlePointerUpBound);
+      window.removeEventListener('blur', this.handleSessionInterruptBound);
+    }
+    if (
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener(
+        'visibilitychange',
+        this.handleVisibilityChangeBound,
+      );
     }
   }
 }

@@ -8,18 +8,24 @@ import {
   EdgesGeometry,
   Group,
   HemisphereLight,
+  InstancedMesh,
+  Light,
   LineBasicMaterial,
   LineSegments,
+  Material,
   Mesh,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
   Object3D,
   PlaneGeometry,
+  Texture,
 } from 'three';
 import type { RoomId, WeatherKind } from '../../types/dormos';
 import {
   boxPart,
   cylinderPart,
+  disposeGeometryOnce,
+  disposeObjectTree,
   mergeColoredGeometries,
   spherePart,
   type ColoredGeometryPart,
@@ -113,6 +119,18 @@ export interface ProceduralApartmentRig {
     weather: WeatherKind,
     dtSeconds: number,
   ) => ApartmentEnvironmentState;
+  disposeResources: (
+    seenMaterials?: Set<Material>,
+    seenTextures?: Set<Texture>,
+    seenGeometries?: Set<BufferGeometry>,
+    seenLights?: Set<Light>,
+    seenInstancedMeshes?: Set<InstancedMesh>,
+  ) => void;
+}
+
+export interface ProceduralBuilderOptions {
+  /** Optional hook invoked after GPU resources are allocated and before returning (used for RISK-03 rollback verification) */
+  onBeforeFinalize?: (root: Group) => void;
 }
 
 // 5-room logical grid coordinates aligned 1-to-1 with ApartmentIsoSvg.tsx
@@ -282,9 +300,35 @@ function createRainStreaks(): {
  * Engineered to stay under ~14 draw calls for the entire architectural &
  * furniture shell via vertex-colored geometry merging.
  */
-export function buildProceduralApartment(): ProceduralApartmentRig {
+export function buildProceduralApartment(
+  options?: ProceduralBuilderOptions,
+): ProceduralApartmentRig {
   const root = new Group();
   root.name = 'dormos_m62_apartment_root';
+
+  let resourcesDisposed = false;
+  const disposeResources = (
+    seenMaterials?: Set<Material>,
+    seenTextures?: Set<Texture>,
+    seenGeometries?: Set<BufferGeometry>,
+    seenLights?: Set<Light>,
+    seenInstancedMeshes?: Set<InstancedMesh>,
+  ) => {
+    if (resourcesDisposed) {
+      return;
+    }
+    resourcesDisposed = true;
+    disposeObjectTree(
+      root,
+      seenGeometries ?? new Set<BufferGeometry>(),
+      seenMaterials ?? new Set<Material>(),
+      seenTextures ?? new Set<Texture>(),
+      seenLights ?? new Set<Light>(),
+      seenInstancedMeshes ?? new Set<InstancedMesh>(),
+    );
+  };
+
+  try {
 
   // === 1. Dynamic Day/Night & 3-Weather Lighting Rig (0 draw calls) ===
   const hemiLight = new HemisphereLight(0xdff5ff, 0xa7f3d0, 1.1);
@@ -381,11 +425,16 @@ export function buildProceduralApartment(): ProceduralApartmentRig {
 
   // Subtle architectural edge accent on plinth
   const plinthEdgeSourceGeo = new BoxGeometry(12.52, 0.58, 13.52);
+  let plinthEdgeGeo: EdgesGeometry;
+  try {
+    plinthEdgeGeo = new EdgesGeometry(plinthEdgeSourceGeo);
+  } finally {
+    disposeGeometryOnce(plinthEdgeSourceGeo);
+  }
   const plinthFrame = new LineSegments(
-    new EdgesGeometry(plinthEdgeSourceGeo),
+    plinthEdgeGeo,
     new LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.65 }),
   );
-  plinthEdgeSourceGeo.dispose();
   plinthFrame.position.set(6.0, -0.32, 6.5);
   root.add(plinthFrame);
 
@@ -740,11 +789,18 @@ export function buildProceduralApartment(): ProceduralApartmentRig {
     };
   };
 
+  options?.onBeforeFinalize?.(root);
+
   return {
     root,
     roomFloorTargets,
     roomPickMeshes,
     updateSelection,
     updateEnvironment,
+    disposeResources,
   };
+  } catch (err) {
+    disposeResources();
+    throw err;
+  }
 }

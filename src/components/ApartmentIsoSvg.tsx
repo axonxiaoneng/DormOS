@@ -376,17 +376,22 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
     cancelCameraAnimation,
   ]);
 
+  const resetAllInputSessions = useCallback(() => {
+    pinchSessionRef.current = null;
+    panSessionRef.current = null;
+    mousePanRef.current = null;
+    gestureAnchorRef.current = null;
+    touchActiveRef.current = false;
+    onManualInteractingRef.current?.(false);
+    setIsMousePanning(false);
+  }, []);
+
   // Immediately drop any active manual gesture when mobile Bottom Sheet expands/drags or forced overview activates
   useEffect(() => {
     if (!zoomEnabled) {
-      pinchSessionRef.current = null;
-      panSessionRef.current = null;
-      mousePanRef.current = null;
-      gestureAnchorRef.current = null;
-      onManualInteractingRef.current?.(false);
-      setIsMousePanning(false);
+      resetAllInputSessions();
     }
-  }, [zoomEnabled]);
+  }, [zoomEnabled, resetAllInputSessions]);
 
   useEffect(() => {
     const svg = svgRef.current;
@@ -548,6 +553,10 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
 
     const handleTouchEnd = (e: TouchEvent) => {
       const { min } = zoomBoundsRef.current;
+      if (e.type === 'touchcancel' && e.touches.length === 0) {
+        resetAllInputSessions();
+        return;
+      }
       if (e.touches.length < 2) {
         pinchSessionRef.current = null;
       }
@@ -706,6 +715,12 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
       gestureAnchorRef.current = null;
     };
 
+    const handleVisibilityInterrupt = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        resetAllInputSessions();
+      }
+    };
+
     svg.addEventListener('touchstart', handleTouchStart, { passive: false });
     svg.addEventListener('touchmove', handleTouchMove, { passive: false });
     svg.addEventListener('touchend', handleTouchEnd, { passive: false });
@@ -714,14 +729,21 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
     svg.addEventListener('mousedown', handleMouseDown);
     window.addEventListener('mousemove', handleWindowMouseMove);
     window.addEventListener('mouseup', handleWindowMouseUp);
-    window.addEventListener('blur', handleWindowMouseUp);
+    // ADV-04: window blur & page hide abort BOTH mouse and touch sessions cleanly
+    window.addEventListener('blur', resetAllInputSessions);
+    if (
+      typeof document !== 'undefined' &&
+      typeof document.addEventListener === 'function'
+    ) {
+      document.addEventListener('visibilitychange', handleVisibilityInterrupt);
+    }
     svg.addEventListener('gesturestart', handleGestureStart, { passive: false });
     svg.addEventListener('gesturechange', handleGestureChange, { passive: false });
     svg.addEventListener('gestureend', handleGestureEnd, { passive: false });
 
     return () => {
       cancelCameraAnimation();
-      onManualInteractingRef.current?.(false);
+      resetAllInputSessions();
       svg.removeEventListener('touchstart', handleTouchStart);
       svg.removeEventListener('touchmove', handleTouchMove);
       svg.removeEventListener('touchend', handleTouchEnd);
@@ -730,12 +752,18 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
       svg.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('mouseup', handleWindowMouseUp);
-      window.removeEventListener('blur', handleWindowMouseUp);
+      window.removeEventListener('blur', resetAllInputSessions);
+      if (
+        typeof document !== 'undefined' &&
+        typeof document.removeEventListener === 'function'
+      ) {
+        document.removeEventListener('visibilitychange', handleVisibilityInterrupt);
+      }
       svg.removeEventListener('gesturestart', handleGestureStart);
       svg.removeEventListener('gesturechange', handleGestureChange);
       svg.removeEventListener('gestureend', handleGestureEnd);
     };
-  }, [cancelCameraAnimation]);
+  }, [cancelCameraAnimation, resetAllInputSessions]);
 
   const handleSvgClickCapture = useCallback((e: MouseEvent<SVGSVGElement>) => {
     if (performance.now() < suppressClickUntilRef.current) {

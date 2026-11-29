@@ -32,7 +32,12 @@ import type {
   HumanState,
   RoomId,
 } from '../../types/dormos';
-import type { SpatialObstacle2D } from './apartmentBuilder';
+import {
+  APARTMENT_FURNITURE_OBSTACLES,
+  APARTMENT_WALL_OBSTACLES,
+  type ProceduralBuilderOptions,
+  type SpatialObstacle2D,
+} from './apartmentBuilder';
 import {
   boxPart,
   disposeMaterialOnce,
@@ -74,6 +79,7 @@ export interface EntityVisualTelemetry {
     worldY: number;
     worldZ: number;
     remainingWaypoints: number;
+    pathBlocked: boolean;
   };
   car: {
     location: CarState['location'];
@@ -239,6 +245,345 @@ export function planHumanWaypoints(
   return pts;
 }
 
+export interface ValidatedWaypointPlan {
+  waypoints: Waypoint2D[];
+  blocked: boolean;
+}
+
+export interface CarAnimationSnapshot {
+  phase: CarAnimationPhase;
+  x: number;
+  visible: boolean;
+}
+
+export interface CarAnimationTransition {
+  phase: CarAnimationPhase;
+  x: number;
+  targetX: number;
+  visible: boolean;
+}
+
+function pointInsideExpandedAABB(
+  x: number,
+  z: number,
+  obs: SpatialObstacle2D,
+  pad: number,
+): boolean {
+  return (
+    x >= obs.minX - pad &&
+    x <= obs.maxX + pad &&
+    z >= obs.minZ - pad &&
+    z <= obs.maxZ + pad
+  );
+}
+
+/**
+ * Liang-Barsky 2D segment vs expanded-AABB obstacle clearance test (ADV-01).
+ * Returns true iff the entire segment (x0,z0)->(x1,z1) clears every obstacle
+ * expanded by `radius`.
+ */
+export function isSegmentClearOfObstacles(
+  x0: number,
+  z0: number,
+  x1: number,
+  z1: number,
+  obstacles: readonly SpatialObstacle2D[],
+  radius = HUMAN_COLLISION_RADIUS,
+): boolean {
+  const dx = x1 - x0;
+  const dz = z1 - z0;
+  for (const obs of obstacles) {
+    const minX = obs.minX - radius;
+    const maxX = obs.maxX + radius;
+    const minZ = obs.minZ - radius;
+    const maxZ = obs.maxZ + radius;
+
+    let t0 = 0;
+    let t1 = 1;
+    const p = [-dx, dx, -dz, dz];
+    const q = [x0 - minX, maxX - x0, z0 - minZ, maxZ - z0];
+    let intersects = true;
+
+    for (let i = 0; i < 4; i += 1) {
+      if (Math.abs(p[i]) < 1e-9) {
+        if (q[i] < 0) {
+          intersects = false;
+          break;
+        }
+      } else {
+        const r = q[i] / p[i];
+        if (p[i] < 0) {
+          if (r > t1) {
+            intersects = false;
+            break;
+          }
+          if (r > t0) t0 = r;
+        } else {
+          if (r < t0) {
+            intersects = false;
+            break;
+          }
+          if (r < t1) t1 = r;
+        }
+      }
+    }
+
+    if (intersects && t0 <= t1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Pure collision-validated doorway & obstacle-aware waypoint replanner (ADV-01).
+ *
+ * Guarantees:
+ * - Validates EVERY segment (including `currentPos -> first transition node` and
+ *   every intermediate/final segment) against all real walls, furniture, and parked EV.
+ * - Exempts start/end seat furniture (`furniture_bed` / `furniture_study_chair`) ONLY
+ *   on the first step-off or final sit/lie segment; NEVER exempts walls or other furniture.
+ * - Never teleports around obstacles: if no collision-free path exists, returns
+ *   `{ waypoints: [], blocked: true }` so the caller holds the human safely in place.
+ */
+export function planValidatedWaypointsFromPosition(
+  currentPos: Waypoint2D,
+  targetPose: Pick<HumanPoseTarget, 'x' | 'z' | 'poseKind'>,
+  options?: {
+    carAtHome?: boolean;
+    extraObstacles?: readonly SpatialObstacle2D[];
+  },
+): ValidatedWaypointPlan {
+  const targetPoint: Waypoint2D = { x: targetPose.x, z: targetPose.z };
+  if (
+    !Number.isFinite(currentPos.x) ||
+    !Number.isFinite(currentPos.z) ||
+    !Number.isFinite(targetPoint.x) ||
+    !Number.isFinite(targetPoint.z)
+  ) {
+    return { waypoints: [], blocked: true };
+  }
+
+  if (Math.hypot(currentPos.x - targetPoint.x, currentPos.z - targetPoint.z) <= 0.04) {
+    return { waypoints: [], blocked: false };
+  }
+
+  const baseObstacles: SpatialObstacle2D[] = [
+    ...APARTMENT_WALL_OBSTACLES,
+    ...APARTMENT_FURNITURE_OBSTACLES,
+    ...(options?.carAtHome !== false ? [PARKED_CAR_OBSTACLE_2D] : []),
+    ...(options?.extraObstacles ?? []),
+  ];
+
+  // Seat/bed furniture exemption ONLY on first step-off segment or final sit/lie segment
+  const startSeatExemptIds = new Set<string>();
+  for (const obs of APARTMENT_FURNITURE_OBSTACLES) {
+    if (
+      (obs.id === 'furniture_bed' || obs.id === 'furniture_study_chair') &&
+      pointInsideExpandedAABB(currentPos.x, currentPos.z, obs, HUMAN_COLLISION_RADIUS)
+    ) {
+      startSeatExemptIds.add(obs.id);
+    }
+  }
+  const endSeatExemptId =
+    targetPose.poseKind === 'lying_bed'
+      ? 'furniture_bed'
+      : targetPose.poseKind === 'sitting_study'
+        ? 'furniture_study_chair'
+        : null;
+
+  const filterObstacles = (exemptStart: boolean, exemptEnd: boolean): SpatialObstacle2D[] =>
+    baseObstacles.filter((obs) => {
+      if (obs.category === 'wall') return true;
+      if (exemptStart && startSeatExemptIds.has(obs.id)) return false;
+      if (exemptEnd && endSeatExemptId !== null && obs.id === endSeatExemptId) return false;
+      return true;
+    });
+
+  const nodes: Waypoint2D[] = [
+    { x: currentPos.x, z: currentPos.z }, // 0: start
+    ...CORRIDOR_SPINE.map((p) => ({ x: p.x, z: p.z })), // 1..9: doorway/aisle spine
+    { x: ROOM_STAND_ANCHORS.bedroom.x, z: ROOM_STAND_ANCHORS.bedroom.z }, // 10
+    { x: ROOM_STAND_ANCHORS.study.x, z: ROOM_STAND_ANCHORS.study.z }, // 11
+    { x: ROOM_STAND_ANCHORS.entryway.x, z: ROOM_STAND_ANCHORS.entryway.z }, // 12
+    { x: ROOM_STAND_ANCHORS.living.x, z: ROOM_STAND_ANCHORS.living.z }, // 13
+    { x: ROOM_STAND_ANCHORS.garage.x, z: ROOM_STAND_ANCHORS.garage.z }, // 14
+    targetPoint, // 15: target
+  ];
+  const startIdx = 0;
+  const targetIdx = nodes.length - 1;
+
+  // Reject if start itself is embedded inside a non-exempt solid obstacle (wall/sofa/etc.)
+  const strictObstacles = filterObstacles(true, false);
+  for (const obs of strictObstacles) {
+    if (pointInsideExpandedAABB(currentPos.x, currentPos.z, obs, HUMAN_COLLISION_RADIUS * 0.85)) {
+      return { waypoints: [], blocked: true };
+    }
+  }
+
+  // Build exact collision-verified adjacency via Dijkstra over the 16-node visibility graph
+  const n = nodes.length;
+  const dist = new Array<number>(n).fill(Number.POSITIVE_INFINITY);
+  const prev = new Array<number>(n).fill(-1);
+  const visited = new Array<boolean>(n).fill(false);
+  dist[startIdx] = 0;
+
+  const segObsStart = filterObstacles(true, false);
+  const segObsEnd = filterObstacles(false, true);
+  const segObsStartEnd = filterObstacles(true, true);
+  const segObsMid = baseObstacles;
+
+  for (let iter = 0; iter < n; iter += 1) {
+    let u = -1;
+    let bestD = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < n; i += 1) {
+      if (!visited[i] && dist[i] < bestD) {
+        bestD = dist[i];
+        u = i;
+      }
+    }
+    if (u === -1 || u === targetIdx) {
+      break;
+    }
+    visited[u] = true;
+
+    for (let v = 0; v < n; v += 1) {
+      if (visited[v] || v === u) continue;
+      const edgeLen = Math.hypot(nodes[v].x - nodes[u].x, nodes[v].z - nodes[u].z);
+      if (dist[u] + edgeLen >= dist[v]) continue;
+
+      const obsForEdge =
+        u === startIdx && v === targetIdx
+          ? segObsStartEnd
+          : u === startIdx
+            ? segObsStart
+            : v === targetIdx
+              ? segObsEnd
+              : segObsMid;
+
+      if (
+        isSegmentClearOfObstacles(
+          nodes[u].x,
+          nodes[u].z,
+          nodes[v].x,
+          nodes[v].z,
+          obsForEdge,
+          HUMAN_COLLISION_RADIUS,
+        )
+      ) {
+        dist[v] = dist[u] + edgeLen;
+        prev[v] = u;
+      }
+    }
+  }
+
+  if (!Number.isFinite(dist[targetIdx])) {
+    return { waypoints: [], blocked: true };
+  }
+
+  // Reconstruct verified collision-free polyline (excluding start node 0)
+  const rawChain: Waypoint2D[] = [];
+  let cursor = targetIdx;
+  while (cursor !== -1 && cursor !== startIdx) {
+    rawChain.push(nodes[cursor]);
+    cursor = prev[cursor];
+  }
+  rawChain.reverse();
+
+  // Deduplicate near-identical points while always preserving final targetPoint
+  const waypoints: Waypoint2D[] = [];
+  for (let i = 0; i < rawChain.length; i += 1) {
+    const pt = rawChain[i];
+    const isLast = i === rawChain.length - 1;
+    const prevPt = waypoints.length > 0 ? waypoints[waypoints.length - 1] : currentPos;
+    if (isLast || Math.hypot(pt.x - prevPt.x, pt.z - prevPt.z) > 0.08) {
+      waypoints.push({ x: pt.x, z: pt.z });
+    }
+  }
+
+  return { waypoints, blocked: false };
+}
+
+/**
+ * Pure DormEV animation state machine (ADV-02):
+ * Explicitly governs all 24 `(current.phase, nextLocation, immediate)` transitions so:
+ * - Repeat syncs before frame 1 or mid-animation NEVER prematurely terminate `departing`.
+ * - Mid-animation reversals (`departing -> approaching/home`, `approaching -> away`)
+ *   preserve exact continuous `x` position without teleporting.
+ */
+export function resolveNextCarAnimationState(
+  current: CarAnimationSnapshot,
+  nextLocation: CarState['location'],
+  immediate: boolean,
+): CarAnimationTransition {
+  if (immediate) {
+    if (nextLocation === 'away') {
+      return {
+        phase: 'away_hidden',
+        x: DEPARTING_CAR_EXIT_X,
+        targetX: DEPARTING_CAR_EXIT_X,
+        visible: false,
+      };
+    }
+    if (nextLocation === 'approaching') {
+      return {
+        phase: 'approaching',
+        x: APPROACHING_CAR_HOLD_X,
+        targetX: APPROACHING_CAR_HOLD_X,
+        visible: true,
+      };
+    }
+    return {
+      phase: 'parked',
+      x: PARKED_CAR_X,
+      targetX: PARKED_CAR_X,
+      visible: true,
+    };
+  }
+
+  if (nextLocation === 'away') {
+    if (current.phase === 'away_hidden') {
+      return {
+        phase: 'away_hidden',
+        x: DEPARTING_CAR_EXIT_X,
+        targetX: DEPARTING_CAR_EXIT_X,
+        visible: false,
+      };
+    }
+    // Preserve ongoing departing x (idempotent across repeat syncs) OR start smooth departure from current x
+    return {
+      phase: 'departing',
+      x: current.x,
+      targetX: DEPARTING_CAR_EXIT_X,
+      visible: true,
+    };
+  }
+
+  if (nextLocation === 'approaching') {
+    const startX =
+      current.phase === 'away_hidden' || current.x < APPROACHING_CAR_START_X
+        ? APPROACHING_CAR_START_X
+        : current.x;
+    return {
+      phase: 'approaching',
+      x: startX,
+      targetX: APPROACHING_CAR_HOLD_X,
+      visible: true,
+    };
+  }
+
+  // nextLocation === 'home'
+  const startX =
+    current.phase === 'away_hidden' ? APPROACHING_CAR_HOLD_X : current.x;
+  const isAtBay = Math.abs(startX - PARKED_CAR_X) <= 0.05;
+  return {
+    phase: isAtBay ? 'parked' : 'approaching',
+    x: isAtBay ? PARKED_CAR_X : startX,
+    targetX: PARKED_CAR_X,
+    visible: true,
+  };
+}
+
 /**
  * Resolves the exact 3D pose & world anchor for the virtual human across all
  * 7 activities and AUD-007 visibility states.
@@ -315,11 +660,40 @@ function normalizeAngleDelta(delta: number): number {
  * wallbox energy flow, lock/DRL lighting, cabin AC airflow, seated occupant,
  * vehicle raycast hitbox, and strict AUD-007 visibility synchronization.
  */
-export function buildProceduralEntities(): ProceduralEntitiesRig {
+export function buildProceduralEntities(
+  options?: ProceduralBuilderOptions,
+): ProceduralEntitiesRig {
   const root = new Group();
   root.name = 'dormos_m63_entities_root';
 
-  const sharedHitboxMat = new MeshBasicMaterial({ visible: false });
+  let sharedHitboxMat: MeshBasicMaterial | null = null;
+  let resourcesDisposed = false;
+  const disposeResources = (
+    seenMaterials?: Set<Material>,
+    seenTextures?: Set<Texture>,
+    seenGeometries?: Set<BufferGeometry>,
+    seenLights?: Set<Light>,
+    seenInstancedMeshes?: Set<InstancedMesh>,
+  ) => {
+    if (resourcesDisposed) {
+      return;
+    }
+    resourcesDisposed = true;
+
+    const geos = seenGeometries ?? new Set<BufferGeometry>();
+    const mats = seenMaterials ?? new Set<Material>();
+    const texs = seenTextures ?? new Set<Texture>();
+    const lights = seenLights ?? new Set<Light>();
+    const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
+
+    disposeObjectTree(root, geos, mats, texs, lights, instanced);
+    if (sharedHitboxMat) {
+      disposeMaterialOnce(sharedHitboxMat, mats, texs);
+    }
+  };
+
+  try {
+    sharedHitboxMat = new MeshBasicMaterial({ visible: false });
 
   // =========================================================================
   // 1. PROCEDURAL 3D VIRTUAL HUMAN ("林栖" — Frutiger Aero Stylized Figure)
@@ -623,6 +997,8 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
     poseKind: 'standing',
   };
   let waypointQueue: Waypoint2D[] = [];
+  let activePlannedTargetKey = '';
+  let pathBlocked = false;
   let walkCyclePhase = 0;
 
   // Car animation state
@@ -742,12 +1118,12 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
   const syncEntities = (
     human: HumanState,
     car: CarState,
-    options?: { immediate?: boolean },
+    syncOptions?: { immediate?: boolean },
   ) => {
-    const immediate = Boolean(options?.immediate) || !initialized;
+    const immediate = Boolean(syncOptions?.immediate) || !initialized;
     const prevHumanLoc = lastHumanLocation;
     const prevHumanInCar = lastHumanInCar;
-    const prevCarLoc = lastCarLocation;
+    const prevStandingVisible = lastVisibility.scene3DStandingHumanVisible;
 
     lastHumanLocation = human.location;
     lastHumanActivity = human.activity;
@@ -764,25 +1140,33 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
 
     humanRingMat.color.setHex(lastHumanAutonomous ? 0x22c55e : 0x38bdf8);
 
-    // 1. Sync Human visibility & waypoint path
+    // 1. Sync Human visibility & collision-validated doorway waypoint path (ADV-01)
     targetPose = resolveHumanPoseTarget(human, visibility);
+    const nextTargetKey = `${human.location}|${targetPose.poseKind}|${targetPose.x.toFixed(2)}|${targetPose.z.toFixed(2)}`;
     humanRoot.visible = visibility.scene3DStandingHumanVisible;
 
     if (!visibility.scene3DStandingHumanVisible) {
       waypointQueue = [];
+      pathBlocked = false;
+      activePlannedTargetKey = nextTargetKey;
       humanPos.set(targetPose.x, targetPose.y, targetPose.z);
       humanRoot.position.copy(humanPos);
     } else if (immediate) {
       waypointQueue = [];
+      pathBlocked = false;
+      activePlannedTargetKey = nextTargetKey;
       humanPos.set(targetPose.x, targetPose.y, targetPose.z);
       humanYaw = targetPose.facingYaw;
       humanRoot.position.copy(humanPos);
       humanRoot.rotation.y = humanYaw;
       applyHumanStaticPose(targetPose.poseKind, 0, false);
     } else {
+      const justExitedCarOrHidden =
+        prevHumanInCar || prevHumanLoc === 'outside' || !prevStandingVisible;
+
       // S6-LOG-15: When stepping out of the car (or returning from outside), spawn at
       // the driver-side bay step-out anchor beside the EV so walking never clips the hood!
-      if (prevHumanInCar || prevHumanLoc === 'outside') {
+      if (justExitedCarOrHidden) {
         humanPos.set(
           ROOM_STAND_ANCHORS.garage.x,
           0.05,
@@ -790,89 +1174,37 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
         );
         humanRoot.position.copy(humanPos);
       }
-      // Plan smooth doorway-aware walking path whenever location or target anchor changes
-      const distToTarget = Math.hypot(
-        humanPos.x - targetPose.x,
-        humanPos.z - targetPose.z,
-      );
-      if (
-        prevHumanLoc !== human.location ||
-        prevHumanInCar ||
-        distToTarget > 0.12
-      ) {
-        const planned = planHumanWaypoints(
-          prevHumanInCar ? 'garage' : prevHumanLoc,
-          human.location,
-          {
-            x: targetPose.x,
-            z: targetPose.z,
-          },
+
+      // ADV-01 idempotency guard: if target intent hasn't changed and human didn't just appear,
+      // preserve the active doorway waypoint queue without interrupting or collapsing it.
+      if (justExitedCarOrHidden || nextTargetKey !== activePlannedTargetKey) {
+        activePlannedTargetKey = nextTargetKey;
+        const validated = planValidatedWaypointsFromPosition(
+          { x: humanPos.x, z: humanPos.z },
+          targetPose,
+          { carAtHome: car.location !== 'away' },
         );
-        // Step off bed/chair into the room standing anchor first when leaving bedroom/study
-        if (
-          !prevHumanInCar &&
-          prevHumanLoc === 'bedroom' &&
-          human.location !== 'bedroom' &&
-          humanPos.z < 3.7
-        ) {
-          planned.unshift({
-            x: ROOM_STAND_ANCHORS.bedroom.x,
-            z: ROOM_STAND_ANCHORS.bedroom.z,
-          });
-        } else if (
-          !prevHumanInCar &&
-          prevHumanLoc === 'study' &&
-          human.location !== 'study' &&
-          humanPos.z < 3.45
-        ) {
-          planned.unshift({
-            x: ROOM_STAND_ANCHORS.study.x,
-            z: ROOM_STAND_ANCHORS.study.z,
-          });
+        if (validated.blocked) {
+          // Explicit no-teleport failure policy: hold safely at currentPos if no collision-free route exists
+          waypointQueue = [];
+          pathBlocked = true;
+        } else {
+          waypointQueue = validated.waypoints;
+          pathBlocked = false;
         }
-        waypointQueue = planned;
       }
     }
 
-    // 2. Sync DormEV visibility & approach/depart animation phase (AUD-007)
-    if (!visibility.scene3DCarAtBayVisible) {
-      // Car is 'away'
-      if (immediate || prevCarLoc === 'away') {
-        carX = DEPARTING_CAR_EXIT_X;
-        carTargetX = DEPARTING_CAR_EXIT_X;
-        carAnimPhase = 'away_hidden';
-        evRoot.visible = false;
-      } else {
-        // Animate smooth drive-out from bay past west driveway, then hide
-        carTargetX = DEPARTING_CAR_EXIT_X;
-        carAnimPhase = 'departing';
-        evRoot.visible = true;
-      }
-    } else if (car.location === 'approaching') {
-      evRoot.visible = true;
-      carAnimPhase = 'approaching';
-      if (immediate) {
-        carX = APPROACHING_CAR_HOLD_X;
-      } else if (prevCarLoc === 'away' || carX < APPROACHING_CAR_START_X) {
-        carX = APPROACHING_CAR_START_X;
-      }
-      carTargetX = APPROACHING_CAR_HOLD_X;
-    } else {
-      // car.location === 'home'
-      evRoot.visible = true;
-      if (immediate) {
-        carX = PARKED_CAR_X;
-        carTargetX = PARKED_CAR_X;
-        carAnimPhase = 'parked';
-      } else {
-        if (prevCarLoc === 'away') {
-          carX = APPROACHING_CAR_HOLD_X;
-        }
-        carTargetX = PARKED_CAR_X;
-        carAnimPhase =
-          Math.abs(carX - PARKED_CAR_X) > 0.05 ? 'approaching' : 'parked';
-      }
-    }
+    // 2. Sync DormEV visibility & approach/depart animation state machine (ADV-02 + AUD-007)
+    const nextCarAnim = resolveNextCarAnimationState(
+      { phase: carAnimPhase, x: carX, visible: evRoot.visible },
+      car.location,
+      immediate,
+    );
+    carAnimPhase = nextCarAnim.phase;
+    carX = nextCarAnim.x;
+    carTargetX = nextCarAnim.targetX;
+    evRoot.visible = nextCarAnim.visible;
 
     evRoot.position.set(carX, 0.05, PARKED_CAR_Z);
     syncCarVisualAttributes();
@@ -1023,6 +1355,7 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
       worldY: Number(humanPos.y.toFixed(2)),
       worldZ: Number(humanPos.z.toFixed(2)),
       remainingWaypoints: waypointQueue.length,
+      pathBlocked,
     },
     car: {
       location: lastCarLocation,
@@ -1041,28 +1374,7 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
     },
   });
 
-  let resourcesDisposed = false;
-  const disposeResources = (
-    seenMaterials?: Set<Material>,
-    seenTextures?: Set<Texture>,
-    seenGeometries?: Set<BufferGeometry>,
-    seenLights?: Set<Light>,
-    seenInstancedMeshes?: Set<InstancedMesh>,
-  ) => {
-    if (resourcesDisposed) {
-      return;
-    }
-    resourcesDisposed = true;
-
-    const geos = seenGeometries ?? new Set<BufferGeometry>();
-    const mats = seenMaterials ?? new Set<Material>();
-    const texs = seenTextures ?? new Set<Texture>();
-    const lights = seenLights ?? new Set<Light>();
-    const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
-
-    disposeObjectTree(root, geos, mats, texs, lights, instanced);
-    disposeMaterialOnce(sharedHitboxMat, mats, texs);
-  };
+  options?.onBeforeFinalize?.(root);
 
   return {
     root,
@@ -1075,4 +1387,8 @@ export function buildProceduralEntities(): ProceduralEntitiesRig {
     getCarLabelAnchor: () => carLabelAnchor,
     disposeResources,
   };
+  } catch (err) {
+    disposeResources();
+    throw err;
+  }
 }

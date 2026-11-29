@@ -262,12 +262,13 @@ export class DormScene3DEngine {
         180,
       );
 
-      // Build M6.2/M6.3 procedural apartment, 10 interactive smart devices, and 3D human/EV entities
+      // Build M6.2/M6.3 procedural apartment, 10 interactive smart devices, and 3D human/EV entities.
+      // Attach each rig immediately after creation so partial init failure rolls back cleanly (RISK-03).
       this.apartmentRig = buildProceduralApartment();
-      this.devicesRig = buildProceduralDevices();
-      this.entitiesRig = buildProceduralEntities();
       this.scene.add(this.apartmentRig.root);
+      this.devicesRig = buildProceduralDevices();
       this.scene.add(this.devicesRig.root);
+      this.entitiesRig = buildProceduralEntities();
       this.scene.add(this.entitiesRig.root);
 
       this.applyVisualState(true);
@@ -441,7 +442,9 @@ export class DormScene3DEngine {
             ? `room:${nextRoom}`
             : 'none';
     }
-    this.applyVisualState();
+    // ADV-01 / ADV-02: Hover changes only update room/device/vehicle highlight visuals;
+    // NEVER re-invoke entitiesRig.syncEntities() on pointer hover.
+    this.syncSelectionVisuals();
   }
 
   public isDisposed(): boolean {
@@ -536,11 +539,34 @@ export class DormScene3DEngine {
     if (this.disposed) {
       return;
     }
+    const prev = this.coreVisuals;
     this.coreVisuals = next;
-    this.applyVisualState();
+
+    const selectionChanged =
+      prev.selectedRoomId !== next.selectedRoomId ||
+      prev.selectedDeviceId !== next.selectedDeviceId;
+    const devicesChanged =
+      prev.devices !== next.devices ||
+      prev.presence !== next.presence ||
+      prev.selectedDeviceId !== next.selectedDeviceId;
+    const entitiesChanged =
+      prev.human !== next.human || prev.car !== next.car;
+
+    if (selectionChanged) {
+      this.apartmentRig?.updateSelection(
+        this.coreVisuals.selectedRoomId,
+        this.hoveredRoomId,
+      );
+    }
+    if (devicesChanged) {
+      this.syncDevicesVisuals();
+    }
+    if (entitiesChanged) {
+      this.syncEntitiesVisuals(false);
+    }
   }
 
-  private applyVisualState(immediateEntities = false): void {
+  private syncSelectionVisuals(): void {
     this.apartmentRig?.updateSelection(
       this.coreVisuals.selectedRoomId,
       this.hoveredRoomId,
@@ -552,6 +578,24 @@ export class DormScene3DEngine {
       this.hoveredDeviceId,
     );
     this.entitiesRig?.setVehicleHovered(this.hoveredVehicle);
+  }
+
+  private syncDevicesVisuals(): void {
+    this.devicesRig?.syncDevices(
+      this.coreVisuals.devices,
+      this.coreVisuals.presence,
+      this.coreVisuals.selectedDeviceId,
+      this.hoveredDeviceId,
+    );
+    if (this.canvas && this.devicesRig) {
+      this.canvas.dataset.deviceVisuals = JSON.stringify(
+        this.devicesRig.getVisualTelemetry(),
+      );
+    }
+  }
+
+  private syncEntitiesVisuals(immediateEntities = false): void {
+    this.entitiesRig?.setVehicleHovered(this.hoveredVehicle);
     this.entitiesRig?.syncEntities(
       this.coreVisuals.human,
       this.coreVisuals.car,
@@ -560,16 +604,20 @@ export class DormScene3DEngine {
           immediateEntities || !this.isHomeActive || prefersReducedMotion(),
       },
     );
-    if (this.canvas && this.devicesRig) {
-      this.canvas.dataset.deviceVisuals = JSON.stringify(
-        this.devicesRig.getVisualTelemetry(),
-      );
-    }
     if (this.canvas && this.entitiesRig) {
       this.canvas.dataset.entityState = JSON.stringify(
         this.entitiesRig.getEntityTelemetry(),
       );
     }
+  }
+
+  private applyVisualState(immediateEntities = false): void {
+    this.apartmentRig?.updateSelection(
+      this.coreVisuals.selectedRoomId,
+      this.hoveredRoomId,
+    );
+    this.syncDevicesVisuals();
+    this.syncEntitiesVisuals(immediateEntities);
   }
 
   public syncCameraState(cameraState: CameraState): void {
@@ -994,6 +1042,16 @@ export class DormScene3DEngine {
       this.scene = null;
     }
 
+    if (this.apartmentRig) {
+      this.apartmentRig.disposeResources(
+        seenMaterials,
+        seenTextures,
+        seenGeometries,
+        seenLights,
+        seenInstancedMeshes,
+      );
+      this.apartmentRig = null;
+    }
     if (this.devicesRig) {
       this.devicesRig.disposeResources(
         seenMaterials,
@@ -1014,7 +1072,6 @@ export class DormScene3DEngine {
       );
       this.entitiesRig = null;
     }
-    this.apartmentRig = null;
     this.camera = null;
 
     if (this.renderer) {

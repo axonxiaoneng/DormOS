@@ -30,6 +30,7 @@ import type {
   SmartTvDevice,
   WeatherKind,
 } from '../../types/dormos';
+import type { ProceduralBuilderOptions } from './apartmentBuilder';
 import {
   boxPart,
   disposeMaterialOnce,
@@ -383,24 +384,68 @@ function createInvisibleHitbox(
  * Builds all 10 interactive DormOS smart devices, entryway presence pulse ring,
  * expanded zero-draw-call raycast hitboxes, and hover/selection highlight ring (M6.2).
  */
-export function buildProceduralDevices(): ProceduralDevicesRig {
+export function buildProceduralDevices(
+  options?: ProceduralBuilderOptions,
+): ProceduralDevicesRig {
   const root = new Group();
   root.name = 'dormos_m62_devices_root';
 
   const devicePickMeshes: Object3D[] = [];
   const deviceMetas: Record<string, DevicePickMeta> = {};
 
-  // Shared invisible material (`visible = false`): Raycaster hits it, WebGLRenderer skips it (0 draw calls!)
-  const sharedHitboxMat = new MeshBasicMaterial({
-    visible: false,
-  });
-
-  const glowTexture = createRadialGlowTexture();
+  let sharedHitboxMat: MeshBasicMaterial | null = null;
+  let glowTexture: CanvasTexture | null = null;
   const tvTextures: Record<'sky' | 'ocean' | 'city', CanvasTexture | null> = {
-    sky: createTvChannelTexture('sky'),
-    ocean: createTvChannelTexture('ocean'),
-    city: createTvChannelTexture('city'),
+    sky: null,
+    ocean: null,
+    city: null,
   };
+
+  let resourcesDisposed = false;
+  const disposeResources = (
+    seenMaterials?: Set<Material>,
+    seenTextures?: Set<Texture>,
+    seenGeometries?: Set<BufferGeometry>,
+    seenLights?: Set<Light>,
+    seenInstancedMeshes?: Set<InstancedMesh>,
+  ) => {
+    if (resourcesDisposed) {
+      return;
+    }
+    resourcesDisposed = true;
+
+    const geos = seenGeometries ?? new Set<BufferGeometry>();
+    const mats = seenMaterials ?? new Set<Material>();
+    const texs = seenTextures ?? new Set<Texture>();
+    const lights = seenLights ?? new Set<Light>();
+    const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
+
+    disposeObjectTree(root, geos, mats, texs, lights, instanced);
+
+    const ownedTextures = [
+      glowTexture,
+      tvTextures.sky,
+      tvTextures.ocean,
+      tvTextures.city,
+    ];
+    for (const tex of ownedTextures) {
+      disposeTextureOnce(tex, texs);
+    }
+    if (sharedHitboxMat) {
+      disposeMaterialOnce(sharedHitboxMat, mats, texs);
+    }
+  };
+
+  try {
+    // Shared invisible material (`visible = false`): Raycaster hits it, WebGLRenderer skips it (0 draw calls!)
+    sharedHitboxMat = new MeshBasicMaterial({
+      visible: false,
+    });
+
+    glowTexture = createRadialGlowTexture();
+    tvTextures.sky = createTvChannelTexture('sky');
+    tvTextures.ocean = createTvChannelTexture('ocean');
+    tvTextures.city = createTvChannelTexture('city');
 
   const registerDeviceHitbox = (
     deviceId: string,
@@ -421,7 +466,7 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
       cz,
       deviceId,
       roomId,
-      sharedHitboxMat,
+      sharedHitboxMat!,
     );
     root.add(hitbox);
     devicePickMeshes.push(hitbox);
@@ -1230,38 +1275,7 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
     };
   };
 
-  let resourcesDisposed = false;
-  const disposeResources = (
-    seenMaterials?: Set<Material>,
-    seenTextures?: Set<Texture>,
-    seenGeometries?: Set<BufferGeometry>,
-    seenLights?: Set<Light>,
-    seenInstancedMeshes?: Set<InstancedMesh>,
-  ) => {
-    if (resourcesDisposed) {
-      return;
-    }
-    resourcesDisposed = true;
-
-    const geos = seenGeometries ?? new Set<BufferGeometry>();
-    const mats = seenMaterials ?? new Set<Material>();
-    const texs = seenTextures ?? new Set<Texture>();
-    const lights = seenLights ?? new Set<Light>();
-    const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
-
-    disposeObjectTree(root, geos, mats, texs, lights, instanced);
-
-    const ownedTextures = [
-      glowTexture,
-      tvTextures.sky,
-      tvTextures.ocean,
-      tvTextures.city,
-    ];
-    for (const tex of ownedTextures) {
-      disposeTextureOnce(tex, texs);
-    }
-    disposeMaterialOnce(sharedHitboxMat, mats, texs);
-  };
+  options?.onBeforeFinalize?.(root);
 
   return {
     root,
@@ -1272,4 +1286,8 @@ export function buildProceduralDevices(): ProceduralDevicesRig {
     getVisualTelemetry,
     disposeResources,
   };
+  } catch (err) {
+    disposeResources();
+    throw err;
+  }
 }
