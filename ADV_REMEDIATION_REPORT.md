@@ -1,126 +1,112 @@
-# Stage 6 · Adversarial Remediation 最终整改报告
+# Stage 6 · Adversarial Remediation 最终整改与审查意见处理报告（v2.0）
 
 > **项目目录**：`d:\文档\参赛用\dormos`  
 > **基准提交（审计前）**：`26920105356ebe47e11d58c147efbcfd2b3d03df`  
 > **对抗式审计基线提交**：`198c9b6eaa6bc387270520c14731a49df108a3b`  
-> **整改计划提交（v2.0）**：`d3fd317`（`docs(audit): add revised Stage 6 adversarial remediation plan (v2.0)`）  
-> **Batch 1 提交**：`cedfb25`（`fix(scene3d): Batch 1 remediate ADV-01, ADV-02, ADV-04, RISK-02, and RISK-03`）  
-> **Batch 2 提交**：`8e1ae68`（`fix(core): Batch 2 remediate ADV-03, ADV-05, ADV-06, ADV-07, ADV-08, and ADV-09`）  
-> **Batch 3 提交**：`1563537`（`fix(core): Batch 3 remediate ADV-10, ADV-11, and RISK-04`）  
+> **第一轮整改提交链**：
+> - `d3fd317`：`docs(audit): add revised Stage 6 adversarial remediation plan (v2.0)`
+> - `cedfb25`：`fix(scene3d): Batch 1 remediate ADV-01, ADV-02, ADV-04, RISK-02, and RISK-03`
+> - `8e1ae68`：`fix(core): Batch 2 remediate ADV-03, ADV-05, ADV-06, ADV-07, ADV-08, and ADV-09`
+> - `1563537`：`fix(core): Batch 3 remediate ADV-10, ADV-11, and RISK-04`
+> - `43e9f1a` / `2fea6e8`：初版交付报告与配套审计文档
+> **本轮审查意见整改提交链**：
+> - `90c95a4`：**Batch A** — `QA-01`（Engine 级多 Rig 部分初始化失败回滚测试与最小注入接口）、`QA-02`（2D `ApartmentIsoSvg` 输入中断生命周期测试与行为等价控制器抽离）、`QA-03`（Bottom Sheet 拖拽/capture/blur/恢复完整行为测试与控制器抽离）、`QA-04`（修复 `planValidatedWaypointsFromPosition` `dist<=0.04` 绕过起点/终点碰撞检查缺陷 + 回归测试）
+> - `1a850d2`：**Batch B** — `QA-05`（`ADV-T03` 真实 pan、`ADV-T05` 2D `renderedCam` 收敛、`ADV-T07` 3D twist/two-finger-pan 与 2D 3→2）、`QA-06`（`ADV-T06` 覆盖 `ac_living`+`ac_bedroom` 全 5 模式）、`QA-07`（`ADV-T11` 插座 `Box3` Y 轴与体积包覆）、`DOC-03` 测试描述校准
+> - **Batch C（本次文档提交）** — `DOC-01`（统一 `RISK-01`–`RISK-08` 编号映射与漂移纠偏）、`DOC-02`（构建运行分次记录对齐）、`DOC-03`（测试总数与口径对齐）、`ART-AUDIT`（四层结构升级）
 > **配套交付文档**：
-> - 修订后的整改计划：`ADV_REMEDIATION_PLAN.md`
-> - 美术与视觉资产专项审查记录：`ART_ASSET_AUDIT.md`
-> - 真实浏览器 / 设备待验证清单：`BROWSER_VERIFICATION_CHECKLIST.md`
+> - `ADV_REMEDIATION_PLAN.md`（整改计划与统一风险定义）
+> - `ART_ASSET_AUDIT.md`（四层美术资产专项审计报告 v2.0）
+> - `BROWSER_VERIFICATION_CHECKLIST.md`（浏览器/设备验收清单 v2.0）
 >
-> **验收阶段声明**：本报告仅记录三批对抗式整改与自动化验证事实；真实浏览器 / 设备清单项仍处于 `PENDING_BROWSER_VERIFICATION`，**尚未宣布 Stage 6 最终验收通过**，待独立评审（龙娘）复核。
+> **验收诚实声明**：本报告严格区分自动化验证、PC 桌面浏览器实测、DevTools 视口模拟与物理手机/PAD 真机验证；任何未在真实环境或目标物理设备完成的验证项均如实标为 `PENDING`，**不自行宣布 Stage 6 最终交付通过**。
 
 ---
 
-## 一、执行总览
+## 一、DOC-01：统一风险编号映射表（`RISK-01` – `RISK-08`）
 
-按照修订后的 `ADV_REMEDIATION_PLAN.md`（v2.0，已落实 5 项审查修订与 2 项补充测试要求），已完成全部 **11 项已确认缺陷（`ADV-01` – `ADV-11`）** 以及 **3 项纳入代码整改的潜在风险（`RISK-02`、`RISK-03`、`RISK-04`）** 的修复，并保留 **3 项待实机/持续跟踪风险（`RISK-01`、`RISK-05`、`RISK-06`）** 在风险清单中。
+回溯原始对抗式审计记录（提交 `198c9b6` 独立审查记录）与 `ADV_REMEDIATION_PLAN.md`（提交 `d3fd317`），锁定全部原始编号，并将初版报告（`2fea6e8`）中混入的两项新增浏览器观测项独立拆分为 `RISK-07` / `RISK-08`（不覆盖原描述、不合并不同风险）：
 
-- **TypeScript 静态检查（`npm run typecheck`）**：通过（退出码 `0`）
-- **核心回归测试套件（`npm run test:core`）**：**88 / 88 通过**（退出码 `0`；原有 76 项基线测试全部保留并通过，新增 12 项专项回归测试：`ADV-T01` – `ADV-T11`、`ADV-R03`）
-- **生产构建（`npm run build`）**：通过（退出码 `0`，耗时 `5.00s`；`dist/` 保持 `base: './'` 相对路径，0 个 `.map` 产物，0 个外部 CDN / 远程 API 请求）
-- **三批独立复现脚本对比**：
-  - Batch 1（`batch1_check.ts`）：修复前（`d3fd317`）`EXIT_CODE=1`（4/4 失败）→ 修复后（`cedfb25` / `1563537`）`EXIT_CODE=0`（4/4 通过）
-  - Batch 2（`batch2_check.ts`）：修复前（`cedfb25`）`EXIT_CODE=1`（6/6 失败）→ 修复后（`8e1ae68` / `1563537`）`EXIT_CODE=0`（6/6 通过）
-  - Batch 3（`batch3_check.ts`）：修复前（`8e1ae68`）`EXIT_CODE=1`（4/4 失败）→ 修复后（`1563537`）`EXIT_CODE=0`（4/4 通过）
+| 统一编号 | 真实原始来源与定义（不可覆盖） | 初版报告（`2fea6e8`）误编记录 | 处置状态 | 对应测试 / 清单项 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`RISK-01`** | 窄屏 PAD（`761px–1024px`）自动降级横幅 `.scene3d-fallback-pill` 可能与左侧品牌栏或右侧控制面板重叠（`scene3d.css:70-99`） | 曾被误覆写为移动端 GPU/单包体（实为 `RISK-06`），导致本项漏检 | `TRACKED`（本轮不擅自改样式，先实机布局核验） | `BV-11`（DevTools `761–1024px` 实测 + 物理 PAD `PENDING_DEVICE_VERIFICATION`） |
+| **`RISK-02`** | 混合多指针并发 `pointerdown` 覆写 `activeDragMode` / 泄漏 `manualInteracting`（`scene3DInputController.ts`） | 一致 | **Batch 1 已修复**（`cedfb25`） | `ADV-T04`、`M64-01`、`BV-04` |
+| **`RISK-03`** | `DormScene3DEngine.init()` 中段及 Builder 构造中途抛错时的部分 GPU 资源残留 | 一致 | **Batch 1 已修复**（`cedfb25`），**Batch A 补齐 Engine 级回滚验证**（`90c95a4`） | `ADV-R03`（Builder）、`QA-T01`（Engine 多 Rig 回滚）、`M62-03`、`M63-03` |
+| **`RISK-04`** | `TICK_SIMULATION` / `CAR_UPDATE_CABIN_AC` 极端/非法数值输入（负数、`0`、`NaN`、越界温度）防护 | 一致 | **Batch 3 已修复**（`1563537`） | `ADV-T10`、`ST-05`、`ST-05B` |
+| **`RISK-05`** | `TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史 | 曾被误覆写为 Keep-alive/后台挂起（现已迁至 `RISK-07`） | `TRACKED`（待产品策略确认，不擅自改变既定事件总线历史语义） | 保留跟踪 |
+| **`RISK-06`** | 移动端中低端 GPU 渲染开销（`1024×1024 PCFShadowMap` + 4 盏实时 `PointLight` + 2 盏 `DirectionalLight` + `MeshPhysicalMaterial` + `backdrop-filter` + `DPR<=2` + 单 JS 包体 `1,048.76 kB`） | 曾被误覆写为 StrictMode/2D↔3D 切换（现已迁至 `RISK-08`），其原内容被误贴到 `RISK-01` | `TRACKED`（待物理中低端手机真机实测） | `BV-09`、`ART-06`（`PENDING_DEVICE_VERIFICATION`） |
+| **`RISK-07`** | （新增独立跟踪项）真实浏览器 Keep-alive 切页、后台节流与 `WEBGL_lose_context` 挂起恢复边界 | 初版误占 `RISK-05` | `TRACKED`（基线单测通过，待浏览器实测） | `M62-06`、`M62-07`、`BV-10` |
+| **`RISK-08`** | （新增独立跟踪项）React StrictMode 双调用与高频 2D↔3D 切换浏览器上下文压力 | 初版误占 `RISK-06` | `TRACKED`（基线单测通过，待浏览器实测） | `ST-11`、`S6-03`、`M62-07`、`BV-10` |
 
 ---
 
-## 二、验证状态总表（严格拆分自动化与真实环境验证）
+## 二、DOC-02 与 DOC-03：构建记录与测试数量口径对齐
 
-> **状态口径定义**：
-> - `VERIFIED (Automated)`：已在 Node / TypeScript / Three.js 自动化测试或复现脚本中执行并通过，且具备明确断言。
-> - `PENDING_BROWSER_VERIFICATION`：尚未在真实浏览器或物理设备（PC / PAD / Mobile）执行人工/实机验证，已在 `BROWSER_VERIFICATION_CHECKLIST.md` 中建档。
-> - `NOT_REQUIRED (Pure State/Storage/Resource Logic)`：纯状态机、持久化归一化、数值边界或内存级释放契约，不依赖真实浏览器渲染特性，无需单独列为真机交互阻塞项。
-> - `TRACKED (No Code Change in Stage 6)`：已登记为保留风险，本轮不改代码，交由实机评测或后续阶段处理。
+### 2.1 历次构建运行真实记录（消除 `5.00s` vs `4.51s` 歧义）
 
-### 2.1 已确认缺陷（`ADV-01` – `ADV-11`）
+每次 `npm run build`（`tsc -b && vite build`）均对应不同提交时刻的独立运行，现全部如实分列：
 
-| 问题编号 | 严重程度 | 所属批次 | 修复提交 | 对应回归测试 | 自动化验证状态 | 真实浏览器 / 设备验证状态 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **ADV-01** | High | Batch 1 | `cedfb25` | `ADV-T01` | `VERIFIED (Automated)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-01`） |
-| **ADV-02** | High | Batch 1 | `cedfb25` | `ADV-T02` | `VERIFIED (Automated)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-02`） |
-| **ADV-03** | High | Batch 2 | `8e1ae68` | `ADV-T03` | `VERIFIED (Automated)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-03`） |
-| **ADV-04** | High | Batch 1 | `cedfb25` | `ADV-T04` | `VERIFIED (Automated)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-04`） |
-| **ADV-05** | Medium | Batch 2 | `8e1ae68` | `ADV-T05` | `VERIFIED (Automated)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-05`） |
-| **ADV-06** | Medium | Batch 2 | `8e1ae68` | `ADV-T06` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure State/Storage/Resource Logic)` |
-| **ADV-07** | Medium | Batch 2 | `8e1ae68` | `ADV-T07` | `VERIFIED (Automated)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-06`） |
-| **ADV-08** | Medium | Batch 2 | `8e1ae68` | `ADV-T08` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure State/Storage/Resource Logic)` |
-| **ADV-09** | Medium | Batch 2 | `8e1ae68` | `ADV-T09` | `VERIFIED (Automated)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-07`） |
-| **ADV-10** | Low | Batch 3 | `1563537` | `ADV-T10` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure State/Storage/Resource Logic)` |
-| **ADV-11** | Low | Batch 3 | `1563537` | `ADV-T11` | `VERIFIED (Automated)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-08`） |
-
-### 2.2 潜在风险清单（`RISK-01` – `RISK-06`）
-
-| 风险编号 | 处置方式 | 修复提交 | 对应回归测试 | 自动化验证状态 | 真实浏览器 / 设备验证状态 |
+| 构建批次 | 对应提交 | 执行时间（UTC+8） | 退出码 | Vite 构建耗时 | 主要产物大小 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **RISK-01** | 保留风险跟踪（移动端 GPU / 单包体 `1,046.47 kB`） | —（未改码） | —（见 `ART_ASSET_AUDIT.md`） | `TRACKED (No Code Change in Stage 6)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-09`） |
-| **RISK-02** | Batch 1 代码整改（并发多指针与中断竞态） | `cedfb25` | `ADV-T04`、`M64-01` | `VERIFIED (Automated)` | `PENDING_BROWSER_VERIFICATION`（见 `BV-04`） |
-| **RISK-03** | Batch 1 代码整改（构造中途抛错资源回滚） | `cedfb25` | `ADV-R03`、`M62-03`、`M63-03` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure State/Storage/Resource Logic)` |
-| **RISK-04** | Batch 3 代码整改（时间步进与温度数值边界） | `1563537` | `ADV-T10`、`ST-05`、`ST-05B` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure State/Storage/Resource Logic)` |
-| **RISK-05** | 保留风险跟踪（真实浏览器 Keep-alive / 后台挂起） | —（未改码） | 基线 `M62-06`、`M62-07` 保持通过 | `VERIFIED (Automated)`（基线回归通过） | `PENDING_BROWSER_VERIFICATION`（见 `BV-10`） |
-| **RISK-06** | 保留风险跟踪（StrictMode / 快速 2D↔3D 切换压测） | —（未改码） | 基线 `ST-11`、`S6-03`、`M62-07` 保持通过 | `VERIFIED (Automated)`（基线回归通过） | `PENDING_BROWSER_VERIFICATION`（见 `BV-10`） |
+| 第一轮 Batch 3 后构建 | `1563537` | `2026-11-29 13:36` | `0` | `5.00s` | `index-Bsg9ZPHL.js 1,046.47 kB` / `index-BAXPXB-f.css 37.74 kB` |
+| 第一轮送审包全量复核构建 | `2fea6e8` | `2026-11-29 13:57` | `0` | `4.51s` | `index-Bsg9ZPHL.js 1,046.47 kB` / `index-BAXPXB-f.css 37.74 kB` |
+| 本轮 Batch A 后构建 | `90c95a4` | `2026-11-29 14:51` | `0` | `3.66s` | `index-DEPib7nq.js 1,048.76 kB` / `index-BAXPXB-f.css 37.74 kB` |
+| 本轮 Batch B 后构建 | `1a850d2` | `2026-11-29 14:54` | `0` | `3.74s` | `index-DEPib7nq.js 1,048.76 kB` / `index-BAXPXB-f.css 37.74 kB` |
+
+> 注：Batch A 生产构建产物增加 `+2.29 kB`（gzip `+0.84 kB`）来自 `ApartmentIsoSvg.tsx`、`FloatingSmartControlPanel.tsx` 行为等价控制器抽离与 `entitiesBuilder.ts` `QA-04` 边界修复；`dist/` 仍保持 `base: './'`、0 `.map` 文件、0 外部 CDN/API 请求。
+
+### 2.2 核心回归测试数量与分层口径（`DOC-03`）
+
+- **原有基线回归测试**：**`76 / 76`** 通过（`ST-*`、`HE-*`、`AU-*`、`CM-*`、`PF-*`、`S6-*`、`M62-*`、`M63-*`、`M64-*`）
+- **第一轮 Stage 6 对抗式新增测试**：**`12 / 12`** 通过（`ADV-T01` – `ADV-T11`、`ADV-R03`）→ 第一轮小计 **`88 / 88`**
+- **本轮审查意见补强新增测试（Batch A）**：**`4 / 4`** 通过（`QA-T01` – `QA-T04`）
+- **本轮审查意见测试补强与描述对齐（Batch B）**：对既有 `ADV-R03`、`ADV-T03`、`ADV-T05`、`ADV-T06`、`ADV-T07`、`ADV-T11` 补齐缺失断言并逐项校准名称与注释，确保 0 夸大
+- **当前累计总计（`npm run test:core`）**：**`92 / 92` 通过（失败 `0`，退出码 `0`）**
 
 ---
 
-## 三、全链路整改证据索引（`ADV-01` – `ADV-11` & `RISK-01` – `RISK-06`）
+## 三、本轮审查意见整改详情（`QA-01` – `QA-07`）
 
-### 3.1 缺陷证据索引（`ADV-01` – `ADV-11`）
-
-| 问题编号 | 原始问题及影响 | 修复提交 | 修改涉及的主要文件 | 对应测试用例 | 修复前复现结果 | 修复后验证结果 | 尚未完成的验证事项 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **ADV-01** | hover 或设备状态变化触发 `syncEntities` 重入，清空人物门洞航点队列，导致直线穿墙、穿沙发/茶几 | `cedfb25` | `src/scene3d/builders/entitiesBuilder.ts`、`src/scene3d/DormScene3DEngine.ts`、`tests/core_regression.test.ts` | `ADV-T01`、`M63-01` | `batch1_check.ts` 失败：二次 `syncEntities` 使航点 `4 -> 1`；`adversarial_repro.ts` 复现穿过 `furniture_coffee_table` / `furniture_sofa_main` / `wall_living_ac` | `ADV-T01` 与 `batch1_check.ts` 通过：重复同步保持 `4 -> 4`；hover/设备变更隔离；中途重规划全段碰撞校验（含首段）；无解不瞬移（`pathBlocked: true`）且逐帧速度连续 | `BV-01`：PC / Mobile 真实 WebGL 画面下高频 hover + 中途改目标目视复核 |
-| **ADV-02** | 车辆刚进入 `departing` 驶离动画后，首帧前若再次调用 `syncEntities`，动画被直接终止并瞬隐为 `away_hidden` | `cedfb25` | `src/scene3d/builders/entitiesBuilder.ts`、`src/scene3d/DormScene3DEngine.ts`、`tests/core_regression.test.ts` | `ADV-T02`、`M63-02`、`S6-05` | `batch1_check.ts` 失败：二次 `syncEntities` 后返回 `away_hidden (visible=false)`，驶离动画被直接截断 | `ADV-T02` 与 `batch1_check.ts` 通过：完整 24 组合 FSM 转移矩阵、重复同步保留 `departing`、动画中途反向 `x` 坐标连续衔接、保持 `AUD-007` 不可拾取契约 | `BV-02`：PC 真实 3D 视图中触发离家并伴随悬停/设备变更，目视确认完整驶离与入库 |
-| **ADV-03** | `FollowHuman` 模式下通过滚轮/双指/滑块缩放时递增 `transitionId`，`DormScene3DEngine.syncCameraState` 误触发微旋转回中 | `8e1ae68` | `src/core/cameraController.ts`、`src/scene3d/DormScene3DEngine.ts`、`tests/core_regression.test.ts` | `ADV-T03`、`S6-02` | `batch2_check.ts` 失败：`FollowHuman` 缩放调用 `recenterCalls=["follow_human"]`，偏转角被清零 `yaw=0` | `ADV-T03` 与 `batch2_check.ts` 通过：引入只读 `transitionKind`，`zoom`/`pan`/`profile_clamp` 保留 `(14, 6)`/`(16, 7)` 微旋转角，显式 `Overview`/`ForcedOverview`/`FollowHuman` 正常回中 | `BV-03`：PC 鼠标右键微旋转 + 滚轮/滑块/按钮缩放，及 PAD 双指扭转后缩放实测 |
-| **ADV-04** | 拖拽/触控过程中触发 `window.blur`、`visibilitychange` 或系统中断后，`touchActive` 与 `manualInteracting` 永久锁死，后续输入全部失效 | `cedfb25` | `src/scene3d/input/scene3DInputController.ts`、`src/components/ApartmentIsoSvg.tsx`、`tests/core_regression.test.ts` | `ADV-T04`、`M62-05`、`M64-01` | `batch1_check.ts` 失败：`blur` 后 `manualInteracting` 停留在 `[true]`；`adversarial_repro.ts` 证实后续鼠标旋转回调数为 `0` | `ADV-T04` 与 `batch1_check.ts` 通过：覆盖 `blur` / `visibilitychange(hidden)` / `touchcancel` / `pointercancel` / `zoomEnabled=false` / `dispose` 清理，且恢复后新输入可用；区分 4 类并发多指指针场景 | `BV-04`：PC `Alt+Tab`/切标签、Mobile/PAD 系统下拉通知栏与切后台真实打断恢复实测 |
-| **ADV-05** | 2D SVG 降级模式在全局重置（`transitionId` 归 `0`）或离页视口断点缩放钳制（未递增 `transitionId`）后，`renderedCam` 与 `CameraContext` 失步 | `8e1ae68` | `src/core/cameraController.ts`、`src/components/ApartmentIsoSvg.tsx`、`tests/core_regression.test.ts` | `ADV-T05`、`CM-01`–`CM-09` | `batch2_check.ts` 失败：离页 `mobile(2.4×) -> pc(2.2×)` 钳制后 `transitionId` 停留在 `2 -> 2` | `ADV-T05` 与 `batch2_check.ts` 通过：`applyResetCameraSession` 保持 `transitionSeq` 单调递增；离页 `viewChanged` 亦递增 `transitionId`（0ms 静默）；`ApartmentIsoSvg` 增加空闲漂移兜底对齐 | `BV-05`：真实浏览器切至 2D 模式执行离页跨断点缩放与连续全局重置验证 |
-| **ADV-06** | `SET_WEATHER` 更新 `outdoorTemp` 后未重新计算 `eco` 模式空调的 `runningState`（如晴转雨后仍残留 `cooling`） | `8e1ae68` | `src/core/automationEngine.ts`、`src/core/store.tsx`、`tests/core_regression.test.ts` | `ADV-T06`、`PF-01`–`PF-03` | `batch2_check.ts` 失败：`ac_living(eco, 24°C)` 在 `sunny(26°C) -> rainy(19°C)` 后 `runningState` 仍为 `cooling` | `ADV-T06` 与 `batch2_check.ts` 通过：`reconcileAcRunningStates` 准确切换 `cooling <-> heating`，无变更时保持 `devices` 原引用不破坏 `AUD-011` | 无（纯 Reducer/状态计算逻辑，自动化已全覆盖） |
-| **ADV-07** | 三指触控抬起一指变两指时，`onTouchEnd` / `handleTouchEnd` 直接早退未重锚定双指距离与中点，后续微动引发画面猛烈跳焦 | `8e1ae68` | `src/scene3d/input/scene3DInputController.ts`、`src/components/ApartmentIsoSvg.tsx`、`tests/core_regression.test.ts` | `ADV-T07`、`M64-01` | `batch2_check.ts` 失败：3→2 指后仅移动 2px 即跳焦 `+1.00` 至上限 `2.2` | `ADV-T07` 与 `batch2_check.ts` 通过：3→2 指立即重锚定 `initTwoFingerSession` / `startPinchFromTouches`，2px 抖动 `0` 跳变，后续真实捏合平滑推进至 `1.32` | `BV-06`：物理 PAD 与手机电容屏在 3D/2D 模式下实测三指→两指连续手势 |
-| **ADV-08** | 人物在车库上车后，经非 `CAR_EXIT` 路径（移动房间、切室内活动、切自主日程、室内事件模拟）离车，车辆未自动落锁且座舱空调未关闭 | `8e1ae68` | `src/core/store.tsx`、`tests/core_regression.test.ts` | `ADV-T08`、`HE-02` | `batch2_check.ts` 失败：`CAR_BOARD` 后执行 `MANUAL_MOVE_HUMAN('living')`，`car.locked=false`、`car.cabinAcOn=true` | `ADV-T08` 与 `batch2_check.ts` 通过：边沿触发 `settleParkedCarIfExited` 覆盖 4 条非 `CAR_EXIT` 离车路径，同时保留远程解锁与远程座舱预调空调功能 | 无（纯 Store 状态机边沿逻辑，自动化已全覆盖） |
-| **ADV-09** | Mobile Bottom Sheet 拖拽中途切页、窗口拓宽跨越 `760px` 断点、失焦或卸载，可能遗留 `.is-sheet-dragging` 致画布 `pointer-events: none` 锁死 | `8e1ae68` | `src/pages/HomePage.tsx`、`src/components/FloatingSmartControlPanel.tsx`、`src/styles/global.css`、`tests/core_regression.test.ts` | `ADV-T09` | `batch2_check.ts` 失败：`HomePage` 与 `FloatingSmartControlPanel` 缺少异常中断清理，桌面端 CSS 无兜底 | `ADV-T09` 与 `batch2_check.ts` 通过：删除矛盾的 `!isDragging` 条件，仅在 `!isHomeActive` / `resize > 760px` / `blur` / unmount 调用 `abortDragSession`；`@media (min-width: 761px)` 增加 `pointer-events: auto` 兜底 | `BV-07`：Mobile 真机及 DevTools 拖拽中途旋转/切页/切后台实测 |
-| **ADV-10** | 异常持久化缓存中室内 `driving` / `returning` 状态未被 `reconcileHumanCarState` 归一化，可能导致持续强制总览锁死 | `1563537` | `src/core/storage.ts`、`tests/core_regression.test.ts` | `ADV-T10`、`HE-02`、`ST-05` | `batch3_check.ts` 失败：室内 `driving -> driving`、`returning -> returning` 未归一化 | `ADV-T10` 与 `batch3_check.ts` 通过：室内 `driving`/`returning` 归一化为 `idle`（车库上车 `driving` 归一化为 `leaving`），强制总览解除；合法外出与返程状态不受影响 | 无（纯 Storage 归一化逻辑，自动化已全覆盖） |
-| **ADV-11** | 书房智能插座 `plug_study` 位于 `(11.0, 1.02, 1.9)` 悬空在书桌外；2D/3D 镜头缓动 `rawT` 缺下界钳制，时间戳微倒退会反向过冲 | `1563537` | `src/scene3d/builders/devicesBuilder.ts`、`src/core/cameraController.ts`、`src/scene3d/DormScene3DEngine.ts`、`src/components/ApartmentIsoSvg.tsx`、`tests/core_regression.test.ts` | `ADV-T11`、`M62-04` | `batch3_check.ts` 失败：`plug_study` 悬空于 `(11, 1.02, 1.9)`（超出书桌 `x:[7.525, 10.575]`）；2D/3D 缺共享下界钳制函数 | `ADV-T11` 与 `batch3_check.ts` 通过：`plug_study` 与拾取盒齐平落座书桌 `(10.22, 1.065, 1.88)`；`computeEaseOutTransitionProgress` 钳制 `rawT ∈ [0, 1]` 消除负值与 `NaN` 过冲 | `BV-08`：3D 多角度目视复核插座桌面贴合与高刷屏镜头首帧流畅度 |
-
-### 3.2 潜在风险证据索引（`RISK-01` – `RISK-06`）
-
-| 风险编号 | 原始风险及影响 | 修复提交 | 涉及文件 | 对应测试用例 / 审计文档 | 修复前复现 / 现状 | 修复后 / 当前验证结果 | 尚未完成的验证事项 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **RISK-01** | 移动端低端 GPU 阴影/毛玻璃开销及单 JS 包体（`1,046.47 kB`）首屏解析压力 | —（保留跟踪） | `dist/assets/index-Bsg9ZPHL.js`、`src/scene3d/DormScene3DEngine.ts`、`src/styles/global.css` | `ART_ASSET_AUDIT.md`（第六节） | 构建产物单 JS 包 `1,046.47 kB`（gzip `283.14 kB`），`1024²` 阴影 + 多层 `backdrop-filter` | 本轮保持 `DPR <= 2` 与 `0 rAF/s` 离页暂停，不改包拆分结构 | `BV-09`：中低端 Android / iOS 真机 FPS、发热与首屏实测 |
-| **RISK-02** | 多指与鼠标/触控混合并发输入竞态，或失焦后残留 hover 高亮 | `cedfb25` | `src/scene3d/input/scene3DInputController.ts`、`src/components/ApartmentIsoSvg.tsx` | `ADV-T04`、`M64-01` | 次指针并发与混合交接未分类，`blur` 后状态与 hover 未清理 | `ADV-T04` 验证 4 类多指针并发、鼠标→触控平滑交接及中断清 hover | `BV-04`：真实混合触控设备 / PC 浏览器实测 |
-| **RISK-03** | `mergeColoredGeometries` 或 3D Builder 构造中途抛错时，已创建但未挂载的 Geometry / Material / Texture / Light / InstancedMesh 发生泄漏或重复释放 | `cedfb25` | `src/scene3d/builders/geometryUtils.ts`、`apartmentBuilder.ts`、`devicesBuilder.ts`、`entitiesBuilder.ts`、`DormScene3DEngine.ts` | `ADV-R03`、`M62-03`、`M63-03` | `batch1_check.ts` 失败：循环中途抛错导致 `g2.dispose() === 0`（泄漏） | `ADV-R03` 与 `batch1_check.ts` 通过：4 处中途抛错场景下 100% 几何体/材质/纹理/光源/InstancedMesh 均严格释放恰好 `1` 次 | 无（纯 Three.js 资源所有权与异常回滚逻辑，自动化已全覆盖） |
-| **RISK-04** | `TICK_SIMULATION` 传入负数（如 `-30`）、`0` 或 `NaN`，以及 `CAR_UPDATE_CABIN_AC` 传入 `NaN`/越界温度会污染状态 | `1563537` | `src/core/store.tsx` | `ADV-T10`、`ST-05`、`ST-05B` | `batch3_check.ts` 失败：`-30` 使 `simMinutes` 倒退至 `540`；`NaN` 使 `simMinutes=NaN`、`cabinTargetTemp=NaN` | `ADV-T10` 与 `batch3_check.ts` 通过：`-30`/`-1`/`0`/`NaN`/`±Infinity` 全部拒收返回原引用；`targetTemp` 非有限值忽略、有限值钳制至 `[16, 30]` | 无（纯 Reducer 边界逻辑，自动化已全覆盖） |
-| **RISK-05** | 真实浏览器切后台/标签页节流下 Keep-alive 与 WebGL 上下文挂起恢复边界 | —（保留跟踪） | `src/scene3d/DormScene3DEngine.ts`、`src/core/renderModeContext.tsx` | 基线 `M62-06`、`M62-07` | 自动化 fake-timer 与 visibility 测试通过，缺真实浏览器长时切后台验证 | 基线 `M62-06`、`M62-07` 保持通过 | `BV-10`：真实浏览器 Keep-alive 后台停转与 `WEBGL_lose_context` 实测 |
-| **RISK-06** | React StrictMode 双调用与高频 2D↔3D 切换下的真实浏览器上下文/事件压力 | —（保留跟踪） | `src/components/Apartment3DViewport.tsx`、`src/core/renderModeContext.tsx` | 基线 `ST-11`、`S6-03`、`M62-07` | 自动化单测通过，缺 `npm run dev` 真实连续切换验证 | 基线 `ST-11`、`S6-03`、`M62-07` 保持通过 | `BV-10`：开发模式下连续 10 次快速 2D↔3D 切换实测 |
+| 项目 | 复现/缺口说明 | 源码依据与改动 | 新增/补强测试与断言结果 | 提交 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`QA-01`** | `ADV-R03` 仅测 3 个 Builder 抛错，未直接证明 Engine 前一 Rig 成功、后一 Rig 抛错的跨 Rig 回滚与 `activeWebGLContexts` 恢复 | `DormScene3DEngine.ts` 增加最小可选 `initOverrides` 钩子（生产代码未传、默认行为 0 变更）；保留 `ADV-R03` 聚焦 Builder/merge 并修正其标题范围 | **`QA-T01` PASS**：覆盖 Case 1（`apartmentRig` 成功 → `devicesRig` 抛错）与 Case 2（`apartmentRig`+`devicesRig` 成功 → `entitiesRig` 抛错），断言全部已建 Geometry/Material/Texture/Light/InstancedMesh 严格释放 `1` 次、`renderer.dispose()` `1` 次、canvas 移除、`getActiveWebGLContextCount()` 精确复原、二次 `dispose()` 幂等 | `90c95a4` |
+| **`QA-02`** | `ADV-T04` 仅测 3D `Scene3DInputController`，缺少 `ApartmentIsoSvg.tsx` 真实事件绑定与清理验证 | 核实 `ApartmentIsoSvg.tsx` 已对称注册/移除 `touchcancel`/`blur`/`visibilitychange`；将输入效果块原样抽离为 `attachIsoSvgInputListeners`（行为等价）供组件与测试共用 | **`QA-T02` PASS**：断言 `touchcancel`/`blur`/`visibilitychange` 真实注册，pinch/pan 中途触发 `touchcancel` / `visibilitychange(hidden)` / `blur` 清理全部会话，中断后 pinch & pan 正常恢复，`detach()` 卸载后三类事件目标监听器均归 `0` | `90c95a4` |
+| **`QA-03`** | `ADV-T09` 仅测谓词函数与 CSS，缺少 pointer capture 完整行为链验证 | 将 `FloatingSmartControlPanel.tsx` 拖拽逻辑原样抽离为 `createBottomSheetDragController`（行为等价）供组件与测试共用 | **`QA-T03` PASS**：完整验证 `pointerdown` → `setPointerCapture` → `pointermove` → `window.blur`（及 `!isHomeActive`、`resize > 760px`）→ `releasePointerCapture` → `onDragChange(null)` → 孤立 move 忽略 → 恢复焦点后重新拖拽并 `onDragCommit` → 卸载清理 0 残留监听 | `90c95a4` |
+| **`QA-04`** | **真实生产 Bug**：`entitiesBuilder.ts:367` `dist <= 0.04` 快速返回位于起点嵌入障碍检查之前，导致起点嵌入墙体/沙发/停泊车辆内且距目标 `<= 0.04` 时误报 `blocked: false` | 将 `baseObstacles`、座椅/床豁免规则以及起点（`strictStartObstacles`）和终点（`strictEndObstacles`）合法性校验整体前移至 `dist <= 0.04` 快速返回之前；**不放宽碰撞检查、不瞬移、本轮不扩展车库图节点** | **`QA-T04` PASS**：验证嵌墙/嵌沙发/嵌停泊车/目标嵌墙/站立于床上在 `dist<=0.04` 下严格返回 `{ waypoints: [], blocked: true }`；全部 5 房间锚点与床/椅位点原地或微移正常通过；5×5 核心通路在 `carAtHome=true/false` 下 100% 可达且逐段严格通过 `isSegmentClearOfObstacles` | `90c95a4` |
+| **`QA-05`** | `ADV-T03` 缺真实 pan；`ADV-T05` 缺 2D `renderedCam` 收敛；`ADV-T07` 缺 3D twist/two-finger-pan 与 2D 3→2 | 导出 `resolveIsoSvgCameraSync`（与组件共用）并补强 3 项测试 | **`ADV-T03`/`ADV-T05`/`ADV-T07` PASS**：覆盖 `applyManualPanToSession` + `profile_clamp` 保留微旋转；覆盖 2D `renderedCam` 跨断点钳制、全局重置、空闲漂移与动画 `t=1` 收敛；覆盖 3D 3→2 后真实 `pinch`/`twist`/`two_finger_pan` 及 2D SVG 3→2 无跳焦 | `1a850d2` |
+| **`QA-06`** | `ADV-T06` 注释写全模式但断言缺 `heat`/`fan`/`off` 与 `ac_bedroom` | 不改已通过的生产代码，补齐全部断言 | **`ADV-T06` PASS**：覆盖 `ac_living` + `ac_bedroom` 的 `eco` 跨温区联动（`cooling <-> heating`），以及 `cool`（`cooling`）、`heat`（`heating`）、`fan`（`idle`）、`off`（`idle`）在天气切换下状态稳定且保持 `devices` 引用不变（`AUD-011`） | `1a850d2` |
+| **`QA-07`** | `ADV-T11` 仅验证插座 hitbox X/Z 对齐，未验 Y 轴与碰撞体积 | 在 `ADV-T11` 补充 `THREE.Box3` 真实三维校验 | **`ADV-T11` PASS**：断言 `plugHitbox` Y 中心对齐（`1.08` vs `1.065`）、三维尺寸 `>= 1.0`（实测 `1.3×1.3×1.3`）、`plugHitboxBox.containsBox(plugBodyBox) === true`、且纵向覆盖桌面 `Y=0.975` 至插座顶面 | `1a850d2` |
 
 ---
 
-## 四、全量验证命令与生产产物核查
+## 四、已知缺陷（`ADV-01` – `ADV-11`）验证状态总表
 
-| 验证项 | 执行命令 | 退出码 | 结果详情 |
-| :--- | :--- | :--- | :--- |
-| TypeScript 检查 | `npm run typecheck` | `0` | `src/` 与 `tests/` 0 报错 |
-| 核心回归测试 | `npm run test:core` | `0` | **88 / 88 通过**（原有 76 项基线 + 12 项新增 `ADV-T01`–`ADV-T11`、`ADV-R03`） |
-| 生产构建 | `npm run build` | `0` | `tsc -b && vite build` 5.00s 完成 |
-| Batch 1 复现脚本 | `batch1_check.ts`（修复后） | `0` | 4/4 通过（修复前 4/4 失败，`EXIT_CODE=1`） |
-| Batch 2 复现脚本 | `batch2_check.ts`（修复后） | `0` | 6/6 通过（修复前 6/6 失败，`EXIT_CODE=1`） |
-| Batch 3 复现脚本 | `batch3_check.ts`（修复后） | `0` | 4/4 通过（修复前 4/4 失败，`EXIT_CODE=1`） |
-
-### 生产构建产物 `dist/` 核查
-- `dist/index.html`（`684 B`）：相对路径引用 `./favicon.svg`、`./assets/index-Bsg9ZPHL.js`、`./assets/index-BAXPXB-f.css`
-- `dist/favicon.svg`（`853 B`）：与 `public/favicon.svg` 完全一致
-- `dist/assets/index-BAXPXB-f.css`（`37.74 kB`，gzip `7.82 kB`）
-- `dist/assets/index-Bsg9ZPHL.js`（`1,046.47 kB`，gzip `283.14 kB`）
-- `.map` 文件数：`0`；外部 CDN / 图片 / 字体 / 远程 API URL 数：`0`（包内 `http://` / `https://` 仅 W3C XML/SVG 标准命名空间及 React 生产错误码文档链接 `https://react.dev/errors/`）
-- 原有能力基线全部无回归：GPU 单所有权释放（`M62-03`、`M63-03`、`ADV-R03`）、WebGL 上下文丢失恢复与初始化失败清理（`S6-03`、`M62-06`、`M62-07`）、`AUD-007` 人车可见性契约（`S6-05`、`M63-02`、`ADV-T02`）、`AUD-011` 1Hz 引用稳定（`PF-01`–`PF-03`、`ADV-T06`）。
+| 问题编号 | 严重程度 | 修复提交 | 对应自动化回归测试 | 自动化状态 | 真实浏览器 / 设备验证状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **ADV-01** | High | `cedfb25`、`90c95a4` | `ADV-T01`、`QA-T04`、`M63-01` | `VERIFIED (Automated)` | 见 `BV-01` |
+| **ADV-02** | High | `cedfb25` | `ADV-T02`、`M63-02`、`S6-05` | `VERIFIED (Automated)` | 见 `BV-02` |
+| **ADV-03** | High | `8e1ae68` | `ADV-T03`、`S6-02` | `VERIFIED (Automated)` | 见 `BV-03` |
+| **ADV-04** | High | `cedfb25`、`90c95a4` | `ADV-T04`、`QA-T02`、`M62-05`、`M64-01` | `VERIFIED (Automated)` | 见 `BV-04` |
+| **ADV-05** | Medium | `8e1ae68` | `ADV-T05`、`CM-01`–`CM-09` | `VERIFIED (Automated)` | 见 `BV-05` |
+| **ADV-06** | Medium | `8e1ae68` | `ADV-T06`、`PF-01`–`PF-03` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure State Logic)` |
+| **ADV-07** | Medium | `8e1ae68` | `ADV-T07`、`M64-01` | `VERIFIED (Automated)` | 见 `BV-06`（`PENDING_DEVICE_VERIFICATION`） |
+| **ADV-08** | Medium | `8e1ae68` | `ADV-T08`、`HE-02` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure State Logic)` |
+| **ADV-09** | Medium | `8e1ae68`、`90c95a4` | `ADV-T09`、`QA-T03` | `VERIFIED (Automated)` | 见 `BV-07` |
+| **ADV-10** | Low | `1563537` | `ADV-T10`、`HE-02`、`ST-05` | `VERIFIED (Automated)` | `NOT_REQUIRED (Pure Storage/Reducer)` |
+| **ADV-11** | Low | `1563537` | `ADV-T11`、`M62-04` | `VERIFIED (Automated)` | 见 `BV-08` |
 
 ---
 
-## 五、配套专项审查与交接指引
+## 五、尚未解决的问题、风险与后续改进清单
 
-1. **美术与视觉资产专项审查**：详见独立文档 `ART_ASSET_AUDIT.md`（覆盖全仓库 9 类资产逐文件盘点、来源与授权、引用路径、加载失败降级、2D/3D 差异 `ART-01`–`ART-03` 及移动端体积与性能评估；本轮未修改生产代码或美术资产）。
-2. **真实浏览器 / 设备待验证清单**：详见独立文档 `BROWSER_VERIFICATION_CHECKLIST.md`（`BV-01` – `BV-10`，明确环境要求、操作步骤、预期结果、失败记录口径与当前验证条件）。
-3. **下一步交接**：上述交付文档与完整 Git 历史提交移交独立评审（龙娘）复核；在此之前，Stage 6 保持**待独立审查**状态，不自行宣布最终验收通过。
+1. **物理移动设备 / PAD 真机待验证项（无物理设备接入，严格保留 `PENDING_DEVICE_VERIFICATION`）**：
+   - `BV-06`（物理 PAD/手机三指→两指电容屏手势）
+   - `BV-09` / `RISK-06` / `ART-06`（物理中低端手机 GPU：4 `PointLight` + `1024` 阴影 + `backdrop-filter` + 连续交互 FPS 与发热 + 切页资源释放）
+   - `BV-04` / `BV-07` / `BV-11` 中的物理移动设备手势、真机横竖屏旋转与安全区排版检查
+2. **保留风险项**：
+   - `RISK-01`：窄屏 PAD（`761–1024px`）降级横幅 `.scene3d-fallback-pill` 布局（Batch D 先做 DevTools 视口实测截图，物理 PAD 待真机复核）
+   - `RISK-05`：`TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史（待产品语义确认）
+   - `RISK-06` / `RISK-07` / `RISK-08`：见第一节映射表与 `BROWSER_VERIFICATION_CHECKLIST.md`
+3. **单独登记的后续改进事项（不混入本轮整改）**：
+   - **车库东南侧任意非锚点空地绕行停泊车辆**：按评审决定，本轮已确认 5 房间全部核心业务锚点（25 对）与床/椅位点 100% 可达，不扩大固定路径节点图；若后续交互允许人物停驻于停泊车辆东/南侧任意空地（如 `(10.6, 11.2)`、`(8.1, 12.4)`），可单独评估新增合规绕车外围通道节点。
+   - **`ART-01` / `ART-02` / `ART-03`**：2D 降级模式与 3D 在昼夜雨天、电视 3 频道渐变、插座锚点上的视觉表现差异。
+   - **`ART-06` 包体优化**：后续可对 `Apartment3DViewport` 采用动态 `import()` 拆分 Three.js chunk。

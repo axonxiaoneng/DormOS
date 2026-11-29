@@ -361,4 +361,11 @@
 | `RISK-03` | Builder 中途抛错与 Engine 分段初始化失败时的部分资源残留 | **第一批专项闭环**（含完整回滚与 `ADV-R03` 测试） |
 | `RISK-04` | `TICK_SIMULATION` / `CAR_UPDATE_CABIN_AC` 数值边界与非法输入防护 | **第三批随 `ADV-10` 闭环** |
 | `RISK-05` | `TripDemoCoordinator` 切后台未暂停 & `resetState` 未清空 `DormEventBus` 历史 | 保留待产品策略确认，不擅自改动既定事件历史语义 |
-| `RISK-06` | 移动端中低端 GPU 4 盏 `PointLight` + `1024` 阴影 + `backdrop-filter` 帧率压力 | 保留待小米浏览器真机性能实测 |
+| `RISK-06` | 移动端中低端 GPU 4 盏 `PointLight` + `1024` 阴影 + `backdrop-filter` 帧率压力（含单包体 `1,046–1,049 kB` 首屏解析开销） | 保留待物理中低端手机真机性能实测（对应 `BV-09`、`ART-06`） |
+| `RISK-07` | （Stage 6 审查阶段新增独立观测项，不覆盖原 `RISK-05`）真实浏览器 Keep-alive 切页、后台节流与 `WEBGL_lose_context` 挂起恢复边界 | 保留跟踪，纳入 `BV-10` 浏览器实测 |
+| `RISK-08` | （Stage 6 审查阶段新增独立观测项，不覆盖原 `RISK-06`）React StrictMode 双调用与高频 2D↔3D 切换浏览器上下文压力 | 保留跟踪，纳入 `BV-10` 浏览器实测 |
+
+### 风险编号一致性校正声明（DOC-01）
+
+- **原始唯一来源**：`RISK-01` – `RISK-06` 严格以原始对抗式审计报告（提交 `198c9b6` 独立排查记录）及本计划 v2.0（提交 `d3fd317`）定义为准，不得覆盖原问题描述或合并不同风险。
+- **历史文档漂移纠偏**：提交 `2fea6e8` 曾误将 `RISK-01` 写成移动端 GPU/包体（实属 `RISK-06`），并将 `RISK-05`/`RISK-06` 分别误写为 Keep-alive/后台挂起与 StrictMode/2D↔3D 切换。现已在 `ADV_REMEDIATION_REPORT.md`、`ART_ASSET_AUDIT.md`、`BROWSER_VERIFICATION_CHECKLIST.md` 全面恢复原编号，并将两项新增浏览器观测项独立编号为 `RISK-07` 与 `RISK-08`。

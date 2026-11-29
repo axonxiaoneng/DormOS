@@ -1,219 +1,114 @@
-# DormOS · 真实浏览器 / 设备待验证清单（Browser & Device Verification Checklist）
+# DormOS · 真实浏览器 / 设备验收清单（Browser & Device Verification Checklist v2.0）
 
-> **对应提交基线**：`1563537`（Batch 3 完成）  
-> **清单状态**：全部条目当前均为 **`PENDING_BROWSER_VERIFICATION`**（尚未在真实浏览器/真机执行，绝不提前标记为 PASS）  
-> **启动方式**：
-> - 本机桌面端预览：`npm run preview` → `http://127.0.0.1:4173`
-> - 局域网 PAD / 手机真机预览：`npm run preview:lan` → `http://<本机局域网IP>:4173`
-> - 开发模式（StrictMode 复核）：`npm run dev` → `http://127.0.0.1:5173`
+> **对应代码基线**：`1a850d2`（Batch A `90c95a4` + Batch B `1a850d2`）  
+> **风险编号口径**：严格采用 `DOC-01` 统一风险编号表（`RISK-01`–`RISK-08`），绝不覆盖原始审计定义。  
+> **三类验证环境严格区分（绝不混为一谈）**：
+> 1. **`PC 桌面浏览器实测`**：在本机真实 Chrome / Edge（WebGL2）运行 `npm run preview` / `npm run dev` 的实机验证；
+> 2. **`DevTools 视口模拟验证`**：在 PC 浏览器中调整视口宽度至 `761–1024px` 或 `<=760px` 检查响应式布局与断点逻辑，**仅作布局/断点辅助验证，不能替代物理真机**；
+> 3. **`物理手机 / PAD 真机验证`**：需真实 Android / iOS 手机与物理平板接入（`npm run preview:lan`）。本环境无物理移动硬件，相关项目统一标记为 **`PENDING_DEVICE_VERIFICATION`**，绝不用桌面机性能或模拟替代。
 
 ---
 
 ## 一、验证条件总览
 
-| 环境类别 | 当前是否具备验证条件 | 说明 |
+| 环境类别 | 当前是否具备验证条件 | 可验证范围与边界 |
 | :--- | :--- | :--- |
-| **PC 桌面浏览器（Chrome / Edge，WebGL2）** | **具备（本机可立即执行）** | 通过 `npm run preview` 即可验证 3D 渲染、鼠标微旋转、滚轮缩放、Alt+Tab 失焦、2D 降级与 DevTools 断点缩放 |
-| **DevTools 响应式 / 触控模拟** | **具备（仅作初步验证，不能替代真机）** | 可验证断点切换（`<=760px` ↔ `>760px`）与基础单指交互，但无法完整复现物理三指/多指手势与移动端真实 GPU 负载 |
-| **物理 PAD（iPadOS Safari / Android 平板，761px–1120px）** | **需外部真机设备接入** | 需通过 `npm run preview:lan` 在真实电容屏上验证三指→两指重锚定、双指扭转微旋转与系统手势 `touchcancel` |
-| **物理手机（iOS Safari / Android Chrome，<= 760px）** | **需外部真机设备接入** | 需在真机上验证 Bottom Sheet 实指拖拽打断、WebGL + 毛玻璃真机帧率与安全区排版 |
+| **PC 桌面浏览器（Chrome / Edge，WebGL2）** | **具备（Batch D 将立即执行）** | WebGL 渲染、3D 寻路/车辆动画、鼠标微旋转与滚轮缩放、失焦恢复、2D/3D 切换与重置同步、`WEBGL_lose_context` 丢失/恢复/降级、StrictMode 切换、桌面端美术渲染多视角截图 |
+| **DevTools 响应式 / 视口模拟** | **具备（仅作布局与断点验证）** | 窄屏 PAD `761–1024px` 布局与降级横幅检查（`RISK-01`）、`<=760px` ↔ `>760px` Bottom Sheet 断点清理验证；**不可代替真机手势与移动 GPU 帧率** |
+| **物理 PAD（iPadOS Safari / Android 平板）** | **无物理设备接入 → `PENDING_DEVICE_VERIFICATION`** | 真实电容屏三指→两指重锚定（`BV-06`）、双指扭转微旋转、系统手势 `touchcancel` |
+| **物理中低端手机（Android Chrome / iOS Safari）** | **无物理设备接入 → `PENDING_DEVICE_VERIFICATION`** | 真实移动端 GPU 负载（4 盏 `PointLight` + `1024` 阴影 + `backdrop-filter` + 连续交互 FPS 与发热 + 切页资源释放，`BV-09`/`RISK-06`）、真实横竖屏旋转与安全区排版 |
 
 ---
 
-## 二、逐项待验证清单
+## 二、逐项验收清单（`BV-01` – `BV-11`）
 
 ### BV-01 · 3D 人物门洞寻路防穿模与高频悬停/设备变更隔离
-- **关联缺陷 / 风险**：`ADV-01`（High）
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：PC Chrome / Edge（WebGL 开启，宽度 > 1120px）；建议同时在 Mobile 视口复测一次
-- **当前是否具备验证条件**：具备（本机 `npm run preview`）
-- **具体操作步骤**：
-  1. 在 Home 页确认 3D 场景正常渲染，人物位于客厅。
-  2. 点击控制面板将人物移动至卧室；人物刚刚起步行走约 0.5 秒时，快速用鼠标反复滑过多个房间地板与设备（触发高频 hover），同时点击开关客厅灯或窗帘。
-  3. 人物未走到卧室前，中途立即点击将人物改派前往书房或专属车位。
-  4. 重复测试多组跨房间移动（卧室↔车位、书房↔玄关、玄关↔客厅）。
-- **预期结果**：
-  1. 高频 hover 与开关设备期间，人物严格沿门洞航点平滑行走，**不出现**直线穿墙、穿沙发/茶几或突然瞬移。
-  2. 半途改目标时，人物从当前位置平滑折返并绕开家具/墙体走门洞，速度连续、无跳变。
-- **失败时需记录的现象**：
-  - 发生穿模的起止房间、当时触发的并发操作（hover/设备点击/改目标）、穿过的具体墙体或家具名称、屏幕录屏或截图、以及 `canvas.dataset.entityState` 读数。
-
----
+- **关联项**：`ADV-01`（High）、`QA-04`
+- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`；Mobile 真机 `PENDING_DEVICE_VERIFICATION`
+- **操作步骤**：Home 页 3D 视图派人物去卧室 → 行走中高频鼠标滑过房间/设备并开关客厅灯 → 半途改派书房/车位。
+- **预期结果**：严格沿门洞平滑行走，不穿墙/沙发/茶几、不瞬移；改目标位置连续衔接。
 
 ### BV-02 · DormEV 驶离完整动画与中途状态变更连续性
-- **关联缺陷 / 风险**：`ADV-02`（High）
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：PC Chrome / Edge（WebGL 开启）
-- **当前是否具备验证条件**：具备（本机 `npm run preview`）
-- **具体操作步骤**：
-  1. 在 Home 页进入 3D 视图，确认 DormEV 停泊在专属车位。
-  2. 触发“驾车外出”（或先上车再触发离家），在车辆刚启动驶离的 0.5 秒内快速悬停车库/设备或切换室内灯光。
-  3. 观察车辆驶离完成后，再点击空车位区域测试是否可误点到隐藏车辆。
-  4. 在车辆驶离中途点击返程接近（或通过车控流程触发接近→入库），观察位置是否衔接。
-- **预期结果**：
-  1. 驶离触发后，车辆连续平滑倒出/驶离出视野后再隐藏，**不会**因 hover 或设备更新在第一帧突然瞬移消失。
-  2. 车辆离家隐藏后，车位处显示虚线框，点击该区域选中车库房间而非隐藏车辆（遵守 `AUD-007` 契约）。
-  3. 返程入库动画平滑对接停泊位，充电/锁车/座舱空调视觉同步准确。
-- **失败时需记录的现象**：
-  - 触发动作序列、车辆是否在首帧直接消失或位置瞬跳、控制台报错、以及 `canvas.dataset.entityState` 中 `carPhase` 与 `carVisible` 快照。
-
----
+- **关联项**：`ADV-02`（High）
+- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`
+- **操作步骤**：触发驾车外出 → 驶离 0.5s 内高频 hover / 切室内灯 → 隐藏后点击空车位 → 触发返程入库。
+- **预期结果**：连续驶离后隐藏（不首帧瞬隐），隐藏后点击空车位只选中车库（`AUD-007`），返程入库平滑对接。
 
 ### BV-03 · FollowHuman 模式下缩放保留微旋转视角
-- **关联缺陷 / 风险**：`ADV-03`（High）
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：PC Chrome / Edge（鼠标 + 滚轮，宽度 > 1120px）；PAD 真机（`761px–1120px`）
-- **当前是否具备验证条件**：PC 端具备；PAD 端需真机接入
-- **具体操作步骤**：
-  1. 确认顶部/底部镜头 HUD 处于“跟随 · 人物”（`FollowHuman`）模式。
-  2. 在 3D 画布上按住鼠标右键拖动，将镜头微旋转偏转约 15°–20°（俯仰角微调）。
-  3. 分别执行：(a) 鼠标滚轮放大/缩小；(b) 拖动 HUD 线性缩放滑块；(c) 点击 HUD `+` / `−` 缩放按钮。
-  4. 最后点击 HUD “总览”按钮，或空白处双击。
-- **预期结果**：
-  1. 步骤 3 的所有缩放操作仅改变缩放倍率，**保持**步骤 2 设置的微旋转偏航/俯仰角度不回中。
-  2. 步骤 4 点击“总览”或双击空白处时，微旋转角度平滑回中至默认等距角。
-- **失败时需记录的现象**：
-  - 触发回中的具体缩放入口（滚轮/滑块/按钮）、回中前的偏转角、操作时 HUD 显示的镜头模式文字。
-
----
+- **关联项**：`ADV-03`（High）、`QA-05`
+- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`；PAD 真机 `PENDING_DEVICE_VERIFICATION`
+- **操作步骤**：`FollowHuman` 模式下右键微旋转约 15°–20° → 滚轮 / HUD 滑块 / `+`/`−` 缩放 → 点击“总览”或双击空白处。
+- **预期结果**：缩放期间保持微旋转角不回中；点击“总览”平滑回中。
 
 ### BV-04 · 拖拽 / 触控中途失焦、切标签与系统打断恢复
-- **关联缺陷 / 风险**：`ADV-04`（High）、`RISK-02`（并发输入竞态）
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：PC Chrome / Edge（3D 模式与 2D 降级模式各测一次）；PAD / Mobile 真机（系统下拉通知栏或切后台触发 `touchcancel` / `visibilitychange`）
-- **当前是否具备验证条件**：PC 端具备；真机 `touchcancel` 需外部移动设备接入
-- **具体操作步骤**：
-  1. **PC 3D & 2D**：放大场景后按住鼠标左键拖拽平移（或右键微旋转）不要松手，立即按 `Alt+Tab` 切换窗口或 `Ctrl+Tab` 切换浏览器标签页。
-  2. 切回 DormOS 页面，松开按键后尝试：(a) 单击设备/房间；(b) 左键拖动；(c) 滚轮缩放；(d) 触发人物移动确认镜头跟随未被锁死。
-  3. **Mobile / PAD 真机**：在 3D / 2D 画布上双指缩放或单指拖动过程中，从屏幕边缘触发系统切后台/控制中心/下拉通知栏。
-  4. 返回页面后立刻尝试单指点击设备与双指缩放。
-- **预期结果**：
-  1. 切回页面后指针样式恢复 `default`（不卡 `grabbing`），鼠标与触控均立即可用。
-  2. 镜头未被 `manualInteracting=true` 永久锁定，人物换房间时 `FollowHuman` 正常自动跟随。
-- **失败时需记录的现象**：
-  - 渲染模式（3D/2D）、设备与浏览器版本、触发打断的系统快捷键/手势、返回后失效的具体交互类型及 DevTools 控制台日志。
-
----
+- **关联项**：`ADV-04`（High）、`RISK-02`、`QA-02`
+- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`；Mobile/PAD 真机 `touchcancel` `PENDING_DEVICE_VERIFICATION`
+- **操作步骤**：3D 与 2D 模式各测一次：放大后按住左键拖拽 / 右键旋转中途触发 `blur` 或切标签 → 返回后单击设备、拖动、滚轮缩放与人物跟随。
+- **预期结果**：光标恢复 `default`，无锁死，所有交互与 `FollowHuman` 立即可用。
 
 ### BV-05 · 2D SVG 降级模式跨页缩放钳制与全局重置视图同步
-- **关联缺陷 / 风险**：`ADV-05`（Medium）
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：PC Chrome / Edge（配合 DevTools 切换视口宽度，手动切换渲染模式为 2D 视图）
-- **当前是否具备验证条件**：具备（本机 `npm run preview`）
-- **具体操作步骤**：
-  1. 在设置/顶部栏将渲染模式手动切换至 2D SVG 视图。
-  2. 将窗口调至移动端宽度（如 `390×844`），在 2D 场景中双指/滚轮放大至接近 `2.40×` 并拖动到边缘。
-  3. 切换导航页至“控制中心”或“环境”页，在非 Home 页状态下将窗口拉宽至 PC 宽度（如 `1440×900`，最大缩放上限 `2.20×`）。
-  4. 切回 Home 页，核对 2D SVG 画面缩放倍率与 HUD 读数是否一致。
-  5. 在 Home 页手动拖偏画面后，触发全局“重置状态”，观察 2D SVG 是否立刻回到初始跟随视角。
-- **预期结果**：
-  1. 切回 Home 页后，2D SVG `viewBox` 立即与 `CameraContext`（`<= 2.20×`）一致，无画面与 HUD 脱节。
-  2. 全局重置后（哪怕连续重置多次），2D SVG 画面立即回到初始视角，不滞留在重置前的旧 `viewBox`。
-- **失败时需记录的现象**：
-  - HUD 显示的缩放值与 `<svg viewBox="...">` 实际属性对比截图、触发重置前后的 `transitionId`（如可见）与操作步骤。
-
----
+- **关联项**：`ADV-05`（Medium）、`QA-05`
+- **当前状态**：PC / DevTools 视口实测 `PENDING_BROWSER_VERIFICATION`
+- **操作步骤**：切至 2D 视图 → 窄视口放大至接近 `2.40×` → 切至其他页面后拉宽至 PC 宽度 → 返回 Home 核对 `viewBox` 与 HUD → 手动拖偏后多次点击全局重置。
+- **预期结果**：回 Home 后 2D `viewBox` 立即与 `<= 2.20×` 对齐；多次全局重置均立即回到初始视角。
 
 ### BV-06 · PAD / 移动端三指变两指手势平滑重锚定
-- **关联缺陷 / 风险**：`ADV-07`（Medium）
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：物理 PAD（iPadOS Safari / Android 平板）与物理手机，在 3D 模式与 2D 降级模式下各测一次
-- **当前是否具备验证条件**：需外部物理触控设备接入（`npm run preview:lan`）
-- **具体操作步骤**：
-  1. 在 3D 画布（及 2D 降级画布）上同时放下三根手指（间距明显不等，例如指 1–指 2 较近、指 1–指 3 较远）。
-  2. 抬起中间手指，保持其余两根手指贴在屏幕上。
-  3. 缓慢微动剩余两指，随后再正常捏合/张开缩放或（PAD 上）双指扭转。
-- **预期结果**：
-  1. 抬起第三指瞬间及随后微动时，画面**不出现**突变跳焦、猛然弹到最大/最小缩放或瞬间大幅旋转/平移。
-  2. 后续对剩余两指的捏合/扭转/平移响应线性连续。
-- **失败时需记录的现象**：
-  - 设备型号与浏览器、3D 还是 2D 模式、突变方向（瞬放大/瞬缩小/瞬旋转）及屏幕录屏。
+- **关联项**：`ADV-07`（Medium）、`QA-05`
+- **当前状态**：物理 PAD / 手机真机 **`PENDING_DEVICE_VERIFICATION`**（自动化已覆盖 `ADV-T07`，物理多指电容屏无法用桌面机替代）
+- **操作步骤**：在物理 PAD / 手机 3D 与 2D 视图同时放下三指（间距不等）→ 抬起中间指 → 微动两指后执行捏合/扭转/平移。
+- **预期结果**：抬起瞬间与微动无跳焦/跳旋，后续手势线性连续。
 
----
-
-### BV-07 · Mobile Bottom Sheet 拖拽中途切页 / 旋转屏幕 / 失焦清理
-- **关联缺陷 / 风险**：`ADV-09`（Medium）
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：物理手机（`<= 760px` 竖屏，支持旋转至横屏 `> 760px`）以及 PC Chrome DevTools 响应式模拟
-- **当前是否具备验证条件**：DevTools 断点切换具备；真机旋转与系统切后台需物理手机接入
-- **具体操作步骤**：
-  1. 在 `<= 760px` 视口下，按住底部控制抽屉顶部抓手（`.fcp-sheet-grabber`）向上拖拽一半，**不要松手**。
-  2. 分别制造以下异常打断：
-     - (a) 拖拽中直接旋转手机至横屏（宽度 > `760px`）或在 DevTools 中直接切换宽度至 `1024px`；
-     - (b) 拖拽中用另一只手点击底部导航切换至其他页面，再切回 Home 页；
-     - (c) 拖拽中切后台/锁屏再返回。
-  3. 检查 `.home-workspace` DOM 类名并尝试点击/缩放主场景画布。
-- **预期结果**：
-  1. `.home-workspace` 不再残留 `is-sheet-dragging` 类名。
-  2. 主场景画布（3D / 2D）立即可点击房间/设备并可正常缩放，不被 `pointer-events: none` 锁死。
-  3. 正常拖动并松手时，抽屉展开/收起惯性吸附仍与此前完全一致。
-- **失败时需记录的现象**：
-  - 触发打断的路径（a/b/c）、`.home-workspace` 当前 `className`、`.home-hero-canvas` 的计算样式 `pointer-events` 值与设备信息。
-
----
+### BV-07 · Mobile Bottom Sheet 拖拽中途切页 / 跨断点 / 失焦清理
+- **关联项**：`ADV-09`（Medium）、`QA-03`
+- **当前状态**：DevTools 视口模拟 `PENDING_BROWSER_VERIFICATION`；物理手机旋转/切后台 `PENDING_DEVICE_VERIFICATION`
+- **操作步骤**：`<= 760px` 视口拖动抓手 `.fcp-sheet-grabber` 中途切页 / 拓宽至 `> 760px` / 失焦 → 检查 `.home-workspace` 类名与画布可点击性。
+- **预期结果**：无残留 `is-sheet-dragging`，画布立即可交互，恢复焦点后可重新正常拖动。
 
 ### BV-08 · 书房智能插座 3D 视觉贴合与镜头过渡帧零反向过冲
-- **关联缺陷 / 风险**：`ADV-11`（Low）
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：PC Chrome / Edge（WebGL 开启）
-- **当前是否具备验证条件**：具备（本机 `npm run preview`）
-- **具体操作步骤**：
-  1. 在 3D 场景中聚焦“书房”并将镜头放大，右键微旋转从正面、侧面、俯视多个角度观察书房书桌上的智能插座（`device_plug_study`）。
-  2. 点击插座实体验证拾取命中及开关状态（开启绿光 / 关闭熄灭）与桌面显示器联动。
-  3. 快速切换“总览 / 聚焦房间 / 跟随人物”多次（3D 与 2D 模式各测），观察动画首帧是否存在反向抖动。
-- **预期结果**：
-  1. 智能插座稳妥贴合在玻璃书桌右侧台面上，无悬空、无穿出书桌边界、无遮挡显示器，点击命中准确。
-  2. 2D/3D 镜头过渡首帧平滑前向推进，无反向回弹抖动。
-- **失败时需记录的现象**：
-  - 异常视角的截图、是否出现穿模/悬空/点不中、以及镜头抖动发生的浏览器版本与刷新率（60Hz/120Hz/144Hz）。
+- **关联项**：`ADV-11`（Low）、`QA-07`
+- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`
+- **操作步骤**：3D 聚焦书房并放大微旋转，多角度观察 `plug_study` 贴合度与点击拾取联动显示器；连续切换总览/房间/跟随观察过渡首帧。
+- **预期结果**：插座稳贴玻璃桌面不悬空、点击命中准确、镜头过渡平滑无反向抖动。
+
+### BV-09 · 移动端中低端 GPU 帧率、4 PointLights / 1024 阴影 / backdrop-filter 与资源释放
+- **关联项**：**`RISK-06`**（原报告误标 `RISK-01`，现已按 `DOC-01` 纠偏）、`ART-06`
+- **当前状态**：物理中低端手机真机 **`PENDING_DEVICE_VERIFICATION`**（**严禁用桌面开发机性能代替**）
+- **重点核查项**：
+  1. 4 盏实时 `PointLight` + `1024×1024 PCFShadowMap` + `backdrop-filter` 叠加时的真实 FPS 与发热；
+  2. 连续 60 秒雨天 + 全灯 + 人物移动 + 车辆充电 + Bottom Sheet 交互流畅度；
+  3. 切换页面与返回后 GPU 内存/资源是否正常释放；
+  4. `1,048.76 kB` 单包首屏解析耗时与安全区排版。
+
+### BV-10 · 真实浏览器 WebGL Context Lost / Restored / 自动降级、初始化失败降级、Keep-alive 与 StrictMode 压测
+- **关联项**：**`RISK-07`**（Keep-alive / 后台挂起，原误标 `RISK-05`）、**`RISK-08`**（StrictMode / 2D↔3D 切换，原误标 `RISK-06`）
+- **当前状态**：PC 实测 `PENDING_BROWSER_VERIFICATION`
+- **操作步骤**：
+  1. `WEBGL_lose_context` 触发 `loseContext()` → (a) 1s 内 `restoreContext()` 恢复 3D；(b) 超时 >2s 自动降级至 2D SVG 并显示降级横幅，点击“恢复 3D”重新挂载；
+  2. 模拟/验证场景初始化失败后的 2D 自动降级表现；
+  3. 切至非 Home 页（Keep-alive）及后台标签页确认 3D 渲染循环停转（`0 rAF/s`）与切回同步；
+  4. `npm run dev`（StrictMode）连续快速 2D↔3D 切换 10 次核查 0 异常、0 上下文泄漏警告。
+
+### BV-11 · 窄屏 PAD（`761px–1024px`）降级横幅布局与美术资产 Layer 4 多视角渲染视觉核验
+- **关联项**：**`RISK-01`**（原始审计定义：窄屏 PAD `761–1024px` `.scene3d-fallback-pill` 与品牌栏/右侧控制面板防遮挡）、`ART-AUDIT`（Layer 4 `VQ-01`–`VQ-06`）
+- **当前状态**：PC / DevTools 视口模拟 `PENDING_BROWSER_VERIFICATION`；物理 PAD 真机 `PENDING_DEVICE_VERIFICATION`
+- **操作步骤**：
+  1. 将浏览器视口调至 `768×1024` 与 `900×700`（落在 `761–1024px` 区间），触发 2D 自动降级显示 `.scene3d-fallback-pill`，实测并截图检查是否与左侧品牌栏或右侧控制面板重叠；
+  2. 在桌面端 `1440×900` 采集 3D 总览、微旋转特写、书房插座特写、雨天+夜间全灯+电视切换状态、2D SVG 降级视图及车辆页完整渲染截图，逐项完成 `ART_ASSET_AUDIT.md` 第四层视觉质量检查。
 
 ---
 
-### BV-09 · 移动端真实 GPU 帧率、首屏包体解析与毛玻璃叠加性能
-- **关联缺陷 / 风险**：`RISK-01`（移动端性能与单包体 `1,046 kB`）、`ART-06`
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：物理中低端 Android 手机（Chrome）与 iOS 手机（Safari），通过 `npm run preview:lan` 访问
-- **当前是否具备验证条件**：需外部物理手机接入
-- **具体操作步骤**：
-  1. 冷启动打开 DormOS，记录首屏可交互耗时与 3D 首帧渲染耗时。
-  2. 开启雨天天气 + 全部室内灯 + 人物移动 + 车辆充电动画，连续操作缩放与 Bottom Sheet 展开/收起 60 秒。
-  3. 检查帧率流畅度、发热、字体排版截断及刘海/底部安全区避让。
-- **预期结果**：
-  1. 无白屏、无 OOM 崩溃、无 WebGL 上下文崩溃；如触发自动降级至 2D SVG，降级胶囊清晰可读。
-  2. UI 文案、控制卡片与 HUD 在安全区内无遮挡或严重裁切。
-- **失败时需记录的现象**：
-  - 手机型号、系统与浏览器版本、实测 FPS 区间、首屏耗时、是否触发自动降级及具体 `fallbackReason`、安全区截断截图。
+## 三、验收签核总表（Batch D 执行前基线状态）
 
----
-
-### BV-10 · 真实浏览器 Keep-alive 切页、后台挂起、WebGL 上下文丢失恢复与 StrictMode 压测
-- **关联缺陷 / 风险**：`RISK-05`（Keep-alive / 切后台挂起）、`RISK-06`（StrictMode 与快速 2D↔3D 切换）
-- **当前状态**：`PENDING_BROWSER_VERIFICATION`
-- **验证环境与设备要求**：PC Chrome（开发模式 `npm run dev` 测 StrictMode；生产预览 `npm run preview` 测 Keep-alive 与 `WEBGL_lose_context`）
-- **当前是否具备验证条件**：具备（本机可立即执行）
-- **具体操作步骤**：
-  1. **StrictMode 与快速 2D↔3D 切换**：在 `npm run dev` 下连续快速点击 2D/3D 切换 10 次，同时观察 DevTools Console 是否有未捕获异常、WebGL context 数量警告或事件重复响应。
-  2. **Keep-alive 切后台**：在 Home 页 3D 视图开启时钟后，切至“自动化”页或切至其他浏览器标签页 30 秒，再切回 Home 页；观察 Performance 面板确认离页/后台期间 3D 渲染循环停转（`0 rAF/s`），切回后状态瞬间同步。
-  3. **真实 WebGL Context Lost / Restored**：在 DevTools Console 通过 `WEBGL_lose_context` 扩展触发 `loseContext()`，分别验证：(a) 1 秒内 `restoreContext()` 成功恢复 3D；(b) 超时 >2 秒自动降级 2D 后点击“恢复 3D”重新挂载且无资源报错。
-- **预期结果**：
-  1. 全过程 0 个未捕获异常、0 个 `Too many active WebGL contexts` 警告、显存不随切换持续增长。
-  2. 离页/切后台停转 rAF，恢复后场景状态、人物位置、镜头位置与业务状态完全一致。
-- **失败时需记录的现象**：
-  - 控制台完整报错栈、Chrome Task Manager / Memory 面板 GPU 内存变化曲线、触发失败的操作次序与恢复胶囊文字。
-
----
-
-## 三、执行签核记录模板（待评审/测试执行后填写）
-
-| 编号 | 关联项 | 执行环境 / 设备 | 执行人 | 执行时间 | 结果（`PASS` / `FAIL` / `BLOCKED`） | 证据附件 / 备注 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| BV-01 | ADV-01 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
-| BV-02 | ADV-02 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
-| BV-03 | ADV-03 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
-| BV-04 | ADV-04, RISK-02 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
-| BV-05 | ADV-05 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
-| BV-06 | ADV-07 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
-| BV-07 | ADV-09 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
-| BV-08 | ADV-11 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
-| BV-09 | RISK-01, ART-06 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
-| BV-10 | RISK-05, RISK-06 | — | — | — | `PENDING_BROWSER_VERIFICATION` | — |
+| 编号 | 关联项 | PC 桌面实测状态 | DevTools 视口模拟状态 | 物理手机 / PAD 真机状态 | 证据 / 备注 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **BV-01** | `ADV-01`, `QA-04` | `PENDING_BROWSER_VERIFICATION` | — | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 实测 |
+| **BV-02** | `ADV-02` | `PENDING_BROWSER_VERIFICATION` | — | `NOT_REQUIRED` | 待 Batch D 执行 PC 实测 |
+| **BV-03** | `ADV-03`, `QA-05` | `PENDING_BROWSER_VERIFICATION` | — | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 实测 |
+| **BV-04** | `ADV-04`, `RISK-02`, `QA-02` | `PENDING_BROWSER_VERIFICATION` | — | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 实测 |
+| **BV-05** | `ADV-05`, `QA-05` | `PENDING_BROWSER_VERIFICATION` | `PENDING_BROWSER_VERIFICATION` | `NOT_REQUIRED` | 待 Batch D 执行 PC/视口实测 |
+| **BV-06** | `ADV-07`, `QA-05` | `NOT_APPLICABLE` | `NOT_APPLICABLE` | `PENDING_DEVICE_VERIFICATION` | 需物理多指电容屏 |
+| **BV-07** | `ADV-09`, `QA-03` | `NOT_APPLICABLE` | `PENDING_BROWSER_VERIFICATION` | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 DevTools 视口实测 |
+| **BV-08** | `ADV-11`, `QA-07` | `PENDING_BROWSER_VERIFICATION` | — | `NOT_REQUIRED` | 待 Batch D 执行 PC 实测 |
+| **BV-09** | `RISK-06`, `ART-06` | `NOT_SUBSTITUTABLE` | `NOT_SUBSTITUTABLE` | `PENDING_DEVICE_VERIFICATION` | 严禁用桌面机替代移动 GPU |
+| **BV-10** | `RISK-07`, `RISK-08` | `PENDING_BROWSER_VERIFICATION` | — | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 实测 |
+| **BV-11** | `RISK-01`, `VQ-01`–`VQ-06` | `PENDING_BROWSER_VERIFICATION` | `PENDING_BROWSER_VERIFICATION` | `PENDING_DEVICE_VERIFICATION` | 待 Batch D 执行 PC 渲染与窄屏 PAD 布局截图 |
