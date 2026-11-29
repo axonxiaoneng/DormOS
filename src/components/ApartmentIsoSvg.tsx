@@ -276,14 +276,38 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
 
   // Smoothly animate programmatic camera transitions (FollowHuman, FocusRoom, Overview)
   useEffect(() => {
+    const target = toRenderedCamera(cameraState.viewBox, cameraState.zoom);
     if (cameraState.transitionId === lastTransitionIdRef.current) {
+      // ADV-05 safety net: if cameraState viewBox/zoom drifted while idle (no active animation or manual input),
+      // immediately realign renderedCam so 2D SVG never stays out of sync with CameraContext.
+      const isIdle =
+        activeAnimTransitionIdRef.current === null &&
+        animRafRef.current === null &&
+        animDelayRef.current === null &&
+        !touchActiveRef.current &&
+        !pinchSessionRef.current &&
+        !panSessionRef.current &&
+        !mousePanRef.current &&
+        !gestureAnchorRef.current;
+      if (isIdle) {
+        const cur = renderedCamRef.current;
+        const drifted =
+          Math.abs(cur.x - target.x) > 0.25 ||
+          Math.abs(cur.y - target.y) > 0.25 ||
+          Math.abs(cur.w - target.w) > 0.25 ||
+          Math.abs(cur.h - target.h) > 0.25 ||
+          Math.abs(cur.zoom - target.zoom) > 0.005;
+        if (drifted) {
+          renderedCamRef.current = target;
+          setRenderedCam(target);
+        }
+      }
       return;
     }
     const targetTransitionId = cameraState.transitionId;
     lastTransitionIdRef.current = targetTransitionId;
     cancelCameraAnimation();
 
-    const target = toRenderedCamera(cameraState.viewBox, cameraState.zoom);
     const start = renderedCamRef.current;
 
     const alreadyAtTarget =
@@ -555,6 +579,15 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
       const { min } = zoomBoundsRef.current;
       if (e.type === 'touchcancel' && e.touches.length === 0) {
         resetAllInputSessions();
+        return;
+      }
+      if (e.touches.length >= 2) {
+        // ADV-07: Re-anchor pinch session to remaining two fingers when dropping from 3+ touches
+        if (zoomEnabledRef.current) {
+          startPinchFromTouches(e.touches[0], e.touches[1]);
+        } else {
+          pinchSessionRef.current = null;
+        }
         return;
       }
       if (e.touches.length < 2) {

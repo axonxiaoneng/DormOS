@@ -90,6 +90,33 @@ export function deriveAcRunningState(
   return ac.targetTemp <= outdoorTemp ? 'cooling' : 'heating';
 }
 
+/**
+ * ADV-06: Re-evaluates runningState for all AC devices when outdoorTemp changes (e.g. SET_WEATHER).
+ * Preserves the exact `devices` object reference when no AC runningState changes (AUD-011 safe).
+ */
+export function reconcileAcRunningStates(
+  devices: Record<string, SmartDevice>,
+  outdoorTemp: number,
+): Record<string, SmartDevice> {
+  let nextDevices: Record<string, SmartDevice> | null = null;
+  for (const [id, device] of Object.entries(devices)) {
+    if (device.kind !== 'ac') {
+      continue;
+    }
+    const expectedRunningState = deriveAcRunningState(device, outdoorTemp);
+    if (expectedRunningState !== device.runningState) {
+      if (!nextDevices) {
+        nextDevices = { ...devices };
+      }
+      nextDevices[id] = {
+        ...device,
+        runningState: expectedRunningState,
+      };
+    }
+  }
+  return nextDevices ?? devices;
+}
+
 export function applyDevicePatch(
   target: SmartDevice,
   patch: DeviceUpdatePatch,

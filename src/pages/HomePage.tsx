@@ -87,6 +87,13 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
   const camera = useCamera();
   const isDragging = Boolean(dragMetrics?.active);
   const isMobileViewport = camera.profile.deviceProfile === 'mobile';
+
+  // ADV-09: Clear transient mobile Bottom Sheet drag metrics immediately on page switch or breakpoint widening
+  useEffect(() => {
+    if (!isHomeActive || !isMobileViewport) {
+      setDragMetrics(null);
+    }
+  }, [isHomeActive, isMobileViewport]);
   // Mobile preserves strict Bottom Sheet zoom gate (!panelExpanded && !isDragging);
   // PC / PAD use layered floating overlays so scene zoom/pan works independently of panel state.
   // Forced overview (away / driving / sleeping) locks manual zoom to preserve full overview rule.
@@ -362,6 +369,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
         <FloatingSmartControlPanel
           expanded={panelExpanded}
           isDragging={isDragging}
+          isHomeActive={isHomeActive}
           workspaceRef={workspaceRef}
           onToggleExpanded={handleToggle}
           onForceExpand={handleForceExpand}

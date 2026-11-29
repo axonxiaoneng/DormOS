@@ -30,6 +30,7 @@ import {
   applyDevicePatch,
   applySceneToDevices,
   RANGE_KM_PER_PERCENT,
+  reconcileAcRunningStates,
   SCENE_PATCHES,
   syncEnvironmentSensors,
   type DeviceUpdatePatch,
@@ -351,6 +352,35 @@ function ensureCarParkedAtHome(state: DormOSState): DormOSState {
  * - Human.LeftHome: parks car cleanly at home (locked, cabinAcOn=false) if car was away/approaching
  * - Car.ApproachingHome: avoids repeated -3% battery drain if already approaching
  */
+/**
+ * ADV-08: Edge-triggered physical car lock & cabin AC shutdown when the human exits
+ * a parked car at home via non-CAR_EXIT paths (room move, indoor activity, autonomous schedule,
+ * or indoor simulation triggers). Does NOT run on steady-state remote unlock / cabin AC preconditioning.
+ */
+function settleParkedCarIfExited(
+  prevHuman: HumanState,
+  prevCar: CarState,
+  nextState: DormOSState,
+): DormOSState {
+  if (
+    prevHuman.inCar &&
+    prevCar.location === 'home' &&
+    !nextState.human.inCar &&
+    nextState.car.location === 'home' &&
+    (!nextState.car.locked || nextState.car.cabinAcOn)
+  ) {
+    return {
+      ...nextState,
+      car: {
+        ...nextState.car,
+        locked: true,
+        cabinAcOn: false,
+      },
+    };
+  }
+  return nextState;
+}
+
 export function seedSimulationStateForEvent(
   state: DormOSState,
   eventType: DormEventType,
@@ -416,7 +446,7 @@ export function seedSimulationStateForEvent(
 
   if (eventType === 'Human.EnteredBedroomSleep') {
     const parked = ensureCarParkedAtHome(state);
-    return {
+    return settleParkedCarIfExited(state.human, state.car, {
       ...parked,
       human: {
         ...parked.human,
@@ -428,12 +458,12 @@ export function seedSimulationStateForEvent(
         inCar: false,
         scheduleLabel: '模拟触发 · 卧室睡眠',
       },
-    };
+    });
   }
 
   if (eventType === 'Human.StartedStudying') {
     const parked = ensureCarParkedAtHome(state);
-    return {
+    return settleParkedCarIfExited(state.human, state.car, {
       ...parked,
       human: {
         ...parked.human,
@@ -445,12 +475,12 @@ export function seedSimulationStateForEvent(
         inCar: false,
         scheduleLabel: '模拟触发 · 书房专注学习',
       },
-    };
+    });
   }
 
   if (eventType === 'Human.WokeUp') {
     const parked = ensureCarParkedAtHome(state);
-    return {
+    return settleParkedCarIfExited(state.human, state.car, {
       ...parked,
       human: {
         ...parked.human,
@@ -462,12 +492,12 @@ export function seedSimulationStateForEvent(
         inCar: false,
         scheduleLabel: '模拟触发 · 晨起唤醒',
       },
-    };
+    });
   }
 
   if (eventType === 'Human.LeftHome') {
     const parked = ensureCarParkedAtHome(state);
-    return {
+    return settleParkedCarIfExited(state.human, state.car, {
       ...parked,
       human: {
         ...parked.human,
@@ -479,7 +509,7 @@ export function seedSimulationStateForEvent(
         inCar: false,
         scheduleLabel: '模拟触发 · 准备离家',
       },
-    };
+    });
   }
 
   return state;
@@ -564,6 +594,8 @@ function applyAutonomousSchedule(
     nextState = preparePhysicalApproach(nextState);
   } else if (nextState.car.location !== 'home') {
     nextState = preparePhysicalArrival(nextState);
+  } else {
+    nextState = settleParkedCarIfExited(state.human, state.car, nextState);
   }
 
   const basePayload: Record<string, unknown> = {
@@ -856,6 +888,7 @@ export function reduceDormOSActionWithEvents(
           ctx,
         );
       }
+      baseState = settleParkedCarIfExited(state.human, state.car, baseState);
       return runActionPipeline(
         baseState,
         [
@@ -958,9 +991,12 @@ export function reduceDormOSActionWithEvents(
         );
       }
 
-      // Moving from outside/away to an indoor activity parks the car physically first
+      // Moving from outside/away to an indoor activity parks the car physically first;
+      // exiting a parked car in garage to an indoor activity locks car & shuts down cabin AC (ADV-08).
       if (state.car.location !== 'home') {
         baseState = preparePhysicalArrival(baseState);
+      } else {
+        baseState = settleParkedCarIfExited(state.human, state.car, baseState);
       }
 
       if (action.activity === 'resting') {
@@ -1537,8 +1573,20 @@ export function reduceDormOSActionWithEvents(
       }
       const outdoorTemp =
         action.weather === 'sunny' ? 26 : action.weather === 'cloudy' ? 22 : 19;
+      // ADV-06: Re-evaluate eco AC runningState against the updated outdoor temperature
+      const nextDevices = reconcileAcRunningStates(
+        state.home.devices,
+        outdoorTemp,
+      );
       const updated: DormOSState = {
         ...state,
+        home:
+          nextDevices === state.home.devices
+            ? state.home
+            : {
+                ...state.home,
+                devices: nextDevices,
+              },
         environment: {
           ...state.environment,
           weather: action.weather,

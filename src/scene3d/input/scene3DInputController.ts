@@ -803,6 +803,13 @@ export class Scene3DInputController {
       return;
     }
     if (e.touches.length >= 2) {
+      // ADV-07: Re-anchor remaining two fingers when dropping from 3+ touches so distance/angle/midpoint stay continuous
+      if (this.zoomEnabled) {
+        this.initTwoFingerSession(e.touches[0], e.touches[1]);
+      } else {
+        this.twoFingerMode = 'undecided';
+        this.twoFingerStartDist = 0;
+      }
       return;
     }
     if (e.touches.length === 1) {

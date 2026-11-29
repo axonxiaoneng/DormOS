@@ -122,6 +122,43 @@ function prefersReducedMotion(): boolean {
 }
 
 /**
+ * ADV-03: Determines whether a CameraState transition should recenter PC/PAD micro-rotation.
+ * Explicit Overview / Forced Overview / FollowHuman transitions recenter smoothly, whereas
+ * linear zoom, manual pan, profile clamps, and initial mount preserve the user's viewing angle.
+ */
+export function shouldRecenterMicroRotationForCameraTransition(
+  cameraState: Pick<CameraState, 'mode' | 'overviewReason' | 'transitionKind'>,
+  transitionChanged: boolean,
+  modeChanged: boolean,
+): MicroRotationRecenterReason | null {
+  if (!transitionChanged && !modeChanged) {
+    return null;
+  }
+  if (
+    cameraState.transitionKind === 'zoom' ||
+    cameraState.transitionKind === 'pan' ||
+    cameraState.transitionKind === 'profile_clamp' ||
+    cameraState.transitionKind === 'init'
+  ) {
+    return null;
+  }
+  if (cameraState.transitionKind === 'overview') {
+    if (
+      cameraState.overviewReason === 'away' ||
+      cameraState.overviewReason === 'driving' ||
+      cameraState.overviewReason === 'sleeping'
+    ) {
+      return 'forced_overview';
+    }
+    return 'overview';
+  }
+  if (cameraState.transitionKind === 'follow_human') {
+    return 'follow_human';
+  }
+  return null;
+}
+
+/**
  * Pure TypeScript Three.js WebGL lifecycle & M6.2 procedural scene controller (D-1).
  *
  * Manages:
@@ -640,14 +677,15 @@ export class DormScene3DEngine {
     const modeChanged = cameraState.mode !== this.lastCameraMode;
     this.lastCameraMode = cameraState.mode;
 
-    // Q-2: HUD Overview / FollowHuman triggers smooth micro-rotation recenter
-    if (
-      (transitionChanged || modeChanged) &&
-      (cameraState.mode === 'Overview' || cameraState.mode === 'FollowHuman')
-    ) {
-      this.recenterMicroRotation(
-        cameraState.mode === 'Overview' ? 'overview' : 'follow_human',
-      );
+    // Q-2 & ADV-03: Only explicit Overview / Forced Overview / FollowHuman transitions recenter micro-rotation;
+    // linear zoom / pan / profile_clamp in FollowHuman preserve the user's micro-rotation offset.
+    const recenterReason = shouldRecenterMicroRotationForCameraTransition(
+      cameraState,
+      transitionChanged,
+      modeChanged,
+    );
+    if (recenterReason !== null) {
+      this.recenterMicroRotation(recenterReason);
     }
 
     const clampedMicro = clampMicroRotationForDevice(

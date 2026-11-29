@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   applyDevicePatch,
   evaluateAutomationRulesDetailed,
+  reconcileAcRunningStates,
 } from '../src/core/automationEngine';
 import {
   BASE_CAMERA_DISTANCE,
@@ -16,10 +19,13 @@ import {
 } from '../src/core/camera3DAdapter';
 import {
   applyFocusRoomToSession,
+  applyFollowHumanNowToSession,
   applyHomeDeactivatedToSession,
   applyLinearZoomToSession,
   applyManualPanToSession,
   applyProfileChangeToSession,
+  applyResetCameraSession,
+  applyResetOverviewToSession,
   applySetAnimatingToSession,
   applySignalChangeToSession,
   BASE_VIEWBOX,
@@ -129,7 +135,9 @@ import {
 import {
   disposeObjectTree,
   DormScene3DEngine,
+  shouldRecenterMicroRotationForCameraTransition,
 } from '../src/scene3d/DormScene3DEngine';
+import { shouldAbortBottomSheetDrag } from '../src/components/FloatingSmartControlPanel';
 import {
   applyMicroRotationDelta,
   classifyTwoFingerGesture,
@@ -5948,6 +5956,464 @@ runTest('ADV-R03', 'Batch 1 (RISK-03): Partial initialization failure rollback d
       (globalThis as { document?: unknown }).document = prevDocument;
     }
   }
+});
+
+// =========================================================================
+// Batch 2 Adversarial Remediation Regression Tests (ADV-03, ADV-05..ADV-09)
+// =========================================================================
+
+runTest('ADV-T03', 'Batch 2 (ADV-03): FollowHuman zoom/pan/profile_clamp preserve micro-rotation while Overview/Forced/FollowHuman recenter', () => {
+  const s = createInitialState();
+  const pcProfile: DeviceZoomProfile = {
+    deviceProfile: 'pc',
+    interactionMode: 'mouse',
+    isLandscape: true,
+    overviewZoom: 1,
+    followHumanZoom: 1.22,
+    focusRoomZoom: 1.28,
+    minZoom: 1,
+    maxZoom: 2.2,
+    followDelayMs: 140,
+    transitionDurationMs: 700,
+  };
+  const padProfile: DeviceZoomProfile = {
+    ...pcProfile,
+    deviceProfile: 'pad',
+    interactionMode: 'hybrid',
+    followHumanZoom: 1.28,
+    focusRoomZoom: 1.34,
+  };
+
+  const session0 = createInitialCameraSession(s.human, s.car, pcProfile);
+  assert.equal(session0.cameraState.transitionKind, 'init');
+
+  // Linear zoom in FollowHuman (slider/wheel/pinch without customViewBox) increments transitionId with transitionKind='zoom'
+  const zoomed = applyLinearZoomToSession(session0, 1.65, s.human, s.car, pcProfile, {
+    immediate: true,
+  });
+  assert.equal(zoomed.cameraState.mode, 'FollowHuman');
+  assert.equal(zoomed.cameraState.transitionKind, 'zoom');
+  assert.equal(
+    shouldRecenterMicroRotationForCameraTransition(zoomed.cameraState, true, false),
+    null,
+    'FollowHuman linear zoom must NOT recenter micro-rotation',
+  );
+
+  // Also verify real DormScene3DEngine.prototype.syncCameraState preserves yaw/pitch offsets on FollowHuman zoom
+  const recenterLog: MicroRotationRecenterReason[] = [];
+  const engineShell: Record<string, unknown> = {
+    disposed: false,
+    deviceProfile: 'pc',
+    lastTransitionId: session0.cameraState.transitionId,
+    lastCameraMode: session0.cameraState.mode,
+    targetYawOffsetDeg: 16,
+    targetPitchOffsetDeg: 7,
+    currentYawOffsetDeg: 16,
+    currentPitchOffsetDeg: 7,
+    minZoom: 1,
+    maxZoom: 2.2,
+    isHomeActive: true,
+    currentTarget: new Vector3(),
+    targetGoal: new Vector3(),
+    transitionStartTarget: new Vector3(),
+    currentDistance: 20,
+    distanceGoal: 20,
+    transitionStartDistance: 20,
+    transitionStartTimeMs: 0,
+    transitionDurationMs: 0,
+    activeAnimTransitionId: null,
+    callbacks: {},
+    recenterMicroRotation(reason: MicroRotationRecenterReason) {
+      recenterLog.push(reason);
+      this.targetYawOffsetDeg = 0;
+      this.targetPitchOffsetDeg = 0;
+    },
+    applyPoseImmediate() {},
+  };
+  const syncFn = (
+    DormScene3DEngine.prototype as unknown as {
+      syncCameraState: (this: Record<string, unknown>, c: typeof zoomed.cameraState) => void;
+    }
+  ).syncCameraState;
+
+  syncFn.call(engineShell, zoomed.cameraState);
+  assert.deepEqual(recenterLog, []);
+  assert.equal(engineShell.targetYawOffsetDeg, 16);
+  assert.equal(engineShell.targetPitchOffsetDeg, 7);
+
+  // Profile change (pc -> pad) marks transitionKind='profile_clamp' and preserves micro-rotation
+  const resized = applyProfileChangeToSession(zoomed, padProfile, s.human, true);
+  assert.equal(
+    shouldRecenterMicroRotationForCameraTransition(resized.cameraState, true, false),
+    null,
+  );
+
+  // Explicit HUD Overview MUST recenter micro-rotation
+  const overview = applyResetOverviewToSession(zoomed, pcProfile);
+  assert.equal(overview.cameraState.transitionKind, 'overview');
+  assert.equal(
+    shouldRecenterMicroRotationForCameraTransition(overview.cameraState, true, true),
+    'overview',
+  );
+  syncFn.call(engineShell, overview.cameraState);
+  assert.deepEqual(recenterLog, ['overview']);
+  assert.equal(engineShell.targetYawOffsetDeg, 0);
+  assert.equal(engineShell.targetPitchOffsetDeg, 0);
+
+  // Explicit HUD FollowHuman MUST recenter micro-rotation
+  engineShell.targetYawOffsetDeg = -12;
+  const followAgain = applyFollowHumanNowToSession(overview, s.human, s.car, pcProfile);
+  assert.equal(followAgain.cameraState.transitionKind, 'follow_human');
+  syncFn.call(engineShell, followAgain.cameraState);
+  assert.deepEqual(recenterLog, ['overview', 'follow_human']);
+  assert.equal(engineShell.targetYawOffsetDeg, 0);
+
+  // Forced overview (away) reports forced_overview recenter reason
+  const sig0 = createCameraSignalSnapshot(s.human, s.car);
+  const forced = applySignalChangeToSession(
+    followAgain,
+    sig0,
+    { ...s.human, location: 'outside', activity: 'driving', inCar: true },
+    { ...s.car, location: 'away', tripStatus: 'driving_out' },
+    pcProfile,
+    { isHomeActive: true, isManualInteracting: false },
+  ).session;
+  assert.equal(
+    shouldRecenterMicroRotationForCameraTransition(forced.cameraState, true, true),
+    'forced_overview',
+  );
+});
+
+runTest('ADV-T05', 'Batch 2 (ADV-05): Monotonic reset transitionId & off-Home profile clamp always advance transitionId for 2D SVG sync', () => {
+  const s = createInitialState();
+  const mobileProfile: DeviceZoomProfile = {
+    deviceProfile: 'mobile',
+    interactionMode: 'touch',
+    isLandscape: false,
+    overviewZoom: 1,
+    followHumanZoom: 1.56,
+    focusRoomZoom: 1.64,
+    minZoom: 1,
+    maxZoom: 2.4,
+    followDelayMs: 130,
+    transitionDurationMs: 640,
+  };
+  const pcProfile: DeviceZoomProfile = {
+    deviceProfile: 'pc',
+    interactionMode: 'mouse',
+    isLandscape: true,
+    overviewZoom: 1,
+    followHumanZoom: 1.22,
+    focusRoomZoom: 1.28,
+    minZoom: 1,
+    maxZoom: 2.2,
+    followDelayMs: 140,
+    transitionDurationMs: 700,
+  };
+
+  // 1. Off-Home profile clamp (mobile 2.4x -> pc max 2.2x) bumps transitionId silently (durationMs=0)
+  let session = createInitialCameraSession(s.human, s.car, mobileProfile);
+  session = applyLinearZoomToSession(session, 2.4, s.human, s.car, mobileProfile, {
+    immediate: true,
+  });
+  session = applyManualPanToSession(
+    session,
+    { x: 180, y: 100, w: BASE_VIEWBOX.w / 2.4, h: BASE_VIEWBOX.h / 2.4 },
+    2.4,
+    s.human,
+    s.car,
+    mobileProfile,
+  );
+  const tidBeforeClamp = session.cameraState.transitionId;
+  const clampedOffHome = applyProfileChangeToSession(session, pcProfile, s.human, false);
+  assert.equal(clampedOffHome.cameraState.zoom, 2.2);
+  assert.equal(clampedOffHome.cameraState.transitionDurationMs, 0);
+  assert.equal(clampedOffHome.cameraState.isAnimating, false);
+  assert.equal(clampedOffHome.cameraState.transitionKind, 'profile_clamp');
+  assert.ok(
+    clampedOffHome.cameraState.transitionId > tidBeforeClamp,
+    'Off-Home profile clamp must advance transitionId so 2D SVG never misses the clamp',
+  );
+
+  // 2. Global reset preserves monotonic transitionSeq (never resets transitionId back to 0)
+  const tidBeforeReset = clampedOffHome.cameraState.transitionId;
+  const resetSession = applyResetCameraSession(clampedOffHome, s.human, s.car, pcProfile);
+  assert.ok(
+    resetSession.cameraState.transitionId > tidBeforeReset,
+    'Global reset must advance transitionId monotonically instead of colliding with 0',
+  );
+  assert.equal(resetSession.cameraState.transitionDurationMs, 0);
+  assert.equal(resetSession.cameraState.mode, 'FollowHuman');
+  assert.equal(resetSession.cameraState.zoom, pcProfile.followHumanZoom);
+  assert.equal(resetSession.pendingReturnFocus, null);
+
+  // 3. Repeated resets stay strictly monotonic
+  const resetSession2 = applyResetCameraSession(resetSession, s.human, s.car, pcProfile);
+  assert.ok(resetSession2.cameraState.transitionId > resetSession.cameraState.transitionId);
+});
+
+runTest('ADV-T06', 'Batch 2 (ADV-06): SET_WEATHER recalculates eco AC runningState & preserves device reference when unchanged', () => {
+  let s = createInitialState();
+  // Put ac_living in eco mode @ 24C (sunny=26C -> cooling) and ac_bedroom in cool mode @ 23C (off -> idle)
+  s = dormOSReducer(s, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'ac_living',
+    patch: { on: true, mode: 'eco', targetTemp: 24 },
+  });
+  assert.equal(s.home.devices.ac_living.kind, 'ac');
+  assert.equal(s.home.devices.ac_living.runningState, 'cooling');
+
+  // Switch sunny (26C) -> cloudy (22C): 24 > 22 => heating
+  s = dormOSReducer(s, { type: 'SET_WEATHER', weather: 'cloudy' });
+  assert.equal(s.environment.outdoorTemp, 22);
+  assert.equal(s.home.devices.ac_living.kind, 'ac');
+  assert.equal(s.home.devices.ac_living.runningState, 'heating');
+
+  // Switch cloudy (22C) -> rainy (19C): still heating, exact devices ref preserved (AUD-011)
+  const devicesBeforeRain = s.home.devices;
+  s = dormOSReducer(s, { type: 'SET_WEATHER', weather: 'rainy' });
+  assert.equal(s.environment.outdoorTemp, 19);
+  assert.equal(s.home.devices.ac_living.kind, 'ac');
+  assert.equal(s.home.devices.ac_living.runningState, 'heating');
+  assert.equal(
+    s.home.devices,
+    devicesBeforeRain,
+    'reconcileAcRunningStates must keep identical devices reference when runningState does not change',
+  );
+
+  // Switch rainy (19C) -> sunny (26C): 24 <= 26 => cooling
+  s = dormOSReducer(s, { type: 'SET_WEATHER', weather: 'sunny' });
+  assert.equal(s.home.devices.ac_living.kind, 'ac');
+  assert.equal(s.home.devices.ac_living.runningState, 'cooling');
+
+  // Explicit cool/heat/fan/off modes must not be altered by outdoorTemp
+  s = dormOSReducer(s, {
+    type: 'UPDATE_DEVICE',
+    deviceId: 'ac_living',
+    patch: { on: true, mode: 'cool', targetTemp: 24 },
+  });
+  const unchangedRef = reconcileAcRunningStates(s.home.devices, 19);
+  assert.equal(unchangedRef, s.home.devices);
+});
+
+runTest('ADV-T07', 'Batch 2 (ADV-07): 3-finger to 2-finger release re-anchors pinch/twist/pan cleanly without jump', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    const canvas = {
+      style: { cursor: 'default' },
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 800, height: 600 };
+      },
+    } as unknown as HTMLCanvasElement;
+
+    let currentZoom = 1.2;
+    const zoomUpdates: number[] = [];
+    const rotUpdates: Array<[number, number]> = [];
+    const panUpdates: Array<[number, number]> = [];
+    const ctrl = new Scene3DInputController({
+      canvas,
+      getCamera: () => new PerspectiveCamera(),
+      getPickables: () => [],
+      getZoomState: () => ({ zoom: currentZoom, minZoom: 1, maxZoom: 2.2 }),
+      getDeviceProfile: () => 'pad',
+      getPanStartTarget: () => new Vector3(),
+      getPanScale: () => 0.02,
+      onWheelZoom: () => {},
+      onPinchZoom: (z) => {
+        currentZoom = z;
+        zoomUpdates.push(z);
+      },
+      onMicroRotateDelta: (dy, dp) => rotUpdates.push([dy, dp]),
+      onPanDelta: (_s, dx, dy) => panUpdates.push([dx, dy]),
+    });
+
+    const emit = (type: string, ev: Record<string, unknown>) => {
+      for (const fn of listeners.get(type) ?? []) fn(ev);
+    };
+    const mkTouch = (id: number, x: number, y: number) => ({
+      identifier: id,
+      clientX: x,
+      clientY: y,
+    });
+
+    // 3 fingers down: t0=(100,100), t1=(200,100) [dist=100], t2=(400,100) [dist to t0=300]
+    emit('touchstart', {
+      type: 'touchstart',
+      touches: [mkTouch(0, 100, 100), mkTouch(1, 200, 100), mkTouch(2, 400, 100)],
+      changedTouches: [mkTouch(2, 400, 100)],
+      preventDefault() {},
+    });
+    // Lift middle finger t1 -> remaining two fingers are t0(100,100) and t2(400,100) (dist=300)
+    emit('touchend', {
+      type: 'touchend',
+      touches: [mkTouch(0, 100, 100), mkTouch(2, 400, 100)],
+      changedTouches: [mkTouch(1, 200, 100)],
+      preventDefault() {},
+    });
+    // Small 2px move on t2: MUST NOT trigger huge zoom/rotate/pan jump
+    emit('touchmove', {
+      type: 'touchmove',
+      touches: [mkTouch(0, 100, 100), mkTouch(2, 402, 100)],
+      changedTouches: [mkTouch(2, 402, 100)],
+      preventDefault() {},
+    });
+    assert.equal(zoomUpdates.length, 0);
+    assert.equal(rotUpdates.length, 0);
+    assert.equal(panUpdates.length, 0);
+
+    // Subsequent genuine pinch expansion (+30px -> scale=330/300=1.10 -> zoom ~1.32) works smoothly
+    emit('touchmove', {
+      type: 'touchmove',
+      touches: [mkTouch(0, 100, 100), mkTouch(2, 430, 100)],
+      changedTouches: [mkTouch(2, 430, 100)],
+      preventDefault() {},
+    });
+    assert.equal(zoomUpdates.length, 1);
+    assert.ok(
+      Math.abs(zoomUpdates[0] - 1.32) < 0.02,
+      `Expected smooth re-anchored zoom ~1.32, got ${zoomUpdates[0]}`,
+    );
+
+    // Release all fingers cleanly
+    emit('touchend', {
+      type: 'touchend',
+      touches: [],
+      changedTouches: [mkTouch(0, 100, 100), mkTouch(2, 430, 100)],
+      preventDefault() {},
+    });
+    ctrl.dispose();
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
+runTest('ADV-T08', 'Batch 2 (ADV-08): Exiting parked car via non-CAR_EXIT paths locks car & closes cabin AC without breaking remote controls', () => {
+  // Path 1: CAR_BOARD -> MANUAL_MOVE_HUMAN to living
+  let s1 = createInitialState();
+  s1 = dormOSReducer(s1, { type: 'CAR_BOARD' });
+  assert.equal(s1.human.inCar, true);
+  assert.equal(s1.car.locked, false);
+  assert.equal(s1.car.cabinAcOn, true);
+
+  s1 = dormOSReducer(s1, { type: 'MANUAL_MOVE_HUMAN', roomId: 'living' });
+  assert.equal(s1.human.inCar, false);
+  assert.equal(s1.human.location, 'living');
+  assert.equal(s1.car.locked, true);
+  assert.equal(s1.car.cabinAcOn, false);
+
+  // Path 2: CAR_BOARD -> MANUAL_SET_ACTIVITY ('studying' / 'resting')
+  let s2 = createInitialState();
+  s2 = dormOSReducer(s2, { type: 'CAR_BOARD' });
+  s2 = dormOSReducer(s2, { type: 'MANUAL_SET_ACTIVITY', activity: 'studying' });
+  assert.equal(s2.human.inCar, false);
+  assert.equal(s2.human.location, 'study');
+  assert.equal(s2.car.locked, true);
+  assert.equal(s2.car.cabinAcOn, false);
+
+  // Path 3: CAR_BOARD -> SET_HUMAN_MODE ('autonomous') -> autonomous schedule pulls human indoors
+  let s3 = createInitialState();
+  s3 = dormOSReducer(s3, { type: 'CAR_BOARD' });
+  s3 = dormOSReducer(s3, { type: 'SET_SIM_MINUTES', simMinutes: 20 * 60 }); // evening study slot (20:00)
+  s3 = dormOSReducer(s3, { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+  assert.equal(s3.human.inCar, false);
+  assert.equal(s3.car.locked, true);
+  assert.equal(s3.car.cabinAcOn, false);
+
+  // Path 4: CAR_BOARD -> AUTO_DISPATCH_EVENT ('Human.StartedStudying')
+  let s4 = createInitialState();
+  s4 = dormOSReducer(s4, { type: 'CAR_BOARD' });
+  s4 = dormOSReducer(s4, {
+    type: 'AUTO_DISPATCH_EVENT',
+    eventType: 'Human.StartedStudying',
+    source: 'user',
+    bypassCooldown: true,
+  });
+  assert.equal(s4.human.inCar, false);
+  assert.equal(s4.car.locked, true);
+  assert.equal(s4.car.cabinAcOn, false);
+
+  // Regression guard: Remote unlock & remote cabin AC preconditioning while human is indoors MUST still work
+  let sRemote = createInitialState();
+  sRemote = dormOSReducer(sRemote, { type: 'CAR_TOGGLE_LOCK' });
+  sRemote = dormOSReducer(sRemote, { type: 'CAR_UPDATE_CABIN_AC', on: true, targetTemp: 22 });
+  assert.equal(sRemote.human.inCar, false);
+  assert.equal(sRemote.car.locked, false);
+  assert.equal(sRemote.car.cabinAcOn, true);
+  // Moving between indoor rooms while NOT inCar must NOT overwrite remote unlock/preconditioning
+  sRemote = dormOSReducer(sRemote, { type: 'MANUAL_MOVE_HUMAN', roomId: 'study' });
+  assert.equal(sRemote.car.locked, false);
+  assert.equal(sRemote.car.cabinAcOn, true);
+});
+
+runTest('ADV-T09', 'Batch 2 (ADV-09): Bottom Sheet abnormal drag abort predicate & desktop CSS fallback prevent stuck is-sheet-dragging', () => {
+  // Active mobile drag on Home must NOT abort
+  assert.equal(
+    shouldAbortBottomSheetDrag({ isHomeActive: true, viewportWidth: 390 }),
+    false,
+  );
+  assert.equal(
+    shouldAbortBottomSheetDrag({ isHomeActive: true, viewportWidth: 760 }),
+    false,
+  );
+  // Explicit abnormal termination conditions MUST abort
+  assert.equal(
+    shouldAbortBottomSheetDrag({ isHomeActive: false, viewportWidth: 390 }),
+    true,
+    'Leaving Home must abort drag',
+  );
+  assert.equal(
+    shouldAbortBottomSheetDrag({ isHomeActive: true, viewportWidth: 761 }),
+    true,
+    'Widening past 760px mobile breakpoint must abort drag',
+  );
+  assert.equal(
+    shouldAbortBottomSheetDrag({
+      isHomeActive: true,
+      viewportWidth: 390,
+      isWindowBlurred: true,
+    }),
+    true,
+    'window.blur must abort drag',
+  );
+  assert.equal(
+    shouldAbortBottomSheetDrag({
+      isHomeActive: true,
+      viewportWidth: 390,
+      isUnmounting: true,
+    }),
+    true,
+    'Component unmount must abort drag',
+  );
+
+  // Verify desktop/PAD CSS safety net inside @media (min-width: 761px) restores pointer-events: auto
+  const css = readFileSync(
+    resolve(process.cwd(), 'src', 'styles', 'global.css'),
+    'utf8',
+  );
+  const mediaIdx = css.indexOf('@media (min-width: 761px)');
+  assert.ok(mediaIdx >= 0);
+  const mediaSlice = css.slice(mediaIdx, mediaIdx + 600);
+  assert.ok(
+    mediaSlice.includes('.home-workspace.is-sheet-dragging .home-hero-canvas') &&
+      mediaSlice.includes('pointer-events: auto'),
+    '@media (min-width: 761px) must guarantee pointer-events: auto on .home-hero-canvas',
+  );
 });
 
 // =========================================================================

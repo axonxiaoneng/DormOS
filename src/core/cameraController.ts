@@ -25,6 +25,14 @@ export const BASE_CENTER = {
 } as const;
 
 export type CameraMode = 'Overview' | 'FollowHuman' | 'FocusRoom' | 'Manual';
+export type CameraTransitionKind =
+  | 'init'
+  | 'overview'
+  | 'follow_human'
+  | 'focus_room'
+  | 'zoom'
+  | 'pan'
+  | 'profile_clamp';
 export type DeviceProfile = 'mobile' | 'pad' | 'pc';
 export type InteractionMode = 'touch' | 'hybrid' | 'mouse';
 export type ForcedOverviewReason = 'away' | 'driving' | 'sleeping' | null;
@@ -98,6 +106,8 @@ export interface CameraState {
   overviewReason: OverviewReason;
   /** Monotonic counter so programmatic moves always trigger smooth animation even for minor re-focus */
   transitionId: number;
+  /** Semantic source of the latest camera update (prevents zoom/pan/profile clamps from triggering recenter) */
+  readonly transitionKind: CameraTransitionKind;
 }
 
 export function isoToSvgPoint(x: number, y: number, z = 0): [number, number] {
@@ -299,6 +309,7 @@ export function buildOverviewState(
   reason: OverviewReason,
   transitionId: number,
   durationMs = profile.transitionDurationMs,
+  transitionKind: CameraTransitionKind = transitionId === 0 ? 'init' : 'overview',
 ): CameraState {
   return {
     mode: 'Overview',
@@ -327,6 +338,7 @@ export function buildOverviewState(
     interactionMode: profile.interactionMode,
     overviewReason: reason,
     transitionId,
+    transitionKind,
   };
 }
 
@@ -334,7 +346,12 @@ export function buildFollowHumanState(
   human: DormOSState['human'],
   profile: DeviceZoomProfile,
   transitionId: number,
-  options?: { delayMs?: number; durationMs?: number; overrideZoom?: number | null },
+  options?: {
+    delayMs?: number;
+    durationMs?: number;
+    overrideZoom?: number | null;
+    transitionKind?: CameraTransitionKind;
+  },
 ): CameraState {
   const [cx, cy] = getHumanCameraCenter(human);
   const rawOverride = options?.overrideZoom ?? null;
@@ -353,6 +370,8 @@ export function buildFollowHumanState(
   const targetRoomId: RoomId | null =
     human.location === 'outside' ? null : (human.location as RoomId);
   const durationMs = options?.durationMs ?? profile.transitionDurationMs;
+  const transitionKind: CameraTransitionKind =
+    options?.transitionKind ?? (transitionId === 0 ? 'init' : 'follow_human');
 
   return {
     mode: 'FollowHuman',
@@ -372,6 +391,7 @@ export function buildFollowHumanState(
     interactionMode: profile.interactionMode,
     overviewReason: null,
     transitionId,
+    transitionKind,
   };
 }
 
@@ -379,7 +399,7 @@ export function buildFocusRoomState(
   roomId: RoomId,
   profile: DeviceZoomProfile,
   transitionId: number,
-  options?: { durationMs?: number },
+  options?: { durationMs?: number; transitionKind?: CameraTransitionKind },
 ): CameraState {
   const meta = ROOM_CAMERA_META[roomId];
   const [cx, cy] = isoToSvgPoint(meta.iso[0], meta.iso[1], meta.iso[2]);
@@ -396,6 +416,8 @@ export function buildFocusRoomState(
   );
   const durationMs =
     options?.durationMs ?? Math.round(profile.transitionDurationMs * 0.9);
+  const transitionKind: CameraTransitionKind =
+    options?.transitionKind ?? 'focus_room';
 
   return {
     mode: 'FocusRoom',
@@ -415,6 +437,7 @@ export function buildFocusRoomState(
     interactionMode: profile.interactionMode,
     overviewReason: null,
     transitionId,
+    transitionKind,
   };
 }
 
@@ -425,9 +448,13 @@ export function createInitialCameraState(
 ): CameraState {
   const forced = evaluateForcedOverview(human, car);
   if (forced.force) {
-    return buildOverviewState(profile, forced.reason, 0, 0);
+    return buildOverviewState(profile, forced.reason, 0, 0, 'init');
   }
-  return buildFollowHumanState(human, profile, 0, { delayMs: 0, durationMs: 0 });
+  return buildFollowHumanState(human, profile, 0, {
+    delayMs: 0,
+    durationMs: 0,
+    transitionKind: 'init',
+  });
 }
 
 export function createInitialCameraSession(
@@ -440,6 +467,34 @@ export function createInitialCameraSession(
     pendingReturnFocus: null,
     transitionSeq: 1,
     pendingReturnSeq: 0,
+  };
+}
+
+/**
+ * ADV-05: Monotonic session reset preserving transitionSeq continuity so 2D SVG and 3D renderers
+ * never collide with a previous transitionId (e.g. transitionId=0) after global reset.
+ */
+export function applyResetCameraSession(
+  prevSession: CameraSessionState,
+  human: DormOSState['human'],
+  car: DormOSState['car'],
+  profile: DeviceZoomProfile,
+): CameraSessionState {
+  const nextSeq =
+    Math.max(prevSession.transitionSeq, prevSession.cameraState.transitionId) + 1;
+  const forced = evaluateForcedOverview(human, car);
+  const cameraState = forced.force
+    ? buildOverviewState(profile, forced.reason, nextSeq, 0, 'overview')
+    : buildFollowHumanState(human, profile, nextSeq, {
+        delayMs: 0,
+        durationMs: 0,
+        transitionKind: 'follow_human',
+      });
+  return {
+    cameraState,
+    pendingReturnFocus: null,
+    transitionSeq: nextSeq,
+    pendingReturnSeq: prevSession.pendingReturnSeq,
   };
 }
 
@@ -520,6 +575,7 @@ export function applyProfileChangeToSession(
         delayMs: 0,
         durationMs: isHomeActive ? 360 : 0,
         overrideZoom: null,
+        transitionKind: 'profile_clamp',
       }),
     };
   }
@@ -552,6 +608,7 @@ export function applyProfileChangeToSession(
         durationMs: isHomeActive
           ? Math.round(profile.transitionDurationMs * 0.9)
           : 0,
+        transitionKind: 'profile_clamp',
       }),
     };
   }
@@ -592,12 +649,10 @@ export function applyProfileChangeToSession(
     return session;
   }
 
-  const nextSeq =
-    viewChanged && isHomeActive
-      ? session.transitionSeq + 1
-      : session.transitionSeq;
-  const nextTransitionId =
-    viewChanged && isHomeActive ? nextSeq : prev.transitionId;
+  // ADV-05: Always bump monotonic transitionId when viewBox/zoom changes (including off-Home)
+  // so 2D SVG and 3D renderers never miss a profile clamp on return (durationMs stays 0 for silent sync).
+  const nextSeq = viewChanged ? session.transitionSeq + 1 : session.transitionSeq;
+  const nextTransitionId = viewChanged ? nextSeq : prev.transitionId;
   const nextLabel =
     viewChanged && prev.mode === 'Manual' && prev.targetLabel.startsWith('自由视角')
       ? `自由视角 · ${framed.zoom.toFixed(2)}×`
@@ -621,6 +676,7 @@ export function applyProfileChangeToSession(
       transitionDelayMs: viewChanged ? 0 : prev.transitionDelayMs,
       transitionDurationMs: viewChanged ? 0 : prev.transitionDurationMs,
       transitionId: nextTransitionId,
+      transitionKind: viewChanged ? 'profile_clamp' : prev.transitionKind,
     },
   };
 }
@@ -882,6 +938,7 @@ export function applyLinearZoomToSession(
         transitionDurationMs: options?.immediate ? 0 : 120,
         overviewReason: prev.followingHuman ? null : 'user',
         transitionId: nextTransitionId,
+        transitionKind: 'zoom',
       },
     };
   }
@@ -908,6 +965,7 @@ export function applyLinearZoomToSession(
         transitionDurationMs: options?.immediate ? 0 : 120,
         overviewReason: null,
         transitionId: nextTransitionId,
+        transitionKind: 'zoom',
       },
     };
   }
@@ -935,6 +993,7 @@ export function applyLinearZoomToSession(
       transitionDurationMs: options?.immediate ? 0 : 120,
       overviewReason: null,
       transitionId: nextTransitionId,
+      transitionKind: 'zoom',
     },
   };
 }
@@ -982,6 +1041,7 @@ export function applyManualPanToSession(
       userZoomOverride: nextUserZoomOverride,
       isAnimating: false,
       overviewReason: null,
+      transitionKind: 'pan',
     },
   };
 }
@@ -1156,7 +1216,9 @@ export function useSmartCamera(
     const curHuman = humanRef.current;
     const curCar = carRef.current;
     prevSignalRef.current = createCameraSignalSnapshot(curHuman, curCar);
-    setSession(createInitialCameraSession(curHuman, curCar, profileRef.current));
+    setSession((prev) =>
+      applyResetCameraSession(prev, curHuman, curCar, profileRef.current),
+    );
   }, [resetVersion]);
 
   // React to human movement, autonomous schedule changes, and forced overview transitions

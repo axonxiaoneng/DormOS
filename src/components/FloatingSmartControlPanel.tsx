@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -28,6 +29,25 @@ const MOBILE_BREAKPOINT = 760;
 const SHEET_COLLAPSED_H = 60;
 const DRAG_ACTIVATION_PX = 4;
 const VELOCITY_SNAP_THRESHOLD = 0.36; // px/ms
+
+/**
+ * ADV-09: Explicit abnormal termination predicate for Mobile Bottom Sheet drag sessions.
+ * Only aborts on page deactivation, widening past mobile breakpoint (> 760px), window blur, or unmount.
+ * Normal drag completion (pointerup/pointercancel) is strictly owned by finishDragSession — NEVER `!isDragging`.
+ */
+export function shouldAbortBottomSheetDrag(ctx: {
+  isHomeActive: boolean;
+  viewportWidth: number;
+  isWindowBlurred?: boolean;
+  isUnmounting?: boolean;
+}): boolean {
+  return (
+    !ctx.isHomeActive ||
+    ctx.viewportWidth > MOBILE_BREAKPOINT ||
+    Boolean(ctx.isWindowBlurred) ||
+    Boolean(ctx.isUnmounting)
+  );
+}
 
 const ROOM_NAMES: Record<string, string> = {
   living: '客厅',
@@ -62,6 +82,7 @@ interface DragSession {
 interface FloatingSmartControlPanelProps {
   expanded: boolean;
   isDragging: boolean;
+  isHomeActive?: boolean;
   workspaceRef: RefObject<HTMLDivElement | null>;
   onToggleExpanded: () => void;
   onForceExpand: () => void;
@@ -73,6 +94,7 @@ interface FloatingSmartControlPanelProps {
 export function FloatingSmartControlPanel({
   expanded,
   isDragging,
+  isHomeActive = true,
   workspaceRef,
   onToggleExpanded,
   onForceExpand,
@@ -103,9 +125,79 @@ export function FloatingSmartControlPanel({
 
   const [humanDrawerOpen, setHumanDrawerOpen] = useState(false);
   const panelRef = useRef<HTMLElement | null>(null);
+  const grabberRef = useRef<HTMLButtonElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragSession | null>(null);
+  const onDragChangeRef = useRef(onDragChange);
+  onDragChangeRef.current = onDragChange;
+
+  const abortDragSession = useCallback(() => {
+    const session = dragRef.current;
+    if (!session) {
+      return;
+    }
+    dragRef.current = null;
+    try {
+      const grabberEl = grabberRef.current;
+      if (grabberEl && grabberEl.hasPointerCapture(session.pointerId)) {
+        grabberEl.releasePointerCapture(session.pointerId);
+      }
+    } catch {
+      // Safe fallback if pointer capture is already released or synthetic
+    }
+    onDragChangeRef.current(null);
+  }, []);
+
+  // ADV-09: Abort active drag session cleanly when Home page becomes inactive
+  useEffect(() => {
+    if (
+      shouldAbortBottomSheetDrag({
+        isHomeActive,
+        viewportWidth:
+          typeof window === 'undefined' ? MOBILE_BREAKPOINT : window.innerWidth,
+      })
+    ) {
+      abortDragSession();
+    }
+  }, [isHomeActive, abortDragSession]);
+
+  // ADV-09: Abort active drag session on viewport widening past mobile breakpoint, window blur, or unmount
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return () => {
+        abortDragSession();
+      };
+    }
+    const handleResize = () => {
+      if (
+        shouldAbortBottomSheetDrag({
+          isHomeActive: true,
+          viewportWidth: window.innerWidth,
+        })
+      ) {
+        abortDragSession();
+      }
+    };
+    const handleBlur = () => {
+      if (
+        shouldAbortBottomSheetDrag({
+          isHomeActive: true,
+          viewportWidth: window.innerWidth,
+          isWindowBlurred: true,
+        })
+      ) {
+        abortDragSession();
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('blur', handleBlur);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('blur', handleBlur);
+      abortDragSession();
+    };
+  }, [abortDragSession]);
 
   // Only concrete device selection expands the panel and scrolls the inner container to the target card
   useEffect(() => {
@@ -339,6 +431,7 @@ export function FloatingSmartControlPanel({
     >
       {/* Mobile Dedicated Bottom Sheet Drag Handle (Grabber ONLY handles drag gestures) */}
       <button
+        ref={grabberRef}
         type="button"
         className="fcp-sheet-grabber"
         aria-label={expanded ? '向下拖动或点击收起控制抽屉' : '向上拖动或点击展开控制抽屉'}

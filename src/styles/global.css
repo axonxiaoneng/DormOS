@@ -1937,6 +1937,12 @@ body {
     padding-bottom: calc(10px + var(--safe-bottom));
   }
 
+  /* ADV-09 CSS safety net: desktop/PAD never lock hero canvas pointer-events if is-sheet-dragging races a resize */
+  .home-workspace.is-sheet-dragging .home-hero-canvas {
+    height: 100%;
+    pointer-events: auto;
+  }
+
   /* Home Page Layered Full-Viewport Shell (PC/PAD): SceneLayer spans 100vw x 100dvh underneath floating UI */
   .app-shell.is-home-locked {
     padding: 0;
