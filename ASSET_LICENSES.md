@@ -9,7 +9,17 @@
 
 | 资产路径 | 绑定业务设备 | 来源类型 | 作者 / 出品方 | 许可证与许可链接 | 原始文件规格与校验 | 署名与使用说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `public/models/appliances/ac_wall_unit.glb` | `ac_living`（客厅壁挂智能空调 · M6-A1a 单资产试点） | **项目原创自研（glTF 2.0 二进制）**；由可复现脚本 `scripts/generate_ac_glb.mjs` 经 Three.js `GLTFExporter` 生成 | DormOS 开发团队（原创建模） | 项目原创（MIT / 参赛作品原创资产） | 大小 `79,688 B`（`77.82 KB`）；`13` 个网格、`9` 个唯一几何体（含共享进风格栅几何体）、`5` 个共享 PBR 材质、`1,108` 三角面；真实米制尺寸 `0.92m × 0.278m × 0.213m`，前向 `+Z`、背面贴墙 `-Z` | 100% 离线自研，无第三方版权/商标/署名风险；运行时经 `fetch + GLTFLoader.parseAsync` 异步加载并执行等比 AABB 归一化与墙面贴合。如需替换为第三方模型，直接替换本 `.glb` 文件并同步更新本表即可。 |
+| `public/models/appliances/ac_wall_unit.glb` | `ac_living` + `ac_bedroom`（M6-A1b 起双实例共享，经 `GlbAssetRegistry` 引用计数复用同一几何缓冲，材质按实例克隆） | **项目原创自研（glTF 2.0 二进制）**；由可复现脚本 `scripts/generate_ac_glb.mjs` 经 Three.js `GLTFExporter` 生成 | DormOS 开发团队（原创建模） | 项目原创（MIT / 参赛作品原创资产） | 大小 `79,688 B`（`77.82 KB`）；`13` 个网格、`9` 个唯一几何体（含共享进风格栅几何体）、`5` 个共享 PBR 材质、`1,108` 三角面；真实米制尺寸 `0.92m × 0.278m × 0.213m`，前向 `+Z`、背面贴墙 `-Z` | 100% 离线自研，无第三方版权/商标/署名风险；运行时经 `fetch + 动态 import GLTFLoader.parseAsync` 异步加载并执行等比 AABB 归一化与墙面贴合（客厅 `wall_north`，卧室旋转 90° 后 `wall_west`）。 |
+| `public/models/furniture/sofa_l_living.glb` | 客厅 L 型沙发（`furniture_sofa_main` + `furniture_sofa_chaise` 契约区） | 项目原创自研；`scripts/generate_m6_a1b_assets.mjs` | DormOS 开发团队 | 项目原创（MIT） | `266,880 B`；3 网格 / 3 材质 / `3,760` tris；`3.12 × 0.857 × 2.27 m` | 无署名义务 |
+| `public/models/furniture/coffee_table_living.glb` | 客厅茶几（`furniture_coffee_table`） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `147,708 B`；3 网格 / 3 材质 / `2,088` tris；`1.72 × 0.54 × 0.90 m` | 无署名义务 |
+| `public/models/furniture/bed_bedroom.glb` | 卧室床（`furniture_bed`） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `371,012 B`；3 网格 / 3 材质 / `4,872` tris；`3.02 × 1.15 × 2.52 m` | 无署名义务 |
+| `public/models/furniture/nightstand_bedroom.glb` | 卧室床头柜（`furniture_nightstand`，顶面 `y≈0.66` 承载台灯） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `63,996 B`；2 网格 / 2 材质 / `932` tris；`0.74 × 0.61 × 0.72 m` | 无署名义务 |
+| `public/models/furniture/desk_study.glb` | 书房书桌 + 显示器外壳（`furniture_study_desk`，玻璃台面顶 `y≈0.975` 承载插座/台灯） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `197,036 B`；3 网格 / 3 材质 / `2,892` tris；`3.04 × 2.10 × 1.30 m` | 无署名义务 |
+| `public/models/furniture/chair_study.glb` | 书房人体工学椅（`furniture_study_chair`） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `238,060 B`；2 网格 / 2 材质 / `3,012` tris；`0.70 × 1.18 × 0.68 m` | 无署名义务 |
+| `public/models/lighting/lamp_table_aero.glb` | `light_bedroom` + `light_study`（双实例共享） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `29,580 B`；2 网格 / 2 材质 / `704` tris；`0.40 × 0.48 × 0.40 m` | 灯罩材质 `lamp_emissive_shade` 按实例克隆并随亮度/色温联动 |
+| `public/models/lighting/lamp_pendant_aero.glb` | `light_living` + `light_entryway`（双实例共享） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `47,472 B`；2 网格 / 2 材质 / `1,068` tris；`0.68 × 0.21 × 0.68 m` | 同上 |
+
+> **M6-A1b 资产来源说明（如实记录）**：本批次检索了 Kenney Furniture Kit（CC0）、Poly Haven（CC0）、Sketchfab（CC-BY）等来源。Sketchfab 下载需要账号登录（未绕过）；Kenney/Poly Pizza 低模风格偏方块卡通、Poly Haven 偏写实贴图，与现有 Frutiger Aero 程序化建筑及配色难以统一，且需额外贴图内存。因此本批次 6 件家具 + 2 种灯具均采用**项目原创、可复现脚本生成**的 GLB，统一共享色板（珠光白 / Aero 天蓝 / 薄荷绿 / 低金属度拉丝银）、零贴图（顶点色 PBR），每件 2–3 个 Draw Call。第二节外部候选仍保留，如后续获得授权文件可单文件替换。
 
 ---
 
