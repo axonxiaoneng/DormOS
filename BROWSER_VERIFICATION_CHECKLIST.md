@@ -1,6 +1,6 @@
 # DormOS · 真实浏览器 / 设备验收清单（Browser & Device Verification Checklist v2.0）
 
-> **对应代码基线**：M6-A2（基于 `8c7a327`，新增 7 个家居/绿植/电视/充电桩 GLB 与同材质/静态几何/双面电视屏幕合并优化，Draw Calls 压降至 `< 90`；Batch A–D、M6-A1a/b 及 `RISK-01` 既有基线保持有效）  
+> **对应代码基线**：M6-A3 P0（基于 `2a98961`，完成 `DormEV Aero 1` 整车 GLB `dorm_ev_aero.glb` 接入与车辆 FSM/大灯/座舱/充电联动实测，全量 17 GLB / 20 实例保持 `drawCalls < 90`；既有 Batch A–D、M6-A1/A2 及 `RISK-01` 基线保持有效）  
 > **风险编号口径**：严格采用 `DOC-01` 统一风险编号表（`RISK-01`–`RISK-08`），绝不覆盖原始审计定义。  
 > **三类验证环境严格区分（绝不混为一谈）**：
 > 1. **`PC 桌面浏览器实测`**：在本机真实 Chrome 158（WebGL2）运行 `npm run preview` / `npm run dev` 的实机验证；
@@ -20,7 +20,7 @@
 
 ---
 
-## 二、逐项验收清单（`BV-01` – `BV-13`）
+## 二、逐项验收清单（`BV-01` – `BV-14`）
 
 ### BV-01 · 3D 人物门洞寻路防穿模与高频悬停/设备变更隔离
 - **关联项**：`ADV-01`（High）、`QA-04`
@@ -111,6 +111,14 @@
   2. 开启客厅电视切换 `晴空`/`海洋`/`未来` 3 频道，放大核查 `tv_living_frame` 与 `tv_console_living`、客厅绿植、玄关鞋柜/地垫、露台绿植与水池边界、车库充电桩 LED 与底座贴合度；
   3. 验证 `prefer_2d` 起始页仅拉取主 `index` JS/CSS/favicon，清除偏好刷新确认 3D 19 实例正常重建，Console 0 错 0 警。
 
+### BV-14 · M6-A3 P0 `DormEV Aero 1` 整车 GLB 接入与完整出行/充电 FSM 实测
+- **关联项**：`M6A3-01`–`M6A3-02`、`VQ-10`、`AST-08`
+- **当前状态**：PC 实测 **`PASS`**；物理手机 / PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 桌面 `1440×900` 打开 `http://127.0.0.1:4173/` 等待全量 17 个 GLB（20 实例）加载完成，核对 `car.assetState === 'glb_loaded'`、`totalFetches=17`、`drawCalls < 90` 与 `FPS`；
+  2. 在 `专属车位` 面板执行“解锁”与“上车”，确认大灯 DRL 亮起（`#fef08a`）、全景天幕透出车内乘员（`inCarVisible=true`）与座舱空调气流（`cabinAirflowVisible=true`）；
+  3. 经 `车辆` 页触发“出发”验证驶离隐藏且不可拾取（`away_hidden` / `pickable=false`），触发“返程”→“归家”→“充电”确认平滑入库（`x=8.1`）且充电电缆与绿色能量脉冲准确接入车尾充电口，Console 0 错 0 警。
+
 ---
 
 ## 三、Batch D 实机验收签核总表（2026-11-29 PC 浏览器与 DevTools 实测回填）
@@ -137,3 +145,4 @@
 | **BV-11** | `RISK-01`, `VQ-01`–`VQ-06` | **`PASS`（`VQ-01`–`VQ-05` + `1120/1121/1320/1321/1440` 正常 3D 与 2D 降级一致）** | **`PASS`（`RISK-01` 正式关闭：`390/761/820/900/1024/1120/1121/1320/1321/1440` 全 10 视口零重叠）** | `PENDING_DEVICE_VERIFICATION` | 修复前：`risk01_narrow_pad_820x900_overlap.png` 复现重叠；修复后（`8753448`）：全 10 个视口（含 `1120/1121/1320/1321 × 900` 边界）实测 0 重叠（nav/brand/panel/HUD），`elementFromPoint` 验证“恢复 3D”按钮 100% 可点击，`820×900` 与 `1321×900` 实测点击“恢复 3D”成功恢复 WebGL（`drawCalls=57/56`），WebGL 初始化失败 2D 降级同样 0 重叠且 0 控制台报错；证据见 `docs/audit/screenshots/risk01_fixed_*.png` |
 | **BV-12** | `M6A1B-01`–`M6A1B-03`, `VQ-08`, `ART-06` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测：9 个 GLB（`totalFetches=9`）驱动 12 个实例全员 `glb_loaded`（`104–119 FPS`、`dc=100–102`、`tri=28062–28100`、`jsHeap=13.7–27.3 MB`）；`ac_living`（制热 `#f59e0b`）与 `ac_bedroom`（制冷 `#0ea5e9`）独立并存，卧室暖光台灯与书房桌面设备贴合无穿帮；`prefer_2d` 起始页仅拉取主 `index` JS/CSS/favicon（零 3D/Three/GLB 请求），恢复 3D 后正常重建；Console 0 错 0 警，DormOS 请求 100% `127.0.0.1:4173`；证据见 `docs/audit/screenshots/m6_a1b_*.png` |
 | **BV-13** | `M6A2-01`–`M6A2-03`, `VQ-09`, `ART-06` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测：16 个 GLB（`totalFetches=16`）驱动 19 个实例全员 `glb_loaded`，经运行期/静态合并优化后实测 **`dc=79–83`**（达标 `< 90`）、`tri=38404–39852`、`148 FPS`、`jsHeap=15.5 MB`；电视 `晴空`/`海洋`/`未来` 切换零 Z-fighting、玄关鞋柜与地垫、客厅与露台绿植（零入水池）、车库充电桩外壳均贴合清晰；`prefer_2d` 起始页仅加载主包（零 3D/GLB 请求），恢复 3D 正常重建；Console 0 错 0 警，DormOS 请求 100% 本地；证据见 `docs/audit/screenshots/m6_a2_*.png` |
+| **BV-14** | `M6A3-01`–`M6A3-02`, `VQ-10`, `AST-08` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测：17 个 GLB（`totalFetches=17`）驱动 20 个实例全员 `glb_loaded`（`dc=70–83 < 90`、`tri=45808–49786`、`146 FPS`）；`dorm_ev_aero.glb` 解锁亮灯 `#fef08a`、上车显露乘员与座舱气流、出行 `away_hidden` 不可拾取、返程归家入库（`x=8.1`）与充电脉冲电缆精准衔接；Console 0 错 0 警，DormOS 请求 100% 本地；证据见 `docs/audit/screenshots/m6_a3_p0_*.png` |

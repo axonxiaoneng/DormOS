@@ -25,8 +25,9 @@
 | `public/models/decor/planter_living_aero.glb` | 客厅生态陶瓷绿植（`furniture_living_planter`） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `200,852 B`；`1` 网格 / `1` 材质 / `2,520` tris；`0.716 × 1.171 × 0.701 m` | 无署名义务 |
 | `public/models/decor/balcony_greenery_aero.glb` | 阳台露台竹丛与生态绿植（`balcony_greenery`） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `224,224 B`；`1` 网格 / `1` 材质 / `2,764` tris；`1.74 × 1.208 × 2.433 m` | 严格贴合露台西北侧，零侵入 `eco_water_pond` 水面 |
 | `public/models/appliances/wallbox_ev_charger.glb` | 车库智能充电桩外壳（`furniture_ev_wallbox`） | 同上 | DormOS 开发团队 | 项目原创（MIT） | `82,968 B`；`1` 网格 / `1` 材质 / `1,144` tris；`0.52 × 1.32 × 0.255 m` | 保留既有 `wallboxLed` 与充电电缆接口对齐 |
+| `public/models/vehicles/dorm_ev_aero.glb` | 专属车位智能纯电轿跑 `DormEV Aero 1`（`entity_dorm_ev_root`） | 项目原创自研（M6-A3 P0）；`scripts/generate_m6_a3_ev_asset.mjs` | DormOS 开发团队 | 项目原创（MIT） | `326,188 B`（`318.54 KB`）；`7` 网格（`ev_aero_body` + `ev_aero_glass_canopy` + `ev_aero_headlights` + 4 独立轮毂 `ev_wheel_{fl,fr,rl,rr}`）/ `4` 唯一几何体 / `4` 材质 / `6,604` tris；`3.54 × 1.23 × 1.528 m`，前向 `-X`、轮胎底面贴地 `Y=0` | 100% 原创无品牌版权/商标风险；兼容既有车内乘员、座舱空调气流、大灯锁车反馈、4 轮行进旋转与充电口电缆衔接 |
 
-> **M6-A1b / M6-A2 资产来源与合并优化说明**：全库 16 个 `.glb` 资产（合计 `2,528,804 B` ≈ `2.41 MiB`，驱动 19 个场景实例）均采用**项目原创、可复现脚本生成**（`scripts/generate_ac_glb.mjs`、`scripts/generate_m6_a1b_assets.mjs`、`scripts/generate_m6_a2_assets.mjs`），统一 Frutiger Aero 色板、零外部贴图（顶点色 PBR），并经单网格合并与运行期同材质合并将 PC 实测 Draw Calls 压降至 `79–83`。第二节外部候选仍保留，如后续获得授权文件可单文件替换。
+> **M6-A1b / M6-A2 / M6-A3 P0 资产来源与合并优化说明**：全库 17 个 `.glb` 资产（合计 `2,854,992 B` ≈ `2.72 MiB`，驱动 20 个场景实例）均采用**项目原创、可复现脚本生成**（`scripts/generate_ac_glb.mjs`、`scripts/generate_m6_a1b_assets.mjs`、`scripts/generate_m6_a2_assets.mjs`、`scripts/generate_m6_a3_ev_asset.mjs`），统一 Frutiger Aero 色板、零外部贴图（顶点色 PBR），并经单网格合并与运行期同材质合并将 PC 实测 Draw Calls 保持在 `70–83 < 90`。第二节外部候选仍保留，如后续获得授权文件可单文件替换。
 
 ---
 
