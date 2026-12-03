@@ -1,6 +1,6 @@
 # DormOS · 真实浏览器 / 设备验收清单（Browser & Device Verification Checklist v2.0）
 
-> **对应代码基线**：Day 5 竞赛交付最终基线（基于 Day 4 `f3c1eb0`：修复 Bug 3 人物躺床头朝向床头、Bug 4 拖拽视角后进入自主模式无晃动、新增无操作 5 秒自动进入自主模式并跟随；`109/109` 核心测试通过，PC `1440×900` 实测 `drawCalls=85 < 90`、`triangles=49790`、17 GLB / 20 实例全量就绪；完成手机与 PAD DevTools 模拟验证，物理真机维持 `PENDING_DEVICE_VERIFICATION`；既有 Batch A–D、M6-A1/A2/A3 P0、Day 4 与 `RISK-01` 基线保持有效）  
+> **对应代码基线**：Day 6 实机验收问题修复与人物行为完善（基于 Day 5 `96a8142`：完成手机最小视口 3D 全景适配、Bottom Sheet 拖动零闪烁修复、客厅沙发观影坐姿、统一 `SceneCollisionWorld` 家具碰撞与防床穿模、5 秒自动跟随与 `manualHoldActive` 触发规则细化、以及 iPad Safari 地面灯光彩色噪点修复；`115/115` 核心测试通过，PC/PAD 实测 `drawCalls=77–85 < 90`、17 GLB / 20 实例全量就绪，物理真机仍维持 `PENDING_DEVICE_VERIFICATION`；既有 Batch A–D、M6-A1/A2/A3 P0、Day 4–5 与 `RISK-01` 基线保持有效）  
 > **风险编号口径**：严格采用 `DOC-01` 统一风险编号表（`RISK-01`–`RISK-08`），绝不覆盖原始审计定义。  
 > **三类验证环境严格区分（绝不混为一谈）**：
 > 1. **`PC 桌面浏览器实测`**：在本机真实 Chrome 158（WebGL2）运行 `npm run preview` / `npm run dev` 的实机验证；
@@ -162,6 +162,49 @@
   1. 在 Chrome DevTools 开启触控与视口模拟，分别检查手机竖屏（`390×844`）、手机横屏（`844×390`）、PAD 竖屏（`820×1180`）与 PAD 横屏（`1024×768`）的横向溢出、控件排布、Bottom Sheet 收展、单指平移退出跟随及双指捏合缩放/旋转手势；
   2. 切回 PC `1440×900` 进行终检：确认 2D↔3D 正常、DormEV `away → home` 状态与 `glb_loaded` 正常、Draw Calls `85 < 90`、`triangles=49790`、17 GLB / 20 实例全量就绪且 Console 0 条报错/警告。
 
+### BV-21 · Day 6 问题一：手机最小视口下 3D 全场景完整显示
+- **关联项**：`D6-01`、`VQ-13`
+- **当前状态**：DevTools `320×568` 模拟 **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 将手机浏览器/DevTools 缩窄至 `320×568` 竖屏并切至公寓总览；
+  2. 确认整栋 3D 公寓（含左下生态露台、客厅、玄关、卧室、书房与车库）左右与上下均完整可见，无横向滚动条、无裁切或异常畸变。
+
+### BV-22 · Day 6 问题二：拖动 Bottom Sheet 小横条时 3D 视图稳定无闪烁/消失
+- **关联项**：`D6-02`、`VQ-13`
+- **当前状态**：DevTools `390×844` 模拟 **`PASS`**（全程 `resizeDelta=0`）；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 在手机竖屏（`390×844`）按住 Bottom Sheet 顶部小横条连续上拉展开、下拉收起及往返拖动；
+  2. 确认拖动过程中 3D Canvas 不发生重复 Resize、不闪烁、不白屏或消失，松手后吸顶/回弹流畅且面板交互正常。
+
+### BV-23 · Day 6 问题三：客厅人物坐于沙发面向电视
+- **关联项**：`D6-03`、`VQ-13`
+- **当前状态**：PC Chrome 实测 **`PASS`**；物理手机 / PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 切换至客厅居家场景或移动人物至客厅（`idle` / `walking` 到达后），确认人物以坐姿落在 L 形沙发贵妃榻上、正面与身体朝向客厅电视；
+  2. 切换至书房学习或卧室休息再返回客厅，确认起立寻路、就座及朝向均正常恢复。
+
+### BV-24 · Day 6 问题四：统一家具碰撞约束与床附近零穿模
+- **关联项**：`D6-04`、`VQ-13`
+- **当前状态**：自动化 + PC Chrome 实测 **`PASS`**；物理手机 / PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 触发人物从客厅/书房走往卧室上床休息（`resting`），以及起床返回客厅沙发或书房座椅；
+  2. 确认人物沿床右侧安全过道绕行上下床、不穿床垫或床头柜/沙发茶几、不卡死且原有躺床/学习坐姿正常。
+
+### BV-25 · Day 6 问题五：无操作 5 秒自动自主模式的触发规则细化
+- **关联项**：`D6-05`、`VQ-13`
+- **当前状态**：PC Chrome 实测 **`PASS`**；物理手机 / PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 首屏（非主动 `manualHoldActive`）等待 5 秒不操作，确认仍自动进入自主模式并跟随；
+  2. 点击 `手动` 并切换场景或移动人物房间/活动（例如前往客厅或书房），停止操作等待 6 秒以上，确认保持 `手动` 不自动切回自主；
+  3. 切回 `自主中` 后拖拽/旋转 3D 视角打断跟随，静置 5 秒以上确认重新正常恢复 `FollowHuman` 默认视角。
+
+### BV-26 · Day 6 问题六：Safari iPad 端灯光照射地面彩色噪点缓解
+- **关联项**：`D6-06`、`VQ-13`
+- **当前状态**：PC Chrome & PAD `1024×768` 模拟 **`PASS`**；**真实 iPad Safari 硬件复测 `PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 在真实 iPad Safari 下开启客厅、书房、玄关及卧室灯光，拖动缩放观察地板与地毯光斑；
+  2. 确认灯光柔和无异常彩色小点噪点，同时不破坏原有日夜光照与阴影层次。
+
 ---
 
 ## 三、Batch D 实机验收签核总表（2026-11-29 PC 浏览器与 DevTools 实测回填）
@@ -195,3 +238,9 @@
 | **BV-18** | `D5-02`, `VQ-12` | **`PASS`** | **纳入 `BV-20` 模拟验证** | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 3 轮自由拖拽切入自主实测：无来回晃动与回弹，稳定收敛为 `自主中` / `FollowHuman` / `zoom=1.22` / `yaw=0.0°` / `pitch=0.0°` |
 | **BV-19** | `D5-03`, `VQ-12` | **`PASS`** | **纳入 `BV-20` 模拟验证** | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测：2.6s 滚轮有效操作后 3.0s 仍保持 `manual/Manual`；静置 6.2s（含 1Hz 时钟运行）自动进入 `自主中/FollowHuman/1.22/0.0/0.0`；手动旋转至 `-49.9°` 后再静置 6.0s 再次稳定自动进入 |
 | **BV-20** | `VQ-12` | **`PASS`** | **`PASS`（4 组 DevTools 模拟视口；`844×390` 记 P2 `hudOverlapNav=true`）** | **`PENDING_DEVICE_VERIFICATION`** | DevTools 触控模拟：`390×844`（`scrollWidth=390`、`dc=47`、捏合 `1.56→2.40`、单指平移切 `Manual`、Bottom Sheet 正常）、`820×1180`（零重叠）、`1024×768`（`dc=84`、双指旋转 `yaw=23.7°` 切 `Manual`、零重叠）、`844×390`（`overflowX=false`，宽度 `>760` 触发侧边栏致 `hudOverlapNav=true` 轻微 P2）；PC `1440×900` 终检 `ok2D=true`、`dc=85`、`tri=49790`、17 GLB / 20 实例全 `glb_loaded`、DormEV `away→home` 正常、Console 0 消息；证据见 `docs/audit/screenshots/day5_{sim_phone_390x844,sim_pad_1024x768,final_overview_1440x900}.png` |
+| **BV-21** | `D6-01`, `VQ-13` | **`PASS`** | **`PASS`（`320×568`）** | **`PENDING_DEVICE_VERIFICATION`** | DevTools `320×568` 最小竖屏实测：`scrollWidth=320`、`overflowX=false`、`dc=80`、`cameraMode=Overview`，整栋 3D 公寓完整可见零裁切；证据见 `docs/audit/screenshots/day6_mobile_min_320x568.png` |
+| **BV-22** | `D6-02`, `VQ-13` | `NOT_APPLICABLE` | **`PASS`（`390×844`）** | **`PENDING_DEVICE_VERIFICATION`** | DevTools `390×844` 连续上拉 12 步（panel `60→324→440px`）+ 下拉 10 步 + 展开收起：全程 `canvasHeight=684` 恒定不变、`resizeDelta=0`、WebGL 无闪烁不消失、`dc=78`；证据见 `docs/audit/screenshots/day6_mobile_sheet_drag_390x844.png` |
+| **BV-23** | `D6-03`, `VQ-13` | **`PASS`** | **`PASS`（`1024×768`）** | **`PENDING_DEVICE_VERIFICATION`** | Chrome 实测客厅居家人物落座于 L 形沙发 `(5.58, 0.50, 7.18)`、朝向客厅电视 `(9.91, 7.4)`、`poseKind=sitting_sofa`，书房/卧室往返恢复准确、`dc=83`；证据见 `docs/audit/screenshots/day6_living_sofa_tv.png` |
+| **BV-24** | `D6-04`, `VQ-13` | **`PASS`** | **`PASS`（`1024×768`）** | **`PENDING_DEVICE_VERIFICATION`** | Chrome 实测客厅沙发 → 卧室睡眠（`resting / lying_bed (2.7, 0.78, 2.35)`）→ 返回客厅沙发全路径 `remainingWaypoints=0` / `pathBlocked=false`，绕行床边过道 `(4.72, 2.65)` 全程零穿模 |
+| **BV-25** | `D6-05`, `VQ-13` | **`PASS`** | **`PASS`（`1024×768`）** | **`PENDING_DEVICE_VERIFICATION`** | Chrome 实测首屏静置 5s 正常入自主跟随；进 `手动` 并移动至客厅后静置 `6.2s` 保持 `手动` 不回切；点击 `自主中` 后右键拖动自由视角 `yaw=-25.6°`，静置 `5.8s` 再次稳定恢复 `FollowHuman / yaw=0.0° / pitch=0.0°` |
+| **BV-26** | `D6-06`, `VQ-13` | **`PASS`** | **`PASS`（`1024×768`）** | **`PENDING_DEVICE_VERIFICATION`（真机 iPad Safari 需复测）** | PC `1440×900`（`dc=77–85`）与 PAD `1024×768`（`dc=81`、`tri=48986`、Console 0 消息）开启全屋灯光地面光斑均平滑柔和；底层改用 `NeutralToneMapping` + `precision:highp` + 无 Mipmap 线性 `DataTexture` 光斑（边缘 Alpha 0）+ `normalBias=0.035`，物理 iPad Safari 待真机复核；证据见 `docs/audit/screenshots/day6_pad_lights_1024x768.png` |
