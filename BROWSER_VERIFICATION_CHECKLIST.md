@@ -1,6 +1,6 @@
 # DormOS · 真实浏览器 / 设备验收清单（Browser & Device Verification Checklist v2.0）
 
-> **对应代码基线**：Day 4 全量回归与交互 Bug 修复（基于 M6-A3 P0 `e256fb8`：完成 Bug 1 拖拽灯光/地板 Z-fighting 频闪修复与 Bug 2 自由视角 360° 环绕 + 跟随模式默认视角恢复修复，全量 17 GLB / 20 实例保持 `drawCalls=80–84 < 90`、`140 FPS`；既有 Batch A–D、M6-A1/A2/A3 P0 与 `RISK-01` 基线保持有效）  
+> **对应代码基线**：Day 5 竞赛交付最终基线（基于 Day 4 `f3c1eb0`：修复 Bug 3 人物躺床头朝向床头、Bug 4 拖拽视角后进入自主模式无晃动、新增无操作 5 秒自动进入自主模式并跟随；`109/109` 核心测试通过，PC `1440×900` 实测 `drawCalls=85 < 90`、`triangles=49790`、17 GLB / 20 实例全量就绪；完成手机与 PAD DevTools 模拟验证，物理真机维持 `PENDING_DEVICE_VERIFICATION`；既有 Batch A–D、M6-A1/A2/A3 P0、Day 4 与 `RISK-01` 基线保持有效）  
 > **风险编号口径**：严格采用 `DOC-01` 统一风险编号表（`RISK-01`–`RISK-08`），绝不覆盖原始审计定义。  
 > **三类验证环境严格区分（绝不混为一谈）**：
 > 1. **`PC 桌面浏览器实测`**：在本机真实 Chrome 158（WebGL2）运行 `npm run preview` / `npm run dev` 的实机验证；
@@ -133,6 +133,35 @@
   1. 在总览或手动自由视角下持续旋转超过 180°（`179.3°`）并越过整圈至 `531.3°`，确认 360° 全向环绕流畅且背面建筑/家具/设备无穿帮；
   2. 分别从 `360°+` 及多组不同偏航/俯仰角（`120.4°/-11.5°`、`−160.4°/+15.0°`、`249.2°/+10.2°`、`−105.2°/−12.5°`、`185.3°/0.0°`）点击“跟随”，连续往返切换 5 轮，确认均精确恢复 `FollowHuman`、`1.22×`、`yawOffset=0.0°`、`pitchOffset=0.0°` 且 0 累积漂移；在 `FollowHuman` 下右键旋转可顺畅切回自由视角（`Manual`）。
 
+### BV-17 · Day 5 Bug 3：人物躺床头朝向床头且无穿模悬空
+- **关联项**：`D5-01`、`VQ-12`
+- **当前状态**：PC 实测 **`PASS`**；物理手机 / PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 将模拟时间推进至夜间睡眠日程（实测 `22:40` 卧室休息），确认人物以仰卧姿态躺于床垫上方，头部位于北侧（`-Z`）枕头处、面部朝上，双腿伸向床尾（`+Z`）；
+  2. 多角度旋转观察床垫接触面，确认不穿模、不悬空，唤醒或日程切换后站立/寻路姿态正常。
+
+### BV-18 · Day 5 Bug 4：拖拽自由视角后进入自主模式无晃动跳变
+- **关联项**：`D5-02`、`VQ-12`
+- **当前状态**：PC 实测 **`PASS`**；物理手机 / PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 从跟随状态拖拽/右键旋转进入自由视角，紧接着点击“自主”，确认相机沿单条平滑过渡收敛至预设跟随视角（`自主中`、`FollowHuman`、`1.22×`、`yaw=0.0°`、`pitch=0.0°`），不出现来回摆动或滞后 pan 回弹；
+  2. 连续执行 3 轮以上拖拽 → 进入自主切换，结果完全一致。
+
+### BV-19 · Day 5 Feature 2：无操作 5 秒自动进入自主模式并开启跟随
+- **关联项**：`D5-03`、`VQ-12`
+- **当前状态**：PC 实测 **`PASS`**；物理手机 / PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 在 3D 场景中手动操作进入手动视角，在 5 秒内再次输入有效交互（实测于 2.6s 触发滚轮缩放，直至距上次操作 3.0s 仍保持 `manual / Manual`），确认未提前触发；
+  2. 停止所有用户交互等待满 5 秒以上（实测 6.2s），期间 1Hz 内部时钟与人物自主/动画持续运行，确认自动进入 `自主中` 且 `FollowHuman / 1.22× / yaw=0.0° / pitch=0.0°`；
+  3. 手动旋转打断为自由视角（实测 `yaw=-49.9°`），再次静止 6.0s，确认再次正常自动恢复自主并跟随。
+
+### BV-20 · Day 5 手机 / PAD DevTools 模拟环境与 PC 终检（真机仍待实测）
+- **关联项**：`VQ-12`
+- **当前状态**：PC 与 DevTools 模拟 **`PASS`（`844×390` 横屏记 P2 轻微 HUD/Nav 重叠）**；物理手机 / PAD 真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：
+  1. 在 Chrome DevTools 开启触控与视口模拟，分别检查手机竖屏（`390×844`）、手机横屏（`844×390`）、PAD 竖屏（`820×1180`）与 PAD 横屏（`1024×768`）的横向溢出、控件排布、Bottom Sheet 收展、单指平移退出跟随及双指捏合缩放/旋转手势；
+  2. 切回 PC `1440×900` 进行终检：确认 2D↔3D 正常、DormEV `away → home` 状态与 `glb_loaded` 正常、Draw Calls `85 < 90`、`triangles=49790`、17 GLB / 20 实例全量就绪且 Console 0 条报错/警告。
+
 ---
 
 ## 三、Batch D 实机验收签核总表（2026-11-29 PC 浏览器与 DevTools 实测回填）
@@ -162,3 +191,7 @@
 | **BV-14** | `M6A3-01`–`M6A3-02`, `VQ-10`, `AST-08` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测：17 个 GLB（`totalFetches=17`）驱动 20 个实例全员 `glb_loaded`（`dc=70–83 < 90`、`tri=45808–49786`、`146 FPS`）；`dorm_ev_aero.glb` 解锁亮灯 `#fef08a`、上车显露乘员与座舱气流、出行 `away_hidden` 不可拾取、返程归家入库（`x=8.1`）与充电脉冲电缆精准衔接；Console 0 错 0 警，DormOS 请求 100% 本地；证据见 `docs/audit/screenshots/m6_a3_p0_*.png` |
 | **BV-15** | `D4-01`, `VQ-11` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测对比：修复前同脚本拖拽旋转 `12×12` 像素震荡命中为全灯 `227`（右键 `439`）/单灯 `194`/全关 `99`、夜间全灯 `155+`；修复后降至日间全灯 **`13`** / 单灯 **`10`** / 全关 **`10`**、夜间全灯 **`12`**（最大幅值 `4.9`，仅边缘视差且零 `[232,243,232]` 频闪尖峰），拖拽后灯具开关与色温亮度正常；证据见 `docs/audit/screenshots/day4_bug1_night_lights_on.png` |
 | **BV-16** | `D4-02`, `VQ-11` | **`PASS`** | **`PASS`（`390×844` 仅布局复查）** | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测：自由视角可连续 360°+ 环绕（实测 `179.3°` 背面视图与 `531.3°` 越圈无穿帮）；从 `531.3°` 及 5 组异向异俯仰自由视角点击 `跟随`，全部精准收敛为 `FollowHuman` / `1.22×` / `yaw=0.0°` / `pitch=0.0°`（0 漂移），`FollowHuman` 右键旋转顺畅切回 `Manual`；全量 17 GLB / 20 实例经 2D↔3D 重挂载后 `dc=80–84 < 90`、`140 FPS`、`tri=49084`、Console 0 错 0 警；另完成 `390×844` DevTools 视口布局复查；证据见 `docs/audit/screenshots/day4_{bug2_free_orbit_180,bug2_follow_restored,responsive_mobile_390x844}.png` |
+| **BV-17** | `D5-01`, `VQ-12` | **`PASS`** | **纳入 `BV-20` 模拟验证** | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测 `22:40` 夜间卧室休息：人物头部朝向床头（`-Z` 枕头）且仰卧贴合床垫、双腿朝向床尾，无穿模无悬空，起床及寻路正常；证据见 `docs/audit/screenshots/day5_bug3_bed_head_aligned.png` |
+| **BV-18** | `D5-02`, `VQ-12` | **`PASS`** | **纳入 `BV-20` 模拟验证** | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 3 轮自由拖拽切入自主实测：无来回晃动与回弹，稳定收敛为 `自主中` / `FollowHuman` / `zoom=1.22` / `yaw=0.0°` / `pitch=0.0°` |
+| **BV-19** | `D5-03`, `VQ-12` | **`PASS`** | **纳入 `BV-20` 模拟验证** | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测：2.6s 滚轮有效操作后 3.0s 仍保持 `manual/Manual`；静置 6.2s（含 1Hz 时钟运行）自动进入 `自主中/FollowHuman/1.22/0.0/0.0`；手动旋转至 `-49.9°` 后再静置 6.0s 再次稳定自动进入 |
+| **BV-20** | `VQ-12` | **`PASS`** | **`PASS`（4 组 DevTools 模拟视口；`844×390` 记 P2 `hudOverlapNav=true`）** | **`PENDING_DEVICE_VERIFICATION`** | DevTools 触控模拟：`390×844`（`scrollWidth=390`、`dc=47`、捏合 `1.56→2.40`、单指平移切 `Manual`、Bottom Sheet 正常）、`820×1180`（零重叠）、`1024×768`（`dc=84`、双指旋转 `yaw=23.7°` 切 `Manual`、零重叠）、`844×390`（`overflowX=false`，宽度 `>760` 触发侧边栏致 `hudOverlapNav=true` 轻微 P2）；PC `1440×900` 终检 `ok2D=true`、`dc=85`、`tri=49790`、17 GLB / 20 实例全 `glb_loaded`、DormEV `away→home` 正常、Console 0 消息；证据见 `docs/audit/screenshots/day5_{sim_phone_390x844,sim_pad_1024x768,final_overview_1440x900}.png` |
