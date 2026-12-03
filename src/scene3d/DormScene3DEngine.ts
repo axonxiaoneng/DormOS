@@ -41,6 +41,10 @@ import type {
   WeatherKind,
 } from '../types/dormos';
 import {
+  createGlbAssetRegistry,
+  type GlbAssetRegistry,
+} from './assets/gltfAssetLoader';
+import {
   buildProceduralApartment,
   type ProceduralApartmentRig,
 } from './builders/apartmentBuilder';
@@ -241,6 +245,7 @@ export class DormScene3DEngine {
   private readonly handleContextLostBound: (e: Event) => void;
   private readonly handleContextRestoredBound: () => void;
   private readonly initOverrides?: DormScene3DInitOverrides;
+  private assetRegistry: GlbAssetRegistry | null = null;
 
   constructor(options: DormScene3DEngineOptions) {
     this.container = options.container;
@@ -313,25 +318,46 @@ export class DormScene3DEngine {
         180,
       );
 
-      // Build M6.2/M6.3 procedural apartment, 10 interactive smart devices, and 3D human/EV entities.
+      // Shared reference-counted GLB asset registry for M6-A1b multi-instance ACs, lamps, & furniture
+      this.assetRegistry = createGlbAssetRegistry();
+      const refreshAssetTelemetryAndRender = () => {
+        if (this.disposed) return;
+        if (this.canvas) {
+          if (this.devicesRig) {
+            this.canvas.dataset.deviceVisuals = JSON.stringify(
+              this.devicesRig.getVisualTelemetry(),
+            );
+          }
+          if (this.apartmentRig) {
+            this.canvas.dataset.furnitureAssets = JSON.stringify(
+              this.apartmentRig.getFurnitureAssetStates(),
+            );
+          }
+          if (this.assetRegistry) {
+            this.canvas.dataset.assetRegistryStats = JSON.stringify(
+              this.assetRegistry.getStats(),
+            );
+          }
+        }
+        if (this.shouldRunLoop()) {
+          this.renderSingleFrame(0);
+        }
+      };
+
+      // Build M6.2/M6.3/M6-A1b apartment, 10 interactive smart devices, and 3D human/EV entities.
       // Attach each rig immediately after creation so partial init failure rolls back cleanly (RISK-03).
       this.apartmentRig = this.initOverrides?.buildApartment
         ? this.initOverrides.buildApartment()
-        : buildProceduralApartment();
+        : buildProceduralApartment({
+            assetRegistry: this.assetRegistry,
+            onFurnitureAssetStateChange: refreshAssetTelemetryAndRender,
+          });
       this.scene.add(this.apartmentRig.root);
       this.devicesRig = this.initOverrides?.buildDevices
         ? this.initOverrides.buildDevices()
         : buildProceduralDevices({
-            onAcLivingAssetStateChange: () => {
-              if (!this.disposed && this.canvas && this.devicesRig) {
-                this.canvas.dataset.deviceVisuals = JSON.stringify(
-                  this.devicesRig.getVisualTelemetry(),
-                );
-              }
-              if (!this.disposed && this.shouldRunLoop()) {
-                this.renderSingleFrame(0);
-              }
-            },
+            assetRegistry: this.assetRegistry,
+            onExternalAssetStateChange: refreshAssetTelemetryAndRender,
           });
       this.scene.add(this.devicesRig.root);
       this.entitiesRig = this.initOverrides?.buildEntities
@@ -340,6 +366,16 @@ export class DormScene3DEngine {
       this.scene.add(this.entitiesRig.root);
 
       this.applyVisualState(true);
+      if (this.canvas && this.apartmentRig) {
+        this.canvas.dataset.furnitureAssets = JSON.stringify(
+          this.apartmentRig.getFurnitureAssetStates(),
+        );
+      }
+      if (this.canvas && this.assetRegistry) {
+        this.canvas.dataset.assetRegistryStats = JSON.stringify(
+          this.assetRegistry.getStats(),
+        );
+      }
       this.snapCameraToState(initialCameraState);
       this.lastTransitionId = initialCameraState.transitionId;
       this.resize();
@@ -1098,19 +1134,6 @@ export class DormScene3DEngine {
     const seenLights = new Set<Light>();
     const seenInstancedMeshes = new Set<InstancedMesh>();
 
-    if (this.scene) {
-      disposeObjectTree(
-        this.scene,
-        seenGeometries,
-        seenMaterials,
-        seenTextures,
-        seenLights,
-        seenInstancedMeshes,
-      );
-      this.scene.clear();
-      this.scene = null;
-    }
-
     if (this.apartmentRig) {
       this.apartmentRig.disposeResources(
         seenMaterials,
@@ -1140,6 +1163,29 @@ export class DormScene3DEngine {
         seenInstancedMeshes,
       );
       this.entitiesRig = null;
+    }
+    if (this.assetRegistry) {
+      this.assetRegistry.pruneUnused({
+        geometries: seenGeometries,
+        materials: seenMaterials,
+        textures: seenTextures,
+        lights: seenLights,
+        instancedMeshes: seenInstancedMeshes,
+      });
+      this.assetRegistry = null;
+    }
+
+    if (this.scene) {
+      disposeObjectTree(
+        this.scene,
+        seenGeometries,
+        seenMaterials,
+        seenTextures,
+        seenLights,
+        seenInstancedMeshes,
+      );
+      this.scene.clear();
+      this.scene = null;
     }
     this.camera = null;
 

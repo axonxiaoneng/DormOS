@@ -33,8 +33,11 @@ import type {
 } from '../../types/dormos';
 import type { ProceduralBuilderOptions } from './apartmentBuilder';
 import {
+  createGlbAssetRegistry,
   loadGlbAssetWithAbort,
+  scheduleDeferredAssetTask,
   type GlbAlignmentSpec,
+  type GlbAssetRegistry,
   type LoadGlbOptions,
   type LoadGlbResult,
   type OwnedGlbAssetHandle,
@@ -47,16 +50,21 @@ import {
   mergeColoredGeometries,
 } from './geometryUtils';
 
-export type AcExternalAssetState =
+export type ExternalAssetState =
   | 'procedural'
   | 'loading'
   | 'glb_loaded'
   | 'fallback_error';
 
-/** Local offline GLB asset path for M6-A1a ac_living pilot (0 external CDN) */
-export const AC_LIVING_GLB_URL = './models/appliances/ac_wall_unit.glb';
+export type AcExternalAssetState = ExternalAssetState;
 
-/** Immutable spatial contract & wall-mount alignment spec for ac_living */
+/** Local offline GLB asset paths (0 external CDN) */
+export const AC_WALL_UNIT_GLB_URL = './models/appliances/ac_wall_unit.glb';
+export const AC_LIVING_GLB_URL = AC_WALL_UNIT_GLB_URL;
+export const LAMP_TABLE_GLB_URL = './models/lighting/lamp_table_aero.glb';
+export const LAMP_PENDANT_GLB_URL = './models/lighting/lamp_pendant_aero.glb';
+
+/** Immutable spatial contract & wall-mount alignment spec for ac_living (north interior partition wall, facing +Z) */
 export const AC_LIVING_ALIGNMENT_SPEC: GlbAlignmentSpec = {
   maxSize: [2.1, 0.62, 0.48],
   anchor: [7.35, 2.08, 5.18],
@@ -73,16 +81,126 @@ export const AC_LIVING_ALIGNMENT_SPEC: GlbAlignmentSpec = {
   },
 };
 
+/** Immutable spatial contract & wall-mount alignment spec for ac_bedroom (west perimeter wall x=0.11, rotated +90° Y facing +X) */
+export const AC_BEDROOM_ALIGNMENT_SPEC: GlbAlignmentSpec = {
+  maxSize: [0.46, 0.58, 1.95],
+  anchor: [0.24, 2.52, 2.55],
+  mountMode: 'wall_west',
+  mountPlaneCoord: 0.11,
+  rotationRad: [0, Math.PI / 2, 0],
+  contractBounds: {
+    minX: 0.105,
+    maxX: 0.89,
+    minY: 1.97,
+    maxY: 3.07,
+    minZ: 1.325,
+    maxZ: 3.775,
+  },
+};
+
+/** Immutable spatial contracts & alignment specs for all 4 Aero smart light GLB fixtures */
+export const LIGHT_GLB_SPECS: Record<
+  'light_living' | 'light_bedroom' | 'light_study' | 'light_entryway',
+  { url: string; alignment: GlbAlignmentSpec }
+> = {
+  light_bedroom: {
+    url: LAMP_TABLE_GLB_URL,
+    alignment: {
+      maxSize: [0.42, 0.5, 0.42],
+      anchor: [4.9, 0.94, 1.5],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.66, // flush on bedroom nightstand top
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 4.5,
+        maxX: 5.3,
+        minY: 0.65,
+        maxY: 1.4,
+        minZ: 1.12,
+        maxZ: 1.88,
+      },
+    },
+  },
+  light_study: {
+    url: LAMP_TABLE_GLB_URL,
+    alignment: {
+      maxSize: [0.42, 0.52, 0.42],
+      anchor: [7.9, 1.24, 1.45],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.975, // flush on study desk glass top
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 7.52,
+        maxX: 8.45,
+        minY: 0.96,
+        maxY: 1.75,
+        minZ: 1.0,
+        maxZ: 2.0,
+      },
+    },
+  },
+  light_living: {
+    url: LAMP_PENDANT_GLB_URL,
+    alignment: {
+      maxSize: [0.66, 0.26, 0.66],
+      anchor: [7.5, 2.75, 7.35],
+      mountMode: 'center',
+      mountPlaneCoord: 2.75,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 6.95,
+        maxX: 8.05,
+        minY: 2.2,
+        maxY: 3.25,
+        minZ: 6.8,
+        maxZ: 7.9,
+      },
+    },
+  },
+  light_entryway: {
+    url: LAMP_PENDANT_GLB_URL,
+    alignment: {
+      maxSize: [0.5, 0.22, 0.5],
+      anchor: [2.0, 2.28, 5.8],
+      mountMode: 'center',
+      mountPlaneCoord: 2.28,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 1.35,
+        maxX: 2.65,
+        minY: 1.8,
+        maxY: 2.85,
+        minZ: 5.15,
+        maxZ: 6.45,
+      },
+    },
+  },
+};
+
 export interface DevicesBuilderOptions extends ProceduralBuilderOptions {
-  /** Optional custom async loader for M6-A1a ac_living GLB (defaults to offline fetch+GLTFLoader in browser) */
+  /** Shared reference-counted GLB asset registry for multi-instance reuse (M6-A1b) */
+  assetRegistry?: GlbAssetRegistry;
+  /** Optional generic async GLB loader override (used for dual-AC & lamp testing) */
+  loadGlbAsset?: (
+    url: string,
+    options: LoadGlbOptions,
+  ) => Promise<LoadGlbResult>;
+  /** Legacy M6-A1a single-asset override (upgrades ac_living only when provided alone in Node tests) */
   loadAcLivingAsset?: (
     url: string,
     options: LoadGlbOptions,
   ) => Promise<LoadGlbResult>;
   /** Disable automatic browser GLB fetch when needed (e.g. strict procedural-only checks) */
   disableExternalAssets?: boolean;
+  /** Execute deferred Tier-2 loads immediately (0ms delay, ideal for deterministic tests) */
+  immediateAssetLoads?: boolean;
   /** Invoked when ac_living transitions between procedural placeholder, loaded GLB, or fallback */
   onAcLivingAssetStateChange?: (state: AcExternalAssetState) => void;
+  /** Invoked when any device GLB asset (AC or smart lamp) transitions state */
+  onExternalAssetStateChange?: (
+    deviceId: string,
+    state: ExternalAssetState,
+  ) => void;
 }
 
 export interface DevicePickMeta {
@@ -101,6 +219,7 @@ export interface DeviceVisualTelemetry {
       pointLightIntensity: number;
       poolVisible: boolean;
       poolScale: number;
+      assetState: ExternalAssetState;
     }
   >;
   acs: Record<
@@ -167,6 +286,8 @@ export interface ProceduralDevicesRig {
     weather: WeatherKind,
   ) => void;
   getVisualTelemetry: () => DeviceVisualTelemetry;
+  /** Independently disposes a single device's GLB asset instance without affecting sibling instances */
+  disposeDeviceAssetInstance: (deviceId: string) => void;
   disposeResources: (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
@@ -187,6 +308,9 @@ interface LightRig {
   currentOn: boolean;
   currentBrightness: number;
   currentColorTemp: number;
+  assetState: ExternalAssetState;
+  externalHandle: OwnedGlbAssetHandle | null;
+  externalShadeMat: MeshStandardMaterial | null;
 }
 
 interface AcRig {
@@ -453,10 +577,53 @@ export function buildProceduralDevices(
     city: null,
   };
 
-  let acLivingAbortController: AbortController | null = null;
-  const externalAssetHandles: OwnedGlbAssetHandle[] = [];
+  const deviceAbortControllers = new Map<string, AbortController>();
+  const deviceAssetHandles = new Map<string, OwnedGlbAssetHandle>();
+  const lightRigs: Record<string, LightRig> = {};
+  const acRigs: Record<string, AcRig> = {};
+
+  const notifyDeviceAssetState = (
+    deviceId: string,
+    state: ExternalAssetState,
+  ) => {
+    if (deviceId === 'ac_living') {
+      options?.onAcLivingAssetStateChange?.(state);
+    }
+    options?.onExternalAssetStateChange?.(deviceId, state);
+  };
 
   let resourcesDisposed = false;
+  const disposeDeviceAssetInstance = (deviceId: string) => {
+    const controller = deviceAbortControllers.get(deviceId);
+    if (controller) {
+      controller.abort();
+      deviceAbortControllers.delete(deviceId);
+    }
+    const handle = deviceAssetHandles.get(deviceId);
+    if (handle) {
+      handle.dispose();
+      deviceAssetHandles.delete(deviceId);
+    }
+    const acRig = acRigs[deviceId];
+    if (acRig) {
+      acRig.externalHandle = null;
+      acRig.externalChassisMat = null;
+      acRig.assetState = 'procedural';
+      if (!resourcesDisposed) {
+        acRig.bodyMesh.visible = true;
+      }
+    }
+    const lightRig = lightRigs[deviceId];
+    if (lightRig) {
+      lightRig.externalHandle = null;
+      lightRig.externalShadeMat = null;
+      lightRig.assetState = 'procedural';
+      if (!resourcesDisposed) {
+        lightRig.bulbMesh.visible = true;
+      }
+    }
+  };
+
   const disposeResources = (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
@@ -469,10 +636,10 @@ export function buildProceduralDevices(
     }
     resourcesDisposed = true;
 
-    if (acLivingAbortController) {
-      acLivingAbortController.abort();
-      acLivingAbortController = null;
+    for (const controller of deviceAbortControllers.values()) {
+      controller.abort();
     }
+    deviceAbortControllers.clear();
 
     const geos = seenGeometries ?? new Set<BufferGeometry>();
     const mats = seenMaterials ?? new Set<Material>();
@@ -480,9 +647,9 @@ export function buildProceduralDevices(
     const lights = seenLights ?? new Set<Light>();
     const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
 
-    disposeObjectTree(root, geos, mats, texs, lights, instanced);
-
-    for (const handle of externalAssetHandles) {
+    // Dispose GLB handles FIRST so each handle detaches its subtree and decrements shared
+    // blueprint refCounts properly without disposeObjectTree touching still-alive sibling buffers.
+    for (const handle of deviceAssetHandles.values()) {
       handle.dispose({
         geometries: geos,
         materials: mats,
@@ -491,7 +658,9 @@ export function buildProceduralDevices(
         instancedMeshes: instanced,
       });
     }
-    externalAssetHandles.length = 0;
+    deviceAssetHandles.clear();
+
+    disposeObjectTree(root, geos, mats, texs, lights, instanced);
 
     const ownedTextures = [
       glowTexture,
@@ -608,8 +777,6 @@ export function buildProceduralDevices(
     },
   ];
 
-  const lightRigs: Record<string, LightRig> = {};
-
   for (const cfg of lightConfigs) {
     const bulbMat = new MeshStandardMaterial({
       color: 0xffffff,
@@ -682,14 +849,15 @@ export function buildProceduralDevices(
       currentOn: true,
       currentBrightness: 75,
       currentColorTemp: 4500,
+      assetState: 'procedural',
+      externalHandle: null,
+      externalShadeMat: null,
     };
   }
 
   // =========================================================================
   // 2. TWO SMART AIR CONDITIONERS (Living + Bedroom) with Animated Airflow
   // =========================================================================
-  const acRigs: Record<string, AcRig> = {};
-
   const createAcUnit = (
     deviceId: string,
     roomId: RoomId,
@@ -795,8 +963,44 @@ export function buildProceduralDevices(
     'z',
   );
 
-  // M6-A1a Single-Asset GLB Pilot: asynchronously upgrade ONLY `ac_living` while keeping
-  // procedural bodyMesh as t=0 placeholder & guaranteed error fallback, preserving LED, airflow, and hitbox.
+  // M6-A1b Multi-Instance GLB Upgrades:
+  // - Dual ACs (ac_living + ac_bedroom) share `ac_wall_unit.glb` via GlbAssetRegistry (Tier 1)
+  // - 4 Smart Lamps share `lamp_table_aero.glb` & `lamp_pendant_aero.glb` (Tier 2 deferred)
+  // Procedural meshes stay visible at t=0 and act as guaranteed per-device error fallbacks.
+  const applyLightVisuals = (rig: LightRig) => {
+    const hex = kelvinToHex(rig.currentColorTemp);
+    const ratio = rig.currentOn ? Math.max(0.12, rig.currentBrightness / 100) : 0;
+
+    if (rig.currentOn) {
+      rig.bulbMat.color.setHex(0xffffff);
+      rig.bulbMat.emissive.setHex(hex);
+      rig.bulbMat.emissiveIntensity = 0.35 + ratio * 1.15;
+      if (rig.externalShadeMat) {
+        rig.externalShadeMat.color.setHex(0xffffff);
+        rig.externalShadeMat.emissive.setHex(hex);
+        rig.externalShadeMat.emissiveIntensity = 0.28 + ratio * 0.92;
+      }
+      rig.poolMesh.visible = true;
+      rig.poolMat.color.setHex(hex);
+      rig.poolMat.opacity = 0.16 + ratio * 0.44;
+      const poolScale = 0.72 + ratio * 0.38;
+      rig.poolMesh.scale.set(poolScale, poolScale, 1);
+      rig.pointLight.color.setHex(hex);
+      rig.pointLight.intensity = rig.baseIntensity * ratio;
+    } else {
+      rig.bulbMat.color.setHex(0xcbd5e1);
+      rig.bulbMat.emissive.setHex(0x000000);
+      rig.bulbMat.emissiveIntensity = 0;
+      if (rig.externalShadeMat) {
+        rig.externalShadeMat.color.setHex(0xe2eef8);
+        rig.externalShadeMat.emissive.setHex(0x000000);
+        rig.externalShadeMat.emissiveIntensity = 0;
+      }
+      rig.poolMesh.visible = false;
+      rig.pointLight.intensity = 0;
+    }
+  };
+
   const applyAcAccentVisuals = (rig: AcRig) => {
     const accent = acModeColorHex(rig.mode, rig.on);
     rig.ledMat.color.setHex(accent);
@@ -816,54 +1020,87 @@ export function buildProceduralDevices(
     typeof window.location?.href === 'string' &&
     typeof fetch === 'function';
 
-  const shouldLoadAcLivingGlb =
+  const hasMultiAssetLoader =
     !options?.disableExternalAssets &&
-    (typeof options?.loadAcLivingAsset === 'function' || isBrowserRuntime);
+    (Boolean(options?.assetRegistry) ||
+      typeof options?.loadGlbAsset === 'function' ||
+      isBrowserRuntime);
 
-  if (shouldLoadAcLivingGlb) {
-    const livingAcRig = acRigs.ac_living;
-    const loaderFn = options?.loadAcLivingAsset ?? loadGlbAssetWithAbort;
+  const hasLegacyAcLivingOnlyLoader =
+    !options?.disableExternalAssets &&
+    !hasMultiAssetLoader &&
+    typeof options?.loadAcLivingAsset === 'function';
+
+  // Local fallback registry when running in browser without an injected Engine registry
+  const localRegistry =
+    hasMultiAssetLoader && !options?.assetRegistry && !options?.loadGlbAsset
+      ? createGlbAssetRegistry()
+      : null;
+
+  const acquireDeviceGlb = (
+    deviceId: string,
+    url: string,
+    loadOpts: LoadGlbOptions,
+  ): Promise<LoadGlbResult> => {
+    if (deviceId === 'ac_living' && options?.loadAcLivingAsset) {
+      return options.loadAcLivingAsset(url, loadOpts);
+    }
+    if (options?.loadGlbAsset) {
+      return options.loadGlbAsset(url, loadOpts);
+    }
+    const registry = options?.assetRegistry ?? localRegistry;
+    if (registry) {
+      return registry.acquireInstance(url, loadOpts);
+    }
+    return loadGlbAssetWithAbort(url, loadOpts);
+  };
+
+  const mountAcGlbAsync = (
+    deviceId: 'ac_living' | 'ac_bedroom',
+    alignment: GlbAlignmentSpec,
+  ) => {
+    const acRig = acRigs[deviceId];
     const controller = new AbortController();
-    acLivingAbortController = controller;
-    livingAcRig.assetState = 'loading';
+    deviceAbortControllers.set(deviceId, controller);
+    acRig.assetState = 'loading';
 
-    void loaderFn(AC_LIVING_GLB_URL, {
+    void acquireDeviceGlb(deviceId, AC_WALL_UNIT_GLB_URL, {
       signal: controller.signal,
-      alignment: AC_LIVING_ALIGNMENT_SPEC,
+      alignment,
     })
       .then((result) => {
         if (result.status !== 'loaded') {
-          if (!resourcesDisposed && result.status === 'error') {
-            livingAcRig.assetState = 'fallback_error';
-            livingAcRig.bodyMesh.visible = true;
-            options?.onAcLivingAssetStateChange?.('fallback_error');
+          if (!resourcesDisposed && !controller.signal.aborted && result.status === 'error') {
+            acRig.assetState = 'fallback_error';
+            acRig.bodyMesh.visible = true;
+            notifyDeviceAssetState(deviceId, 'fallback_error');
           }
           return;
         }
 
-        // Strict late-arrival guard: if host disposed after parse resolved, dispose immediately and NEVER mount
+        // Strict late-arrival guard: if host or this instance disposed after parse resolved, dispose immediately
         if (resourcesDisposed || controller.signal.aborted) {
           result.handle.dispose();
           return;
         }
 
-        result.handle.root.name = 'device_ac_living_glb';
-        externalAssetHandles.push(result.handle);
-        livingAcRig.externalHandle = result.handle;
+        result.handle.root.name = `device_${deviceId}_glb`;
+        deviceAssetHandles.set(deviceId, result.handle);
+        acRig.externalHandle = result.handle;
         root.add(result.handle.root);
 
         // Hide procedural placeholder only once real GLB is safely mounted
-        livingAcRig.bodyMesh.visible = false;
+        acRig.bodyMesh.visible = false;
 
-        // Bind subtle chassis emissive feedback to main white shell if present
+        // Bind subtle chassis emissive feedback to main white shell (instance-cloned material!)
         const shellObj = result.handle.root.getObjectByName('ac_chassis_shell') as
           | Mesh
           | undefined;
         if (shellObj?.material instanceof MeshStandardMaterial) {
-          livingAcRig.externalChassisMat = shellObj.material;
+          acRig.externalChassisMat = shellObj.material;
         }
 
-        // Keep existing status LED clearly visible on the front display surface of the normalized GLB
+        // Align status LED cleanly onto the front display surface (handles both wall_north +Z and wall_west +X!)
         if (result.normalization) {
           result.handle.root.updateMatrixWorld(true);
           const displayDisc = result.handle.root.getObjectByName(
@@ -872,36 +1109,127 @@ export function buildProceduralDevices(
           if (displayDisc) {
             const discBox = new Box3().setFromObject(displayDisc);
             const discCenter = discBox.getCenter(new Vector3());
-            livingAcRig.ledMesh.scale.set(0.36, 0.52, 0.08);
-            livingAcRig.ledMesh.position.set(
-              discCenter.x,
-              discCenter.y,
-              discBox.max.z + 0.012,
-            );
+            if (alignment.mountMode === 'wall_west') {
+              acRig.ledMesh.scale.set(0.08, 0.52, 0.36);
+              acRig.ledMesh.position.set(
+                discBox.max.x + 0.012,
+                discCenter.y,
+                discCenter.z,
+              );
+            } else {
+              acRig.ledMesh.scale.set(0.36, 0.52, 0.08);
+              acRig.ledMesh.position.set(
+                discCenter.x,
+                discCenter.y,
+                discBox.max.z + 0.012,
+              );
+            }
           } else {
             const box = result.normalization.finalBox;
             const boxW = box.max.x - box.min.x;
             const boxH = box.max.y - box.min.y;
-            livingAcRig.ledMesh.scale.set(0.5, 0.6, 0.12);
-            livingAcRig.ledMesh.position.set(
-              box.max.x - boxW * 0.18,
-              box.min.y + boxH * 0.56,
-              box.max.z + 0.012,
-            );
+            const boxD = box.max.z - box.min.z;
+            if (alignment.mountMode === 'wall_west') {
+              acRig.ledMesh.scale.set(0.12, 0.6, 0.5);
+              acRig.ledMesh.position.set(
+                box.max.x + 0.012,
+                box.min.y + boxH * 0.56,
+                box.min.z + boxD * 0.18,
+              );
+            } else {
+              acRig.ledMesh.scale.set(0.5, 0.6, 0.12);
+              acRig.ledMesh.position.set(
+                box.max.x - boxW * 0.18,
+                box.min.y + boxH * 0.56,
+                box.max.z + 0.012,
+              );
+            }
           }
         }
 
-        livingAcRig.assetState = 'glb_loaded';
-        applyAcAccentVisuals(livingAcRig);
-        options?.onAcLivingAssetStateChange?.('glb_loaded');
+        acRig.assetState = 'glb_loaded';
+        applyAcAccentVisuals(acRig);
+        notifyDeviceAssetState(deviceId, 'glb_loaded');
       })
       .catch(() => {
-        if (!resourcesDisposed) {
-          livingAcRig.assetState = 'fallback_error';
-          livingAcRig.bodyMesh.visible = true;
-          options?.onAcLivingAssetStateChange?.('fallback_error');
+        if (!resourcesDisposed && !controller.signal.aborted) {
+          acRig.assetState = 'fallback_error';
+          acRig.bodyMesh.visible = true;
+          notifyDeviceAssetState(deviceId, 'fallback_error');
         }
       });
+  };
+
+  const mountLightGlbAsync = (
+    deviceId: keyof typeof LIGHT_GLB_SPECS,
+    delayMs: number,
+  ) => {
+    const lightRig = lightRigs[deviceId];
+    const spec = LIGHT_GLB_SPECS[deviceId];
+    const controller = new AbortController();
+    deviceAbortControllers.set(deviceId, controller);
+    lightRig.assetState = 'loading';
+
+    scheduleDeferredAssetTask(delayMs, controller.signal, () => {
+      void acquireDeviceGlb(deviceId, spec.url, {
+        signal: controller.signal,
+        alignment: spec.alignment,
+      })
+        .then((result) => {
+          if (result.status !== 'loaded') {
+            if (!resourcesDisposed && !controller.signal.aborted && result.status === 'error') {
+              lightRig.assetState = 'fallback_error';
+              lightRig.bulbMesh.visible = true;
+              notifyDeviceAssetState(deviceId, 'fallback_error');
+            }
+            return;
+          }
+
+          if (resourcesDisposed || controller.signal.aborted) {
+            result.handle.dispose();
+            return;
+          }
+
+          result.handle.root.name = `device_${deviceId}_glb`;
+          deviceAssetHandles.set(deviceId, result.handle);
+          lightRig.externalHandle = result.handle;
+          root.add(result.handle.root);
+
+          const shadeObj = result.handle.root.getObjectByName(
+            'lamp_emissive_shade',
+          ) as Mesh | undefined;
+          if (shadeObj?.material instanceof MeshStandardMaterial) {
+            lightRig.externalShadeMat = shadeObj.material;
+          }
+
+          lightRig.bulbMesh.visible = false;
+          lightRig.assetState = 'glb_loaded';
+          applyLightVisuals(lightRig);
+          notifyDeviceAssetState(deviceId, 'glb_loaded');
+        })
+        .catch(() => {
+          if (!resourcesDisposed && !controller.signal.aborted) {
+            lightRig.assetState = 'fallback_error';
+            lightRig.bulbMesh.visible = true;
+            notifyDeviceAssetState(deviceId, 'fallback_error');
+          }
+        });
+    });
+  };
+
+  if (hasLegacyAcLivingOnlyLoader) {
+    mountAcGlbAsync('ac_living', AC_LIVING_ALIGNMENT_SPEC);
+  } else if (hasMultiAssetLoader) {
+    // Tier 1 (Immediate): Dual-instance ACs share 1 GLB fetch & geometry buffer
+    mountAcGlbAsync('ac_living', AC_LIVING_ALIGNMENT_SPEC);
+    mountAcGlbAsync('ac_bedroom', AC_BEDROOM_ALIGNMENT_SPEC);
+
+    // Tier 2 (Staggered on-demand): 4 Aero smart lamps share 2 GLB blueprints
+    const lampDelay = options?.immediateAssetLoads ? 0 : 140;
+    mountLightGlbAsync('light_bedroom', lampDelay);
+    mountLightGlbAsync('light_study', lampDelay);
+    mountLightGlbAsync('light_living', lampDelay);
+    mountLightGlbAsync('light_entryway', lampDelay);
   }
 
   // =========================================================================
@@ -1197,28 +1525,7 @@ export function buildProceduralDevices(
       rig.currentOn = dev.on;
       rig.currentBrightness = dev.brightness;
       rig.currentColorTemp = dev.colorTemp;
-
-      const hex = kelvinToHex(dev.colorTemp);
-      const ratio = dev.on ? Math.max(0.12, dev.brightness / 100) : 0;
-
-      if (dev.on) {
-        rig.bulbMat.color.setHex(0xffffff);
-        rig.bulbMat.emissive.setHex(hex);
-        rig.bulbMat.emissiveIntensity = 0.35 + ratio * 1.15;
-        rig.poolMesh.visible = true;
-        rig.poolMat.color.setHex(hex);
-        rig.poolMat.opacity = 0.16 + ratio * 0.44;
-        const poolScale = 0.72 + ratio * 0.38;
-        rig.poolMesh.scale.set(poolScale, poolScale, 1);
-        rig.pointLight.color.setHex(hex);
-        rig.pointLight.intensity = rig.baseIntensity * ratio;
-      } else {
-        rig.bulbMat.color.setHex(0xcbd5e1);
-        rig.bulbMat.emissive.setHex(0x000000);
-        rig.bulbMat.emissiveIntensity = 0;
-        rig.poolMesh.visible = false;
-        rig.pointLight.intensity = 0;
-      }
+      applyLightVisuals(rig);
     }
 
     // 2. Sync 2 Air Conditioners
@@ -1393,6 +1700,7 @@ export function buildProceduralDevices(
         pointLightIntensity: Number(rig.pointLight.intensity.toFixed(3)),
         poolVisible: rig.poolMesh.visible,
         poolScale: Number(rig.poolMesh.scale.x.toFixed(3)),
+        assetState: rig.assetState,
       };
     }
 
@@ -1466,6 +1774,7 @@ export function buildProceduralDevices(
     syncDevices,
     updateFrame,
     getVisualTelemetry,
+    disposeDeviceAssetInstance,
     disposeResources,
   };
   } catch (err) {

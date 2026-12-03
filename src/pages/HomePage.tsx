@@ -1,11 +1,12 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useRef,
   useState,
   type CSSProperties,
 } from 'react';
-import { Apartment3DViewport } from '../components/Apartment3DViewport';
 import { ApartmentIsoSvg } from '../components/ApartmentIsoSvg';
 import { FloatingSmartControlPanel } from '../components/FloatingSmartControlPanel';
 import { HomeIcon } from '../components/Icons';
@@ -16,6 +17,13 @@ import {
   type RenderFallbackReason,
 } from '../core/renderModeContext';
 import { useDormOSCore } from '../core/store';
+
+// M6-A1b code splitting: load Three.js 3D viewport on demand so 2D / non-WebGL routes skip Three.js bundle
+const Apartment3DViewport = lazy(() =>
+  import('../components/Apartment3DViewport').then((mod) => ({
+    default: mod.Apartment3DViewport,
+  })),
+);
 
 export interface SheetDragMetrics {
   active: boolean;
@@ -197,19 +205,21 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
               onFocusDeviceRoom={camera.focusRoom}
             />
           ) : (
-            <Apartment3DViewport
-              key={recoveryNonce}
-              isHomeActive={isHomeActive}
-              cameraState={camera.cameraState}
-              minZoom={camera.profile.minZoom}
-              maxZoom={camera.profile.maxZoom}
-              zoomEnabled={sceneZoomEnabled}
-              onLinearZoomChange={camera.applyLinearZoom}
-              onManualPanChange={camera.applyManualPan}
-              onManualInteractingChange={camera.setManualInteracting}
-              onAnimatingChange={camera.setAnimating}
-              onFocusDeviceRoom={camera.focusRoom}
-            />
+            <Suspense fallback={null}>
+              <Apartment3DViewport
+                key={recoveryNonce}
+                isHomeActive={isHomeActive}
+                cameraState={camera.cameraState}
+                minZoom={camera.profile.minZoom}
+                maxZoom={camera.profile.maxZoom}
+                zoomEnabled={sceneZoomEnabled}
+                onLinearZoomChange={camera.applyLinearZoom}
+                onManualPanChange={camera.applyManualPan}
+                onManualInteractingChange={camera.setManualInteracting}
+                onAnimatingChange={camera.setAnimating}
+                onFocusDeviceRoom={camera.focusRoom}
+              />
+            </Suspense>
           )}
         </section>
       </div>

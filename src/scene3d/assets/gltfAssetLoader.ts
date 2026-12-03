@@ -5,17 +5,35 @@ import {
   InstancedMesh,
   Light,
   Material,
+  Mesh,
   Object3D,
   Texture,
   Vector3,
 } from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
   disposeGeometryOnce,
   disposeMaterialOnce,
   disposeObjectTree,
   disposeTextureOnce,
 } from '../builders/geometryUtils';
+
+type GltfLoaderClass =
+  typeof import('three/examples/jsm/loaders/GLTFLoader.js').GLTFLoader;
+
+let gltfLoaderClassPromise: Promise<GltfLoaderClass> | null = null;
+
+/**
+ * On-demand dynamic loader for Three.js `GLTFLoader` (M6-A1b code splitting).
+ * Ensures 2D fallback / non-3D routes never download or parse GLTFLoader upfront.
+ */
+export async function loadGltfLoaderClass(): Promise<GltfLoaderClass> {
+  if (!gltfLoaderClassPromise) {
+    gltfLoaderClassPromise = import(
+      'three/examples/jsm/loaders/GLTFLoader.js'
+    ).then((mod) => mod.GLTFLoader);
+  }
+  return gltfLoaderClassPromise;
+}
 
 export interface AssetDisposalSets {
   geometries: Set<BufferGeometry>;
@@ -35,30 +53,31 @@ export function createEmptyAssetDisposalSets(): AssetDisposalSets {
   };
 }
 
+const TEXTURE_SLOT_KEYS = [
+  'map',
+  'alphaMap',
+  'aoMap',
+  'bumpMap',
+  'displacementMap',
+  'emissiveMap',
+  'envMap',
+  'lightMap',
+  'metalnessMap',
+  'normalMap',
+  'roughnessMap',
+  'clearcoatMap',
+  'clearcoatNormalMap',
+  'clearcoatRoughnessMap',
+  'specularColorMap',
+  'specularIntensityMap',
+] as const;
+
 /**
  * Collects every unique GPU resource referenced under `root` without mutating or disposing it.
  * Used for ownership tracking and shared-resource protection across GLB assets and host rigs.
  */
 export function collectAssetResources(root: Object3D): AssetDisposalSets {
   const owned = createEmptyAssetDisposalSets();
-  const textureKeys = [
-    'map',
-    'alphaMap',
-    'aoMap',
-    'bumpMap',
-    'displacementMap',
-    'emissiveMap',
-    'envMap',
-    'lightMap',
-    'metalnessMap',
-    'normalMap',
-    'roughnessMap',
-    'clearcoatMap',
-    'clearcoatNormalMap',
-    'clearcoatRoughnessMap',
-    'specularColorMap',
-    'specularIntensityMap',
-  ] as const;
 
   root.traverse((obj) => {
     const anyObj = obj as {
@@ -85,7 +104,7 @@ export function collectAssetResources(root: Object3D): AssetDisposalSets {
       if (!(mat instanceof Material)) continue;
       owned.materials.add(mat);
       const record = mat as unknown as Record<string, unknown>;
-      for (const key of textureKeys) {
+      for (const key of TEXTURE_SLOT_KEYS) {
         const tex = record[key];
         if (tex instanceof Texture) {
           owned.textures.add(tex);
@@ -100,19 +119,87 @@ export function collectAssetResources(root: Object3D): AssetDisposalSets {
 export interface OwnedGlbAssetHandle {
   /** Wrapper group positioned/scaled/aligned in scene coordinates */
   root: Group;
-  /** Unique GPU resources owned exclusively by this loaded asset */
+  /** Unique GPU resources owned exclusively by this loaded asset instance */
   ownedResources: AssetDisposalSets;
+  /** Shared GPU resources (geometries/textures) backed by a ref-counted blueprint when multi-instanced */
+  sharedResources?: AssetDisposalSets;
   /** Whether dispose() has already executed */
   isDisposed: () => boolean;
   /**
-   * Idempotently disposes every owned GPU resource strictly once.
-   * Respects both `seenSets` (already disposed by scene traversal) and `protectedResources`
-   * (shared with other still-alive meshes so shared assets are never mis-disposed).
+   * Idempotently disposes every exclusively owned GPU resource strictly once, and
+   * decrements shared blueprint ref-counts (freeing shared buffers only when refCount reaches 0).
    */
   dispose: (
     seenSets?: Partial<AssetDisposalSets>,
     protectedResources?: Partial<AssetDisposalSets>,
   ) => void;
+}
+
+function disposeResourceSubset(
+  owned: AssetDisposalSets,
+  seenSets?: Partial<AssetDisposalSets>,
+  protectedResources?: Partial<AssetDisposalSets>,
+): void {
+  const seenGeos = seenSets?.geometries ?? new Set<BufferGeometry>();
+  const seenMats = seenSets?.materials ?? new Set<Material>();
+  const seenTexs = seenSets?.textures ?? new Set<Texture>();
+  const seenLights = seenSets?.lights ?? new Set<Light>();
+  const seenInstanced =
+    seenSets?.instancedMeshes ?? new Set<InstancedMesh>();
+
+  // Seed protected resources into local skip sets so shared resources are never prematurely freed
+  const effectiveGeos = protectedResources?.geometries
+    ? new Set([...seenGeos, ...protectedResources.geometries])
+    : seenGeos;
+  const effectiveMats = protectedResources?.materials
+    ? new Set([...seenMats, ...protectedResources.materials])
+    : seenMats;
+  const effectiveTexs = protectedResources?.textures
+    ? new Set([...seenTexs, ...protectedResources.textures])
+    : seenTexs;
+  const effectiveLights = protectedResources?.lights
+    ? new Set([...seenLights, ...protectedResources.lights])
+    : seenLights;
+  const effectiveInstanced = protectedResources?.instancedMeshes
+    ? new Set([...seenInstanced, ...protectedResources.instancedMeshes])
+    : seenInstanced;
+
+  for (const im of owned.instancedMeshes) {
+    if (!effectiveInstanced.has(im)) {
+      effectiveInstanced.add(im);
+      seenInstanced.add(im);
+      im.dispose();
+    }
+  }
+  for (const light of owned.lights) {
+    if (!effectiveLights.has(light)) {
+      effectiveLights.add(light);
+      seenLights.add(light);
+      if (typeof light.dispose === 'function') {
+        light.dispose();
+      }
+    }
+  }
+  for (const geo of owned.geometries) {
+    if (!effectiveGeos.has(geo)) {
+      disposeGeometryOnce(geo, effectiveGeos);
+      seenGeos.add(geo);
+    }
+  }
+  for (const mat of owned.materials) {
+    if (!effectiveMats.has(mat)) {
+      disposeMaterialOnce(mat, effectiveMats, effectiveTexs);
+      seenMats.add(mat);
+    }
+  }
+  for (const tex of owned.textures) {
+    if (!effectiveTexs.has(tex)) {
+      disposeTextureOnce(tex, effectiveTexs);
+    }
+    if (!protectedResources?.textures?.has(tex)) {
+      seenTexs.add(tex);
+    }
+  }
 }
 
 export function createOwnedGlbAssetHandle(
@@ -151,66 +238,7 @@ export function createOwnedGlbAssetHandle(
     }
     disposed = true;
 
-    const seenGeos = seenSets?.geometries ?? new Set<BufferGeometry>();
-    const seenMats = seenSets?.materials ?? new Set<Material>();
-    const seenTexs = seenSets?.textures ?? new Set<Texture>();
-    const seenLights = seenSets?.lights ?? new Set<Light>();
-    const seenInstanced =
-      seenSets?.instancedMeshes ?? new Set<InstancedMesh>();
-
-    // Seed protected resources into local skip sets so shared resources are never prematurely freed
-    const effectiveGeos = protectedResources?.geometries
-      ? new Set([...seenGeos, ...protectedResources.geometries])
-      : seenGeos;
-    const effectiveMats = protectedResources?.materials
-      ? new Set([...seenMats, ...protectedResources.materials])
-      : seenMats;
-    const effectiveTexs = protectedResources?.textures
-      ? new Set([...seenTexs, ...protectedResources.textures])
-      : seenTexs;
-    const effectiveLights = protectedResources?.lights
-      ? new Set([...seenLights, ...protectedResources.lights])
-      : seenLights;
-    const effectiveInstanced = protectedResources?.instancedMeshes
-      ? new Set([...seenInstanced, ...protectedResources.instancedMeshes])
-      : seenInstanced;
-
-    for (const im of owned.instancedMeshes) {
-      if (!effectiveInstanced.has(im)) {
-        effectiveInstanced.add(im);
-        seenInstanced.add(im);
-        im.dispose();
-      }
-    }
-    for (const light of owned.lights) {
-      if (!effectiveLights.has(light)) {
-        effectiveLights.add(light);
-        seenLights.add(light);
-        if (typeof light.dispose === 'function') {
-          light.dispose();
-        }
-      }
-    }
-    for (const geo of owned.geometries) {
-      if (!effectiveGeos.has(geo)) {
-        disposeGeometryOnce(geo, effectiveGeos);
-        seenGeos.add(geo);
-      }
-    }
-    for (const mat of owned.materials) {
-      if (!effectiveMats.has(mat)) {
-        disposeMaterialOnce(mat, effectiveMats, effectiveTexs);
-        seenMats.add(mat);
-      }
-    }
-    for (const tex of owned.textures) {
-      if (!effectiveTexs.has(tex)) {
-        disposeTextureOnce(tex, effectiveTexs);
-      }
-      if (!protectedResources?.textures?.has(tex)) {
-        seenTexs.add(tex);
-      }
-    }
+    disposeResourceSubset(owned, seenSets, protectedResources);
 
     if (root.parent) {
       root.parent.remove(root);
@@ -226,12 +254,64 @@ export function createOwnedGlbAssetHandle(
   };
 }
 
+/**
+ * Clones a parsed GLB blueprint into an independent scene instance:
+ * - Shares immutable GPU `BufferGeometry` & `Texture` buffers (zero duplicate VRAM).
+ * - Clones every `Material` uniquely per instance (preserving intra-instance sharing),
+ *   so per-device emissive/color/opacity state never bleeds across sibling instances.
+ */
+function cloneSceneWithIndependentMaterials(blueprint: Group): {
+  instanceScene: Group;
+  instanceOwned: AssetDisposalSets;
+} {
+  const instanceScene = blueprint.clone(true);
+  const materialCloneMap = new Map<Material, Material>();
+  const instanceOwned = createEmptyAssetDisposalSets();
+
+  const cloneMatOnce = (mat: Material): Material => {
+    const existing = materialCloneMap.get(mat);
+    if (existing) {
+      return existing;
+    }
+    const cloned = mat.clone();
+    materialCloneMap.set(mat, cloned);
+    instanceOwned.materials.add(cloned);
+    return cloned;
+  };
+
+  instanceScene.traverse((obj) => {
+    const anyObj = obj as {
+      isLight?: boolean;
+      isInstancedMesh?: boolean;
+      material?: Material | Material[];
+    };
+    if (anyObj.isLight) {
+      instanceOwned.lights.add(obj as Light);
+    }
+    if (anyObj.isInstancedMesh) {
+      instanceOwned.instancedMeshes.add(obj as InstancedMesh);
+    }
+    if (obj instanceof Mesh || anyObj.material) {
+      if (Array.isArray(anyObj.material)) {
+        anyObj.material = anyObj.material.map((m) =>
+          m instanceof Material ? cloneMatOnce(m) : m,
+        );
+      } else if (anyObj.material instanceof Material) {
+        anyObj.material = cloneMatOnce(anyObj.material);
+      }
+    }
+  });
+
+  return { instanceScene, instanceOwned };
+}
+
 export type GlbMountAlignmentMode =
   | 'floor'
   | 'wall_north'
   | 'wall_south'
   | 'wall_west'
-  | 'wall_east';
+  | 'wall_east'
+  | 'center';
 
 export interface ContractBounds3D {
   minX: number;
@@ -249,7 +329,7 @@ export interface GlbAlignmentSpec {
   anchor: [number, number, number];
   /** Mounting mode that determines which post-rotation world AABB face snaps flush */
   mountMode: GlbMountAlignmentMode;
-  /** World-axis plane coordinate for the flush face (e.g. floor Y=0, north wall Z=5.08, west wall X=0.11) */
+  /** World-axis plane coordinate for the flush face (ignored for 'center' mode) */
   mountPlaneCoord: number;
   /** Optional Euler rotations applied BEFORE computing uniform scale and world-AABB alignment */
   rotationRad?: [number, number, number];
@@ -277,14 +357,13 @@ export interface NormalizedGlbReport {
 }
 
 /**
- * M6-A1a strict uniform-scale AABB normalizer & post-rotation world-AABB aligner.
+ * Strict uniform-scale AABB normalizer & post-rotation world-AABB aligner.
  *
  * Guarantees:
  * 1. Inspects raw AABB first; rejects degenerate/non-finite meshes.
  * 2. Applies rotation FIRST, updates world matrices, and recomputes rotated world AABB.
  * 3. Computes ONE uniform scale factor `s = min(maxW/rotW, maxH/rotH, maxD/rotD)` — NEVER stretches axes independently.
- * 4. Recomputes post-rotation + post-scale world AABB and aligns the true world wall/floor face flush
- *    (never assuming pre-rotation `minZ` remains wall-facing after rotation).
+ * 4. Recomputes post-rotation + post-scale world AABB and aligns the true world wall/floor/center face flush.
  * 5. Validates final world AABB against immutable `contractBounds`.
  */
 export function normalizeAndAlignGlbAsset(
@@ -376,6 +455,9 @@ export function normalizeAndAlignGlbAsset(
       // Wall lies on +X side, asset front faces -X -> snap post-rotation max.x flush to wall
       dx = spec.mountPlaneCoord - scaledBox.max.x;
       break;
+    case 'center':
+      // Centered on anchor on all three axes (e.g. ceiling/pendant fixture)
+      break;
   }
 
   wrapper.position.set(dx, dy, dz);
@@ -459,18 +541,19 @@ function isAbortError(err: unknown): boolean {
   return name === 'AbortError';
 }
 
-/**
- * Offline-safe GLB 2.0 loader with real `AbortSignal` support (`fetch + GLTFLoader.parseAsync`).
- *
- * Late-arrival safety guarantee:
- * - Checks `signal?.aborted` before fetch, after fetch, after `arrayBuffer()`, and after `parseAsync()`.
- * - If the host aborts/disposes while parsing is in flight, the late parsed scene is IMMEDIATELY
- *   disposed via `disposeObjectTree` and NEVER returned for mounting.
- */
-export async function loadGlbAssetWithAbort(
+type RawBlueprintLoadOutcome =
+  | { status: 'loaded'; scene: Group }
+  | { status: 'aborted' }
+  | {
+      status: 'error';
+      reason: 'network_error' | 'http_error' | 'parse_error';
+      error: unknown;
+    };
+
+async function fetchAndParseGlbRaw(
   url: string,
-  options?: LoadGlbOptions,
-): Promise<LoadGlbResult> {
+  options?: Pick<LoadGlbOptions, 'signal' | 'fetchImpl' | 'parseGlbAsync'>,
+): Promise<RawBlueprintLoadOutcome> {
   const signal = options?.signal;
   if (signal?.aborted) {
     return { status: 'aborted' };
@@ -514,10 +597,17 @@ export async function loadGlbAssetWithAbort(
 
   let parsedScene: Group;
   try {
-    const gltf = options?.parseGlbAsync
-      ? await options.parseGlbAsync(arrayBuffer)
-      : await new GLTFLoader().parseAsync(arrayBuffer, '');
-    parsedScene = gltf.scene;
+    if (options?.parseGlbAsync) {
+      const gltf = await options.parseGlbAsync(arrayBuffer);
+      parsedScene = gltf.scene;
+    } else {
+      const GLTFLoaderCtor = await loadGltfLoaderClass();
+      if (signal?.aborted) {
+        return { status: 'aborted' };
+      }
+      const gltf = await new GLTFLoaderCtor().parseAsync(arrayBuffer, '');
+      parsedScene = gltf.scene;
+    }
   } catch (err) {
     if (signal?.aborted || isAbortError(err)) {
       return { status: 'aborted' };
@@ -525,13 +615,31 @@ export async function loadGlbAssetWithAbort(
     return { status: 'error', reason: 'parse_error', error: err };
   }
 
-  // Critical late-arrival guard: if host disposed while GLTFLoader.parseAsync() was running,
+  // Critical late-arrival guard: if host aborted while GLTFLoader.parseAsync() was running,
   // dispose the late scene immediately and NEVER mount it.
   if (signal?.aborted) {
     disposeObjectTree(parsedScene);
     return { status: 'aborted' };
   }
 
+  return { status: 'loaded', scene: parsedScene };
+}
+
+/**
+ * Offline-safe GLB 2.0 loader with real `AbortSignal` support (`fetch + dynamic GLTFLoader.parseAsync`).
+ * Single-instance standalone helper (preserved for M6-A1a compatibility and direct one-off loads).
+ */
+export async function loadGlbAssetWithAbort(
+  url: string,
+  options?: LoadGlbOptions,
+): Promise<LoadGlbResult> {
+  const signal = options?.signal;
+  const raw = await fetchAndParseGlbRaw(url, options);
+  if (raw.status !== 'loaded') {
+    return raw;
+  }
+
+  const parsedScene = raw.scene;
   let rootGroup: Group = parsedScene;
   let normalization: NormalizedGlbReport | null = null;
   if (options?.alignment) {
@@ -556,7 +664,6 @@ export async function loadGlbAssetWithAbort(
     }
   }
 
-  // Final post-normalization abort check before handing ownership to caller
   if (signal?.aborted) {
     disposeObjectTree(rootGroup);
     return { status: 'aborted' };
@@ -568,4 +675,352 @@ export async function loadGlbAssetWithAbort(
     handle,
     normalization,
   };
+}
+
+interface BlueprintCacheEntry {
+  url: string;
+  scene: Group;
+  sharedResources: AssetDisposalSets;
+  refCount: number;
+  disposed: boolean;
+}
+
+interface InFlightBlueprintEntry {
+  controller: AbortController;
+  activeWaiters: number;
+  promise: Promise<BlueprintCacheEntry | Exclude<RawBlueprintLoadOutcome, { status: 'loaded' }>>;
+}
+
+export interface GlbRegistryStats {
+  cachedUrls: string[];
+  activeInstancesByUrl: Record<string, number>;
+  inFlightUrls: string[];
+  totalFetches: number;
+}
+
+export interface GlbAssetRegistry {
+  /**
+   * Acquires an isolated instance of `url`:
+   * - Deduplicates concurrent network fetches & GLB parses across instances.
+   * - Shares immutable GPU `BufferGeometry` & `Texture` buffers via strict ref-counting.
+   * - Clones `Material`s per instance so visual state never leaks across sibling instances.
+   * - Disposing one instance frees its cloned materials while keeping sibling shared buffers alive;
+   *   when the final instance disposes (refCount -> 0), shared buffers are disposed strictly once.
+   */
+  acquireInstance: (
+    url: string,
+    options?: LoadGlbOptions,
+  ) => Promise<LoadGlbResult>;
+  getStats: () => GlbRegistryStats;
+  /** Force-clears any orphaned blueprints (refCount === 0); active instances remain safely owned by their handles */
+  pruneUnused: (seenSets?: Partial<AssetDisposalSets>) => void;
+}
+
+/**
+ * Creates a reference-counted multi-instance offline GLB asset registry (M6-A1b).
+ */
+export function createGlbAssetRegistry(defaultOptions?: {
+  fetchImpl?: FetchLike;
+  parseGlbAsync?: (buffer: ArrayBuffer) => Promise<{ scene: Group }>;
+}): GlbAssetRegistry {
+  const blueprints = new Map<string, BlueprintCacheEntry>();
+  const inFlight = new Map<string, InFlightBlueprintEntry>();
+  let totalFetches = 0;
+
+  const disposeBlueprintIfUnreferenced = (
+    entry: BlueprintCacheEntry,
+    seenSets?: Partial<AssetDisposalSets>,
+  ) => {
+    if (entry.disposed || entry.refCount > 0) {
+      return;
+    }
+    entry.disposed = true;
+    if (blueprints.get(entry.url) === entry) {
+      blueprints.delete(entry.url);
+    }
+    disposeResourceSubset(entry.sharedResources, seenSets);
+    entry.scene.clear();
+  };
+
+  const instantiateFromBlueprint = (
+    entry: BlueprintCacheEntry,
+    options?: LoadGlbOptions,
+  ): LoadGlbResult => {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      disposeBlueprintIfUnreferenced(entry);
+      return { status: 'aborted' };
+    }
+
+    const { instanceScene, instanceOwned } = cloneSceneWithIndependentMaterials(
+      entry.scene,
+    );
+
+    let rootGroup: Group = instanceScene;
+    let normalization: NormalizedGlbReport | null = null;
+
+    if (options?.alignment) {
+      try {
+        normalization = normalizeAndAlignGlbAsset(
+          instanceScene,
+          options.alignment,
+        );
+        if (!normalization.withinContractBounds) {
+          // Dispose ONLY this instance's cloned materials; protect shared blueprint textures!
+          disposeResourceSubset(instanceOwned, undefined, {
+            textures: entry.sharedResources.textures,
+          });
+          normalization.wrapper.clear();
+          disposeBlueprintIfUnreferenced(entry);
+          return {
+            status: 'error',
+            reason: 'bounds_overflow',
+            error: new Error(
+              `GLB asset ${entry.url} exceeded immutable contract bounds: ${JSON.stringify(
+                normalization.overflow,
+              )}`,
+            ),
+          };
+        }
+        rootGroup = normalization.wrapper;
+      } catch (err) {
+        disposeResourceSubset(instanceOwned, undefined, {
+          textures: entry.sharedResources.textures,
+        });
+        instanceScene.clear();
+        disposeBlueprintIfUnreferenced(entry);
+        return { status: 'error', reason: 'parse_error', error: err };
+      }
+    }
+
+    if (signal?.aborted) {
+      disposeResourceSubset(instanceOwned, undefined, {
+        textures: entry.sharedResources.textures,
+      });
+      rootGroup.clear();
+      disposeBlueprintIfUnreferenced(entry);
+      return { status: 'aborted' };
+    }
+
+    // Increment refCount only once the instance is guaranteed valid & non-aborted
+    entry.refCount += 1;
+    let instanceDisposed = false;
+
+    const handle: OwnedGlbAssetHandle = {
+      root: rootGroup,
+      ownedResources: instanceOwned,
+      sharedResources: entry.sharedResources,
+      isDisposed: () => instanceDisposed,
+      dispose: (seenSets, protectedResources) => {
+        if (instanceDisposed) {
+          return;
+        }
+        instanceDisposed = true;
+
+        // Protect shared blueprint textures while disposing this instance's cloned materials
+        const mergedProtectedTextures = new Set<Texture>(
+          entry.sharedResources.textures,
+        );
+        if (protectedResources?.textures) {
+          for (const t of protectedResources.textures) {
+            mergedProtectedTextures.add(t);
+          }
+        }
+
+        disposeResourceSubset(instanceOwned, seenSets, {
+          ...protectedResources,
+          textures: mergedProtectedTextures,
+        });
+
+        if (rootGroup.parent) {
+          rootGroup.parent.remove(rootGroup);
+        }
+        rootGroup.clear();
+
+        // Decrement refCount and free shared GPU geometry/texture buffers ONLY when last instance disposes
+        entry.refCount = Math.max(0, entry.refCount - 1);
+        if (entry.refCount === 0) {
+          const blueprintProtected = protectedResources;
+          if (!entry.disposed) {
+            entry.disposed = true;
+            if (blueprints.get(entry.url) === entry) {
+              blueprints.delete(entry.url);
+            }
+            disposeResourceSubset(
+              entry.sharedResources,
+              seenSets,
+              blueprintProtected,
+            );
+            entry.scene.clear();
+          }
+        }
+      },
+    };
+
+    return {
+      status: 'loaded',
+      handle,
+      normalization,
+    };
+  };
+
+  const acquireInstance = async (
+    url: string,
+    options?: LoadGlbOptions,
+  ): Promise<LoadGlbResult> => {
+    const callerSignal = options?.signal;
+    if (callerSignal?.aborted) {
+      return { status: 'aborted' };
+    }
+
+    // 1. Fast path: live cached blueprint
+    const cached = blueprints.get(url);
+    if (cached && !cached.disposed) {
+      return instantiateFromBlueprint(cached, options);
+    }
+
+    // 2. Join existing in-flight fetch OR initiate a new deduplicated fetch
+    let pending = inFlight.get(url);
+    if (!pending) {
+      const internalController = new AbortController();
+      totalFetches += 1;
+      const promise = fetchAndParseGlbRaw(url, {
+        signal: internalController.signal,
+        fetchImpl: options?.fetchImpl ?? defaultOptions?.fetchImpl,
+        parseGlbAsync: options?.parseGlbAsync ?? defaultOptions?.parseGlbAsync,
+      }).then((raw) => {
+        if (inFlight.get(url)?.controller === internalController) {
+          inFlight.delete(url);
+        }
+        if (raw.status !== 'loaded') {
+          return raw;
+        }
+        // If all waiters cancelled before resolution, dispose immediately and never cache
+        if (internalController.signal.aborted) {
+          disposeObjectTree(raw.scene);
+          return { status: 'aborted' as const };
+        }
+        const entry: BlueprintCacheEntry = {
+          url,
+          scene: raw.scene,
+          sharedResources: collectAssetResources(raw.scene),
+          refCount: 0,
+          disposed: false,
+        };
+        blueprints.set(url, entry);
+        return entry;
+      });
+
+      pending = {
+        controller: internalController,
+        activeWaiters: 0,
+        promise,
+      };
+      inFlight.set(url, pending);
+    }
+
+    const activePending = pending;
+    activePending.activeWaiters += 1;
+
+    let callerAborted = false;
+    const onCallerAbort = () => {
+      if (callerAborted) return;
+      callerAborted = true;
+      activePending.activeWaiters = Math.max(0, activePending.activeWaiters - 1);
+      // Cancel underlying fetch ONLY if ZERO callers still want this URL
+      if (activePending.activeWaiters === 0) {
+        activePending.controller.abort();
+      }
+    };
+    callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    try {
+      const outcome = await activePending.promise;
+      if (!callerAborted) {
+        activePending.activeWaiters = Math.max(0, activePending.activeWaiters - 1);
+      }
+      if (callerSignal?.aborted || callerAborted) {
+        // If blueprint resolved with 0 active waiters and 0 live instances, free it immediately
+        if ('refCount' in outcome && activePending.activeWaiters === 0) {
+          disposeBlueprintIfUnreferenced(outcome);
+        }
+        return { status: 'aborted' };
+      }
+
+      if (!('refCount' in outcome)) {
+        return outcome;
+      }
+
+      if (outcome.disposed) {
+        return { status: 'aborted' };
+      }
+
+      const inst = instantiateFromBlueprint(outcome, options);
+      // After instantiating, if no instances succeeded and no other waiters remain, ensure zero leaked blueprint
+      if (inst.status !== 'loaded' && activePending.activeWaiters === 0) {
+        disposeBlueprintIfUnreferenced(outcome);
+      }
+      return inst;
+    } finally {
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    }
+  };
+
+  const getStats = (): GlbRegistryStats => {
+    const activeInstancesByUrl: Record<string, number> = {};
+    for (const [url, entry] of blueprints.entries()) {
+      if (!entry.disposed) {
+        activeInstancesByUrl[url] = entry.refCount;
+      }
+    }
+    return {
+      cachedUrls: Object.keys(activeInstancesByUrl),
+      activeInstancesByUrl,
+      inFlightUrls: Array.from(inFlight.keys()),
+      totalFetches,
+    };
+  };
+
+  const pruneUnused = (seenSets?: Partial<AssetDisposalSets>) => {
+    for (const entry of Array.from(blueprints.values())) {
+      disposeBlueprintIfUnreferenced(entry, seenSets);
+    }
+  };
+
+  return {
+    acquireInstance,
+    getStats,
+    pruneUnused,
+  };
+}
+
+/**
+ * Staggered on-demand task scheduler with `AbortSignal` support so secondary room
+ * furniture/lamp GLBs never stampede frame 0 network/CPU bandwidth.
+ */
+export function scheduleDeferredAssetTask(
+  delayMs: number,
+  signal: AbortSignal,
+  task: () => void,
+): void {
+  if (signal.aborted) {
+    return;
+  }
+  if (delayMs <= 0) {
+    task();
+    return;
+  }
+  let fired = false;
+  const timerId = setTimeout(() => {
+    if (fired || signal.aborted) return;
+    fired = true;
+    signal.removeEventListener('abort', onAbort);
+    task();
+  }, delayMs);
+  const onAbort = () => {
+    if (fired) return;
+    fired = true;
+    clearTimeout(timerId);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
 }

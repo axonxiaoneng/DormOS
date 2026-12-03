@@ -22,6 +22,15 @@ import {
 } from 'three';
 import type { RoomId, WeatherKind } from '../../types/dormos';
 import {
+  createGlbAssetRegistry,
+  scheduleDeferredAssetTask,
+  type GlbAlignmentSpec,
+  type GlbAssetRegistry,
+  type LoadGlbOptions,
+  type LoadGlbResult,
+  type OwnedGlbAssetHandle,
+} from '../assets/gltfAssetLoader';
+import {
   boxPart,
   cylinderPart,
   disposeGeometryOnce,
@@ -109,6 +118,157 @@ export interface ApartmentEnvironmentState {
   weather: WeatherKind;
 }
 
+export type FurnitureAssetId =
+  | 'sofa_living'
+  | 'coffee_table_living'
+  | 'bed_bedroom'
+  | 'nightstand_bedroom'
+  | 'desk_study'
+  | 'chair_study';
+
+export type FurnitureExternalAssetState =
+  | 'procedural'
+  | 'loading'
+  | 'glb_loaded'
+  | 'fallback_error';
+
+export interface FurnitureGlbSpec {
+  id: FurnitureAssetId;
+  url: string;
+  tierDelayMs: number;
+  alignment: GlbAlignmentSpec;
+}
+
+/**
+ * M6-A1b first-batch home furniture GLB specs strictly bounded inside immutable
+ * APARTMENT_FURNITURE_OBSTACLES contracts (0 pathing or collision contract edits).
+ */
+export const APARTMENT_FURNITURE_GLB_SPECS: Record<
+  FurnitureAssetId,
+  FurnitureGlbSpec
+> = {
+  sofa_living: {
+    id: 'sofa_living',
+    url: './models/furniture/sofa_l_living.glb',
+    tierDelayMs: 0,
+    alignment: {
+      maxSize: [3.14, 0.92, 2.28],
+      anchor: [6.55, 0.05, 6.605],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 4.97,
+        maxX: 8.13,
+        minY: 0.04,
+        maxY: 1.05,
+        minZ: 5.45,
+        maxZ: 7.76,
+      },
+    },
+  },
+  coffee_table_living: {
+    id: 'coffee_table_living',
+    url: './models/furniture/coffee_table_living.glb',
+    tierDelayMs: 0,
+    alignment: {
+      maxSize: [1.74, 0.56, 0.91],
+      anchor: [7.7, 0.05, 7.55],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 6.82,
+        maxX: 8.58,
+        minY: 0.04,
+        maxY: 0.68,
+        minZ: 7.08,
+        maxZ: 8.02,
+      },
+    },
+  },
+  bed_bedroom: {
+    id: 'bed_bedroom',
+    url: './models/furniture/bed_bedroom.glb',
+    tierDelayMs: 90,
+    alignment: {
+      maxSize: [3.04, 1.18, 2.54],
+      anchor: [2.7, 0.05, 2.35],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 1.17,
+        maxX: 4.23,
+        minY: 0.04,
+        maxY: 1.3,
+        minZ: 1.07,
+        maxZ: 3.63,
+      },
+    },
+  },
+  nightstand_bedroom: {
+    id: 'nightstand_bedroom',
+    url: './models/furniture/nightstand_bedroom.glb',
+    tierDelayMs: 90,
+    alignment: {
+      maxSize: [0.75, 0.61, 0.73],
+      anchor: [4.9, 0.05, 1.5],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 4.51,
+        maxX: 5.29,
+        minY: 0.04,
+        maxY: 0.7,
+        minZ: 1.12,
+        maxZ: 1.88,
+      },
+    },
+  },
+  desk_study: {
+    id: 'desk_study',
+    url: './models/furniture/desk_study.glb',
+    tierDelayMs: 140,
+    alignment: {
+      maxSize: [3.04, 2.12, 1.31],
+      anchor: [9.05, 0.05, 1.55],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.035,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 7.52,
+        maxX: 10.58,
+        minY: 0.02,
+        maxY: 2.25,
+        minZ: 0.88,
+        maxZ: 2.22,
+      },
+    },
+  },
+  chair_study: {
+    id: 'chair_study',
+    url: './models/furniture/chair_study.glb',
+    tierDelayMs: 140,
+    alignment: {
+      maxSize: [0.74, 1.2, 0.74],
+      anchor: [9.1, 0.05, 2.95],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 8.71,
+        maxX: 9.49,
+        minY: 0.04,
+        maxY: 1.32,
+        minZ: 2.56,
+        maxZ: 3.34,
+      },
+    },
+  },
+};
+
 export interface ProceduralApartmentRig {
   root: Group;
   roomFloorTargets: RoomFloorTarget[];
@@ -119,6 +279,11 @@ export interface ProceduralApartmentRig {
     weather: WeatherKind,
     dtSeconds: number,
   ) => ApartmentEnvironmentState;
+  getFurnitureAssetStates: () => Record<
+    FurnitureAssetId,
+    FurnitureExternalAssetState
+  >;
+  disposeFurnitureAssetInstance: (id: FurnitureAssetId) => void;
   disposeResources: (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
@@ -131,6 +296,25 @@ export interface ProceduralApartmentRig {
 export interface ProceduralBuilderOptions {
   /** Optional hook invoked after GPU resources are allocated and before returning (used for RISK-03 rollback verification) */
   onBeforeFinalize?: (root: Group) => void;
+}
+
+export interface ApartmentBuilderOptions extends ProceduralBuilderOptions {
+  /** Shared reference-counted GLB asset registry (M6-A1b) */
+  assetRegistry?: GlbAssetRegistry;
+  /** Optional custom async loader for deterministic Node tests */
+  loadGlbAsset?: (
+    url: string,
+    options: LoadGlbOptions,
+  ) => Promise<LoadGlbResult>;
+  /** Disable automatic browser GLB upgrades (strict procedural-only fallback) */
+  disableExternalAssets?: boolean;
+  /** Execute deferred Tier-2 loads immediately (0ms delay for deterministic tests) */
+  immediateAssetLoads?: boolean;
+  /** Invoked whenever any furniture GLB transitions state */
+  onFurnitureAssetStateChange?: (
+    id: FurnitureAssetId,
+    state: FurnitureExternalAssetState,
+  ) => void;
 }
 
 // 5-room logical grid coordinates aligned 1-to-1 with ApartmentIsoSvg.tsx
@@ -301,12 +485,46 @@ function createRainStreaks(): {
  * furniture shell via vertex-colored geometry merging.
  */
 export function buildProceduralApartment(
-  options?: ProceduralBuilderOptions,
+  options?: ApartmentBuilderOptions,
 ): ProceduralApartmentRig {
   const root = new Group();
   root.name = 'dormos_m62_apartment_root';
 
+  const furnitureAbortControllers = new Map<FurnitureAssetId, AbortController>();
+  const furnitureAssetHandles = new Map<FurnitureAssetId, OwnedGlbAssetHandle>();
+  const furniturePlaceholders = new Map<FurnitureAssetId, Object3D[]>();
+  const furnitureAssetStates: Record<
+    FurnitureAssetId,
+    FurnitureExternalAssetState
+  > = {
+    sofa_living: 'procedural',
+    coffee_table_living: 'procedural',
+    bed_bedroom: 'procedural',
+    nightstand_bedroom: 'procedural',
+    desk_study: 'procedural',
+    chair_study: 'procedural',
+  };
+
   let resourcesDisposed = false;
+  const disposeFurnitureAssetInstance = (id: FurnitureAssetId) => {
+    const controller = furnitureAbortControllers.get(id);
+    if (controller) {
+      controller.abort();
+      furnitureAbortControllers.delete(id);
+    }
+    const handle = furnitureAssetHandles.get(id);
+    if (handle) {
+      handle.dispose();
+      furnitureAssetHandles.delete(id);
+    }
+    furnitureAssetStates[id] = 'procedural';
+    if (!resourcesDisposed) {
+      for (const ph of furniturePlaceholders.get(id) ?? []) {
+        ph.visible = true;
+      }
+    }
+  };
+
   const disposeResources = (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
@@ -318,14 +536,31 @@ export function buildProceduralApartment(
       return;
     }
     resourcesDisposed = true;
-    disposeObjectTree(
-      root,
-      seenGeometries ?? new Set<BufferGeometry>(),
-      seenMaterials ?? new Set<Material>(),
-      seenTextures ?? new Set<Texture>(),
-      seenLights ?? new Set<Light>(),
-      seenInstancedMeshes ?? new Set<InstancedMesh>(),
-    );
+
+    for (const controller of furnitureAbortControllers.values()) {
+      controller.abort();
+    }
+    furnitureAbortControllers.clear();
+
+    const geos = seenGeometries ?? new Set<BufferGeometry>();
+    const mats = seenMaterials ?? new Set<Material>();
+    const texs = seenTextures ?? new Set<Texture>();
+    const lights = seenLights ?? new Set<Light>();
+    const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
+
+    // Dispose GLB handles FIRST so shared blueprint refcounts decrement properly before tree traversal
+    for (const handle of furnitureAssetHandles.values()) {
+      handle.dispose({
+        geometries: geos,
+        materials: mats,
+        textures: texs,
+        lights,
+        instancedMeshes: instanced,
+      });
+    }
+    furnitureAssetHandles.clear();
+
+    disposeObjectTree(root, geos, mats, texs, lights, instanced);
   };
 
   try {
@@ -452,10 +687,6 @@ export function buildProceduralApartment(
     boxPart(0.08, 1.9, 4.65, 6.0, 0.98, 2.5, 0xdff5ff),
     // Entryway smart door upper glass inset
     boxPart(0.16, 1.15, 1.25, 0.04, 1.8, 7.25, 0x7dd3fc),
-    // Glass coffee table top in Living room
-    boxPart(1.75, 0.06, 0.92, 7.7, 0.52, 7.55, 0xbae6fd),
-    // Glass desk top in Study
-    boxPart(3.05, 0.07, 1.32, 9.05, 0.94, 1.55, 0xbce9ff),
   ];
 
   const glassGeo = mergeColoredGeometries(glassParts);
@@ -471,48 +702,19 @@ export function buildProceduralApartment(
   glassMesh.name = 'apartment_glass_panels';
   root.add(glassMesh);
 
-  // === 4. Procedural Frutiger Aero Furniture & Eco Terrace (Merged: 1 draw call + shadow) ===
-  const furnitureParts: ColoredGeometryPart[] = [
-    // --- BEDROOM: Cozy Bed + Sky Duvet + Pillows + Nightstand ---
-    boxPart(3.05, 0.36, 2.55, 2.7, 0.22, 2.35, 0xdbeafe), // bed base
-    boxPart(3.05, 0.95, 0.16, 2.7, 0.68, 1.12, 0xffffff), // headboard
-    boxPart(2.92, 0.22, 2.36, 2.7, 0.5, 2.35, 0xffffff), // mattress
-    boxPart(2.96, 0.2, 1.52, 2.7, 0.62, 2.78, 0x38bdf8), // Aero sky duvet
-    boxPart(0.92, 0.16, 0.55, 2.02, 0.68, 1.52, 0xe0f2fe), // pillow L
-    boxPart(0.92, 0.16, 0.55, 3.38, 0.68, 1.52, 0xe0f2fe), // pillow R
-    boxPart(0.76, 0.62, 0.72, 4.9, 0.34, 1.5, 0xffffff), // nightstand
-    boxPart(0.66, 0.18, 0.06, 4.9, 0.42, 1.87, 0xbae6fd), // drawer accent
+  // === 4. Procedural Frutiger Aero Non-GLB Furnishings & Eco Terrace (Merged: 1 draw call + shadow) ===
+  const furnitureMat = new MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.36,
+    metalness: 0.08,
+  });
 
-    // --- STUDY: Desk Legs + Ergonomic Chair + Monitor Stand ---
-    boxPart(0.1, 0.9, 1.15, 7.62, 0.46, 1.55, 0x93c5fd), // desk leg L
-    boxPart(0.1, 0.9, 1.15, 10.48, 0.46, 1.55, 0x93c5fd), // desk leg R
-    boxPart(0.55, 0.06, 0.36, 9.1, 0.99, 1.25, 0xe2e8f0), // monitor foot
-    boxPart(0.12, 0.32, 0.1, 9.1, 1.14, 1.2, 0xcbd5e1), // monitor neck
-    boxPart(1.56, 0.96, 0.08, 9.1, 1.66, 1.2, 0xffffff), // monitor bezel
-    // Ergonomic chair
-    cylinderPart(0.36, 0.38, 0.1, 12, 9.1, 0.52, 2.95, 0x38bdf8), // seat
-    cylinderPart(0.06, 0.06, 0.45, 8, 9.1, 0.26, 2.95, 0x94a3b8), // stem
-    cylinderPart(0.34, 0.38, 0.05, 10, 9.1, 0.06, 2.95, 0xcbd5e1), // base
-    boxPart(0.68, 0.64, 0.1, 9.1, 0.9, 3.28, 0x0ea5e9), // backrest
-
-    // --- LIVING ROOM: Glossy Frutiger Aero L-Sofa + Coffee Table Legs + TV Console ---
-    boxPart(3.15, 0.44, 0.92, 6.55, 0.26, 5.92, 0x0ea5e9), // main sofa base
-    boxPart(3.15, 0.48, 0.24, 6.55, 0.7, 5.58, 0x38bdf8), // main backrest
-    boxPart(0.95, 0.44, 1.4, 5.45, 0.26, 7.05, 0x0ea5e9), // L-chaise base
-    boxPart(0.24, 0.48, 2.1, 5.1, 0.7, 6.65, 0x38bdf8), // left armrest/back
-    boxPart(0.55, 0.28, 0.18, 5.9, 0.62, 5.82, 0xe0f2fe), // throw cushion 1
-    boxPart(0.55, 0.28, 0.18, 7.25, 0.62, 5.82, 0xbbf7d0), // throw cushion 2
-    // Coffee table legs
-    boxPart(0.08, 0.46, 0.08, 6.95, 0.24, 7.2, 0x7dd3fc),
-    boxPart(0.08, 0.46, 0.08, 8.45, 0.24, 7.2, 0x7dd3fc),
-    boxPart(0.08, 0.46, 0.08, 6.95, 0.24, 7.9, 0x7dd3fc),
-    boxPart(0.08, 0.46, 0.08, 8.45, 0.24, 7.9, 0x7dd3fc),
-    // TV Media Console
+  const staticFurnitureParts: ColoredGeometryPart[] = [
+    // TV Media Console (procedural architectural piece preserved)
     boxPart(0.86, 0.44, 2.15, 9.95, 0.25, 7.4, 0xffffff),
     boxPart(0.88, 0.08, 2.18, 9.95, 0.48, 7.4, 0xdbeafe),
 
     // --- POTTED GREENERY & ECO MEADOW TERRACE (Front-Left Frutiger Aero Accent) ---
-    // Living corner planter + foliage
     cylinderPart(0.26, 0.2, 0.38, 10, 4.55, 0.22, 8.45, 0xffffff),
     spherePart(0.36, 10, 8, 4.55, 0.62, 8.45, 0x4ade80),
     spherePart(0.24, 10, 8, 4.72, 0.85, 8.32, 0x22c55e),
@@ -525,17 +727,177 @@ export function buildProceduralApartment(
     spherePart(0.32, 10, 8, 0.72, 0.36, 11.9, 0x34d399),
   ];
 
-  const furnitureGeo = mergeColoredGeometries(furnitureParts);
-  const furnitureMat = new MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.36,
-    metalness: 0.08,
-  });
+  const furnitureGeo = mergeColoredGeometries(staticFurnitureParts);
   const furnitureMesh = new Mesh(furnitureGeo, furnitureMat);
   furnitureMesh.castShadow = true;
   furnitureMesh.receiveShadow = true;
   furnitureMesh.name = 'apartment_furniture_and_terrace';
   root.add(furnitureMesh);
+
+  // Per-slot procedural placeholders for the 6 M6-A1b GLB furniture items:
+  // Visible at t=0 and act as guaranteed error fallbacks; hidden individually once each GLB mounts.
+  const registerFurniturePlaceholder = (
+    id: FurnitureAssetId,
+    opaqueParts: ColoredGeometryPart[],
+    glassOverlayParts?: ColoredGeometryPart[],
+  ) => {
+    const meshes: Object3D[] = [];
+    const phMesh = new Mesh(mergeColoredGeometries(opaqueParts), furnitureMat);
+    phMesh.castShadow = true;
+    phMesh.receiveShadow = true;
+    phMesh.name = `placeholder_furniture_${id}`;
+    root.add(phMesh);
+    meshes.push(phMesh);
+
+    if (glassOverlayParts && glassOverlayParts.length > 0) {
+      const phGlass = new Mesh(
+        mergeColoredGeometries(glassOverlayParts),
+        glassMat,
+      );
+      phGlass.name = `placeholder_furniture_${id}_glass`;
+      root.add(phGlass);
+      meshes.push(phGlass);
+    }
+    furniturePlaceholders.set(id, meshes);
+  };
+
+  registerFurniturePlaceholder('bed_bedroom', [
+    boxPart(3.05, 0.36, 2.55, 2.7, 0.22, 2.35, 0xdbeafe),
+    boxPart(3.05, 0.95, 0.16, 2.7, 0.68, 1.12, 0xffffff),
+    boxPart(2.92, 0.22, 2.36, 2.7, 0.5, 2.35, 0xffffff),
+    boxPart(2.96, 0.2, 1.52, 2.7, 0.62, 2.78, 0x38bdf8),
+    boxPart(0.92, 0.16, 0.55, 2.02, 0.68, 1.52, 0xe0f2fe),
+    boxPart(0.92, 0.16, 0.55, 3.38, 0.68, 1.52, 0xe0f2fe),
+  ]);
+
+  registerFurniturePlaceholder('nightstand_bedroom', [
+    boxPart(0.76, 0.62, 0.72, 4.9, 0.34, 1.5, 0xffffff),
+    boxPart(0.66, 0.18, 0.06, 4.9, 0.42, 1.87, 0xbae6fd),
+  ]);
+
+  registerFurniturePlaceholder(
+    'desk_study',
+    [
+      boxPart(0.1, 0.9, 1.15, 7.62, 0.46, 1.55, 0x93c5fd),
+      boxPart(0.1, 0.9, 1.15, 10.48, 0.46, 1.55, 0x93c5fd),
+      boxPart(0.55, 0.06, 0.36, 9.1, 0.99, 1.25, 0xe2e8f0),
+      boxPart(0.12, 0.32, 0.1, 9.1, 1.14, 1.2, 0xcbd5e1),
+      boxPart(1.56, 0.96, 0.08, 9.1, 1.66, 1.2, 0xffffff),
+    ],
+    [boxPart(3.05, 0.07, 1.32, 9.05, 0.94, 1.55, 0xbce9ff)],
+  );
+
+  registerFurniturePlaceholder('chair_study', [
+    cylinderPart(0.36, 0.38, 0.1, 12, 9.1, 0.52, 2.95, 0x38bdf8),
+    cylinderPart(0.06, 0.06, 0.45, 8, 9.1, 0.26, 2.95, 0x94a3b8),
+    cylinderPart(0.34, 0.38, 0.05, 10, 9.1, 0.06, 2.95, 0xcbd5e1),
+    boxPart(0.68, 0.64, 0.1, 9.1, 0.9, 3.28, 0x0ea5e9),
+  ]);
+
+  registerFurniturePlaceholder('sofa_living', [
+    boxPart(3.15, 0.44, 0.92, 6.55, 0.26, 5.92, 0x0ea5e9),
+    boxPart(3.15, 0.48, 0.24, 6.55, 0.7, 5.58, 0x38bdf8),
+    boxPart(0.95, 0.44, 1.4, 5.45, 0.26, 7.05, 0x0ea5e9),
+    boxPart(0.24, 0.48, 2.1, 5.1, 0.7, 6.65, 0x38bdf8),
+    boxPart(0.55, 0.28, 0.18, 5.9, 0.62, 5.82, 0xe0f2fe),
+    boxPart(0.55, 0.28, 0.18, 7.25, 0.62, 5.82, 0xbbf7d0),
+  ]);
+
+  registerFurniturePlaceholder(
+    'coffee_table_living',
+    [
+      boxPart(0.08, 0.46, 0.08, 6.95, 0.24, 7.2, 0x7dd3fc),
+      boxPart(0.08, 0.46, 0.08, 8.45, 0.24, 7.2, 0x7dd3fc),
+      boxPart(0.08, 0.46, 0.08, 6.95, 0.24, 7.9, 0x7dd3fc),
+      boxPart(0.08, 0.46, 0.08, 8.45, 0.24, 7.9, 0x7dd3fc),
+    ],
+    [boxPart(1.75, 0.06, 0.92, 7.7, 0.52, 7.55, 0xbae6fd)],
+  );
+
+  // Staggered asynchronous GLB furniture upgrades (Tier 1 living hero -> Tier 2 bedroom & study)
+  const isBrowserRuntime =
+    typeof window !== 'undefined' &&
+    typeof window.document !== 'undefined' &&
+    typeof window.location?.href === 'string' &&
+    typeof fetch === 'function';
+
+  const shouldLoadFurnitureGlbs =
+    !options?.disableExternalAssets &&
+    (Boolean(options?.assetRegistry) ||
+      typeof options?.loadGlbAsset === 'function' ||
+      isBrowserRuntime);
+
+  if (shouldLoadFurnitureGlbs) {
+    const fallbackRegistry =
+      !options?.assetRegistry && !options?.loadGlbAsset
+        ? createGlbAssetRegistry()
+        : null;
+
+    const acquireFurnitureGlb = (url: string, loadOpts: LoadGlbOptions) => {
+      if (options?.loadGlbAsset) {
+        return options.loadGlbAsset(url, loadOpts);
+      }
+      const reg = options?.assetRegistry ?? fallbackRegistry!;
+      return reg.acquireInstance(url, loadOpts);
+    };
+
+    for (const spec of Object.values(APARTMENT_FURNITURE_GLB_SPECS)) {
+      const controller = new AbortController();
+      furnitureAbortControllers.set(spec.id, controller);
+      furnitureAssetStates[spec.id] = 'loading';
+      const delayMs = options?.immediateAssetLoads ? 0 : spec.tierDelayMs;
+
+      scheduleDeferredAssetTask(delayMs, controller.signal, () => {
+        void acquireFurnitureGlb(spec.url, {
+          signal: controller.signal,
+          alignment: spec.alignment,
+        })
+          .then((result) => {
+            if (result.status !== 'loaded') {
+              if (
+                !resourcesDisposed &&
+                !controller.signal.aborted &&
+                result.status === 'error'
+              ) {
+                furnitureAssetStates[spec.id] = 'fallback_error';
+                for (const ph of furniturePlaceholders.get(spec.id) ?? []) {
+                  ph.visible = true;
+                }
+                options?.onFurnitureAssetStateChange?.(
+                  spec.id,
+                  'fallback_error',
+                );
+              }
+              return;
+            }
+
+            if (resourcesDisposed || controller.signal.aborted) {
+              result.handle.dispose();
+              return;
+            }
+
+            result.handle.root.name = `furniture_${spec.id}_glb`;
+            furnitureAssetHandles.set(spec.id, result.handle);
+            root.add(result.handle.root);
+
+            for (const ph of furniturePlaceholders.get(spec.id) ?? []) {
+              ph.visible = false;
+            }
+            furnitureAssetStates[spec.id] = 'glb_loaded';
+            options?.onFurnitureAssetStateChange?.(spec.id, 'glb_loaded');
+          })
+          .catch(() => {
+            if (!resourcesDisposed && !controller.signal.aborted) {
+              furnitureAssetStates[spec.id] = 'fallback_error';
+              for (const ph of furniturePlaceholders.get(spec.id) ?? []) {
+                ph.visible = true;
+              }
+              options?.onFurnitureAssetStateChange?.(spec.id, 'fallback_error');
+            }
+          });
+      });
+    }
+  }
 
   // === 5. Eco Water Reflection Pond (1 animated shimmering Aero water mesh) ===
   const pondGeo = new PlaneGeometry(2.7, 1.55);
@@ -797,6 +1159,8 @@ export function buildProceduralApartment(
     roomPickMeshes,
     updateSelection,
     updateEnvironment,
+    getFurnitureAssetStates: () => ({ ...furnitureAssetStates }),
+    disposeFurnitureAssetInstance,
     disposeResources,
   };
   } catch (err) {

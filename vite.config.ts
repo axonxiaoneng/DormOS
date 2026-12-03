@@ -19,5 +19,18 @@ export default defineConfig({
     target: 'es2020',
     cssCodeSplit: true,
     minify: 'esbuild',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('three/examples/jsm/loaders/GLTFLoader')) {
+            return 'three-gltf-loader';
+          }
+          if (id.includes('node_modules/three')) {
+            return 'three-core';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

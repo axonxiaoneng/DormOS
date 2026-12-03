@@ -112,22 +112,30 @@ import {
 import {
   APARTMENT_DOORWAYS,
   APARTMENT_FLOOR_BOUNDS,
+  APARTMENT_FURNITURE_GLB_SPECS,
   APARTMENT_FURNITURE_OBSTACLES,
   APARTMENT_WALL_OBSTACLES,
   buildProceduralApartment,
+  type FurnitureAssetId,
   type SpatialObstacle2D,
 } from '../src/scene3d/builders/apartmentBuilder';
 import {
+  AC_BEDROOM_ALIGNMENT_SPEC,
   AC_LIVING_ALIGNMENT_SPEC,
   AC_LIVING_GLB_URL,
+  AC_WALL_UNIT_GLB_URL,
   buildProceduralDevices,
+  LAMP_PENDANT_GLB_URL,
+  LAMP_TABLE_GLB_URL,
   type AcExternalAssetState,
 } from '../src/scene3d/builders/devicesBuilder';
 import {
   collectAssetResources,
   createEmptyAssetDisposalSets,
+  createGlbAssetRegistry,
   createOwnedGlbAssetHandle,
   loadGlbAssetWithAbort,
+  loadGltfLoaderClass,
   type FetchLike,
 } from '../src/scene3d/assets/gltfAssetLoader';
 import {
@@ -8245,6 +8253,446 @@ async function runM6A1aAsyncTests(): Promise<void> {
       sharedMat.dispose();
       sharedTex.dispose();
       runtimeSharedTex.dispose();
+    },
+  );
+
+  // =========================================================================
+  // 11. M6-A1b Multi-Instance GLB Registry, Dual-AC, Smart Lamps & 6 Furniture GLBs
+  // =========================================================================
+
+  function makeLocalPublicFetchImpl(failUrls: Set<string> = new Set()): FetchLike {
+    return async (url, init) => {
+      if (init?.signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (failUrls.has(url)) {
+        return {
+          ok: false,
+          status: 404,
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      const relPath = url.replace(/^\.\//, '');
+      const fullPath = resolve(process.cwd(), 'public', relPath);
+      const buf = readFileSync(fullPath);
+      const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => ab,
+      };
+    };
+  }
+
+  await runAsyncTest(
+    'M6A1B-01',
+    'M6-A1b: Dynamic GLTFLoader, shared GlbAssetRegistry deduplication, material isolation, partial abort, & ref-counted disposal',
+    async () => {
+      // 1. Dynamic GLTFLoader import works and memoizes constructor promise
+      const [ctor1, ctor2] = await Promise.all([
+        loadGltfLoaderClass(),
+        loadGltfLoaderClass(),
+      ]);
+      assert.equal(ctor1, ctor2, 'loadGltfLoaderClass must memoize the dynamic import');
+
+      // 2. Concurrent acquisition of two instances shares 1 fetch & geometry buffers while isolating materials
+      let fetchCalls = 0;
+      const baseFetch = makeLocalPublicFetchImpl();
+      const registry = createGlbAssetRegistry({
+        fetchImpl: async (url, init) => {
+          fetchCalls += 1;
+          return baseFetch(url, init);
+        },
+      });
+
+      const [resLiving, resBedroom] = await Promise.all([
+        registry.acquireInstance(AC_WALL_UNIT_GLB_URL, {
+          alignment: AC_LIVING_ALIGNMENT_SPEC,
+        }),
+        registry.acquireInstance(AC_WALL_UNIT_GLB_URL, {
+          alignment: AC_BEDROOM_ALIGNMENT_SPEC,
+        }),
+      ]);
+      assert.equal(resLiving.status, 'loaded');
+      assert.equal(resBedroom.status, 'loaded');
+      assert.equal(fetchCalls, 1, 'concurrent multi-instance acquisition must deduplicate into 1 fetch');
+      assert.equal(registry.getStats().totalFetches, 1);
+      assert.equal(registry.getStats().activeInstancesByUrl[AC_WALL_UNIT_GLB_URL], 2);
+
+      // Verify shared geometry buffers AND isolated cloned materials
+      const shellLiving = resLiving.handle.root.getObjectByName('ac_chassis_shell') as Mesh;
+      const shellBedroom = resBedroom.handle.root.getObjectByName('ac_chassis_shell') as Mesh;
+      assert.equal(
+        shellLiving.geometry,
+        shellBedroom.geometry,
+        'sibling instances must share immutable BufferGeometry',
+      );
+      assert.notEqual(
+        shellLiving.material,
+        shellBedroom.material,
+        'sibling instances must own isolated cloned Material instances',
+      );
+      (shellLiving.material as MeshStandardMaterial).emissive.setHex(0xf59e0b);
+      assert.equal(
+        (shellBedroom.material as MeshStandardMaterial).emissive.getHex(),
+        0x000000,
+        'mutating instance A material must never bleed into instance B',
+      );
+
+      // Spy on shared geometries + per-instance cloned materials
+      const sharedGeos = Array.from(resLiving.handle.sharedResources!.geometries);
+      assert.equal(sharedGeos.length, 9);
+      const sharedGeoCounts = new Map<BufferGeometry, number>();
+      for (const g of sharedGeos) {
+        sharedGeoCounts.set(g, 0);
+        const orig = g.dispose.bind(g);
+        g.dispose = () => {
+          sharedGeoCounts.set(g, (sharedGeoCounts.get(g) ?? 0) + 1);
+          orig();
+        };
+      }
+      const livingMatCounts = new Map<Material, number>();
+      for (const m of resLiving.handle.ownedResources.materials) {
+        livingMatCounts.set(m, 0);
+        const orig = m.dispose.bind(m);
+        m.dispose = () => {
+          livingMatCounts.set(m, (livingMatCounts.get(m) ?? 0) + 1);
+          orig();
+        };
+      }
+      const bedroomMatCounts = new Map<Material, number>();
+      for (const m of resBedroom.handle.ownedResources.materials) {
+        bedroomMatCounts.set(m, 0);
+        const orig = m.dispose.bind(m);
+        m.dispose = () => {
+          bedroomMatCounts.set(m, (bedroomMatCounts.get(m) ?? 0) + 1);
+          orig();
+        };
+      }
+
+      // Disposing ONLY ac_living must free its cloned materials while keeping ac_bedroom & shared geometries alive!
+      resLiving.handle.dispose();
+      resLiving.handle.dispose(); // repeat dispose idempotent
+      assert.equal(registry.getStats().activeInstancesByUrl[AC_WALL_UNIT_GLB_URL], 1);
+      for (const [, c] of livingMatCounts) assert.equal(c, 1, 'disposed instance materials must dispose once');
+      for (const [, c] of bedroomMatCounts) assert.equal(c, 0, 'surviving sibling materials must stay alive');
+      for (const [, c] of sharedGeoCounts) assert.equal(c, 0, 'shared geometries must stay alive while refCount > 0');
+
+      // Disposing the final instance (ac_bedroom) must free its materials AND shared geometries strictly once!
+      resBedroom.handle.dispose();
+      resBedroom.handle.dispose();
+      assert.equal(registry.getStats().cachedUrls.length, 0);
+      for (const [, c] of bedroomMatCounts) assert.equal(c, 1);
+      for (const [, c] of sharedGeoCounts) assert.equal(c, 1, 'shared geometries must dispose strictly once when refCount hits 0');
+
+      // 3. Partial caller abort on concurrent in-flight load: aborting caller A must NOT break caller B
+      let releaseFetch!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseFetch = r;
+      });
+      let underlyingAborted = false;
+      const partialReg = createGlbAssetRegistry({
+        fetchImpl: async (url, init) => {
+          init?.signal?.addEventListener('abort', () => {
+            underlyingAborted = true;
+          });
+          await gate;
+          return baseFetch(url, init);
+        },
+      });
+      const ctrlA = new AbortController();
+      const ctrlB = new AbortController();
+      const pA = partialReg.acquireInstance(AC_WALL_UNIT_GLB_URL, {
+        signal: ctrlA.signal,
+        alignment: AC_LIVING_ALIGNMENT_SPEC,
+      });
+      const pB = partialReg.acquireInstance(AC_WALL_UNIT_GLB_URL, {
+        signal: ctrlB.signal,
+        alignment: AC_BEDROOM_ALIGNMENT_SPEC,
+      });
+      ctrlA.abort();
+      assert.equal(underlyingAborted, false, 'aborting 1 of 2 waiters must NOT abort shared fetch');
+      releaseFetch();
+      const [outA, outB] = await Promise.all([pA, pB]);
+      assert.equal(outA.status, 'aborted');
+      assert.equal(outB.status, 'loaded');
+      outB.handle.dispose();
+      assert.equal(partialReg.getStats().cachedUrls.length, 0);
+
+      // 4. Aborting ALL waiters must abort the shared underlying fetch
+      let allAbortedFlag = false;
+      let releaseFetch2!: () => void;
+      const gate2 = new Promise<void>((r) => {
+        releaseFetch2 = r;
+      });
+      const allAbortReg = createGlbAssetRegistry({
+        fetchImpl: async (url, init) => {
+          init?.signal?.addEventListener('abort', () => {
+            allAbortedFlag = true;
+          });
+          await gate2;
+          return baseFetch(url, init);
+        },
+      });
+      const ctrlC = new AbortController();
+      const ctrlD = new AbortController();
+      const pC = allAbortReg.acquireInstance(AC_WALL_UNIT_GLB_URL, { signal: ctrlC.signal });
+      const pD = allAbortReg.acquireInstance(AC_WALL_UNIT_GLB_URL, { signal: ctrlD.signal });
+      ctrlC.abort();
+      assert.equal(allAbortedFlag, false);
+      ctrlD.abort();
+      assert.equal(allAbortedFlag, true, 'aborting last active waiter must abort underlying fetch');
+      releaseFetch2();
+      const [outC, outD] = await Promise.all([pC, pD]);
+      assert.equal(outC.status, 'aborted');
+      assert.equal(outD.status, 'aborted');
+      assert.equal(allAbortReg.getStats().cachedUrls.length, 0);
+    },
+  );
+
+  await runAsyncTest(
+    'M6A1B-02',
+    'M6-A1b: Dual-instance AC (wall_north + wall_west) & 4 Aero smart lamps share 3 GLBs with independent state & disposal isolation',
+    async () => {
+      const registry = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(),
+      });
+      const settledDevices = new Set<string>();
+      let allReadyResolve!: () => void;
+      const allReady = new Promise<void>((r) => {
+        allReadyResolve = r;
+      });
+
+      const rig = buildProceduralDevices({
+        assetRegistry: registry,
+        immediateAssetLoads: true,
+        onExternalAssetStateChange: (deviceId, st) => {
+          if (st === 'glb_loaded') {
+            settledDevices.add(deviceId);
+            if (settledDevices.size === 6) {
+              allReadyResolve();
+            }
+          }
+        },
+      });
+
+      await allReady;
+
+      // Only 3 total fetches for 6 live device instances (2 ACs + 2 table lamps + 2 pendant lamps)!
+      const stats = registry.getStats();
+      assert.equal(stats.totalFetches, 3, `expected 3 deduplicated GLB fetches for 6 devices, got ${stats.totalFetches}`);
+      assert.equal(stats.activeInstancesByUrl[AC_WALL_UNIT_GLB_URL], 2);
+      assert.equal(stats.activeInstancesByUrl[LAMP_TABLE_GLB_URL], 2);
+      assert.equal(stats.activeInstancesByUrl[LAMP_PENDANT_GLB_URL], 2);
+
+      // Verify wall alignment of BOTH ACs (living north z=5.08, bedroom west x=0.11)
+      const acLivingGlb = rig.root.getObjectByName('device_ac_living_glb')!;
+      const acBedroomGlb = rig.root.getObjectByName('device_ac_bedroom_glb')!;
+      assert.ok(acLivingGlb && acBedroomGlb);
+      acLivingGlb.updateMatrixWorld(true);
+      acBedroomGlb.updateMatrixWorld(true);
+      const boxLiving = new Box3().setFromObject(acLivingGlb);
+      const boxBedroom = new Box3().setFromObject(acBedroomGlb);
+      assert.ok(Math.abs(boxLiving.min.z - 5.08) < 1e-3, `ac_living must sit flush on north wall z=5.08, got ${boxLiving.min.z}`);
+      assert.ok(Math.abs(boxBedroom.min.x - 0.11) < 1e-3, `ac_bedroom must sit flush on west wall x=0.11, got ${boxBedroom.min.x}`);
+
+      // Independent mode sync across ac_living (heat) vs ac_bedroom (cool) + independent lamps
+      const base = createInitialState();
+      const mixedDevices = {
+        ...base.home.devices,
+        ac_living: {
+          ...(base.home.devices.ac_living as Extract<SmartDevice, { kind: 'ac' }>),
+          on: true,
+          mode: 'heat' as const,
+        },
+        ac_bedroom: {
+          ...(base.home.devices.ac_bedroom as Extract<SmartDevice, { kind: 'ac' }>),
+          on: true,
+          mode: 'cool' as const,
+        },
+        light_bedroom: {
+          ...(base.home.devices.light_bedroom as Extract<SmartDevice, { kind: 'light' }>),
+          on: true,
+          brightness: 90,
+          colorTemp: 2800,
+        },
+        light_study: {
+          ...(base.home.devices.light_study as Extract<SmartDevice, { kind: 'light' }>),
+          on: false,
+          brightness: 80,
+          colorTemp: 6000,
+        },
+      };
+      rig.syncDevices(mixedDevices, true, 'ac_bedroom', null);
+      const tel = rig.getVisualTelemetry();
+      assert.equal(tel.acs.ac_living.assetState, 'glb_loaded');
+      assert.equal(tel.acs.ac_bedroom.assetState, 'glb_loaded');
+      assert.equal(tel.acs.ac_living.ledColorHex, '#f59e0b');
+      assert.equal(tel.acs.ac_bedroom.ledColorHex, '#0ea5e9');
+      assert.equal(tel.lights.light_bedroom.assetState, 'glb_loaded');
+      assert.equal(tel.lights.light_study.assetState, 'glb_loaded');
+      assert.equal(tel.lights.light_living.assetState, 'glb_loaded');
+      assert.equal(tel.lights.light_entryway.assetState, 'glb_loaded');
+
+      // Check isolated lamp_emissive_shade materials
+      const bedShade = (rig.root.getObjectByName('device_light_bedroom_glb')!.getObjectByName('lamp_emissive_shade') as Mesh).material as MeshStandardMaterial;
+      const studyShade = (rig.root.getObjectByName('device_light_study_glb')!.getObjectByName('lamp_emissive_shade') as Mesh).material as MeshStandardMaterial;
+      assert.equal(bedShade.emissive.getHex(), 0xffc864);
+      assert.equal(studyShade.emissiveIntensity, 0);
+
+      // Single-instance dispose of ac_living must NOT disturb ac_bedroom!
+      rig.disposeDeviceAssetInstance('ac_living');
+      assert.equal(rig.getVisualTelemetry().acs.ac_living.assetState, 'procedural');
+      assert.equal(rig.getVisualTelemetry().acs.ac_bedroom.assetState, 'glb_loaded');
+      assert.equal(rig.root.getObjectByName('device_ac_living_glb'), undefined);
+      assert.ok(rig.root.getObjectByName('device_ac_bedroom_glb'), 'ac_bedroom GLB must remain mounted after disposing ac_living');
+      assert.equal(registry.getStats().activeInstancesByUrl[AC_WALL_UNIT_GLB_URL], 1);
+
+      // Full dispose + repeat dispose releases every remaining instance & shared blueprint cleanly
+      rig.disposeResources();
+      rig.disposeResources();
+      assert.equal(registry.getStats().cachedUrls.length, 0);
+
+      // Mid-load abort on dual-instance buildProceduralDevices leaves 0 mounted GLBs & 0 cached blueprints
+      let releaseMidLoad!: () => void;
+      const midGate = new Promise<void>((r) => {
+        releaseMidLoad = r;
+      });
+      const baseFetch = makeLocalPublicFetchImpl();
+      const midReg = createGlbAssetRegistry({
+        fetchImpl: async (url, init) => {
+          await midGate;
+          return baseFetch(url, init);
+        },
+      });
+      const midRig = buildProceduralDevices({
+        assetRegistry: midReg,
+        immediateAssetLoads: true,
+      });
+      midRig.disposeResources();
+      releaseMidLoad();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(midRig.root.getObjectByName('device_ac_living_glb'), undefined);
+      assert.equal(midRig.root.getObjectByName('device_ac_bedroom_glb'), undefined);
+      assert.equal(midReg.getStats().cachedUrls.length, 0);
+    },
+  );
+
+  await runAsyncTest(
+    'M6A1B-03',
+    'M6-A1b: All 6 furniture GLBs align inside immutable collision contracts, preserve desk/nightstand heights, & fall back per-item on failure',
+    async () => {
+      const registry = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(),
+      });
+      const loadedIds = new Set<FurnitureAssetId>();
+      let allLoadedResolve!: () => void;
+      const allLoaded = new Promise<void>((r) => {
+        allLoadedResolve = r;
+      });
+
+      const aptRig = buildProceduralApartment({
+        assetRegistry: registry,
+        immediateAssetLoads: true,
+        onFurnitureAssetStateChange: (id, st) => {
+          if (st === 'glb_loaded') {
+            loadedIds.add(id);
+            if (loadedIds.size === 6) {
+              allLoadedResolve();
+            }
+          }
+        },
+      });
+
+      await allLoaded;
+
+      const states = aptRig.getFurnitureAssetStates();
+      const expectedIds: FurnitureAssetId[] = [
+        'sofa_living',
+        'coffee_table_living',
+        'bed_bedroom',
+        'nightstand_bedroom',
+        'desk_study',
+        'chair_study',
+      ];
+      for (const id of expectedIds) {
+        assert.equal(states[id], 'glb_loaded', `furniture ${id} must load cleanly`);
+        const ph = aptRig.root.getObjectByName(`placeholder_furniture_${id}`);
+        assert.ok(ph && ph.visible === false, `placeholder for ${id} must hide once GLB mounts`);
+        const glb = aptRig.root.getObjectByName(`furniture_${id}_glb`);
+        assert.ok(glb, `GLB root for ${id} must exist`);
+
+        // Verify strict uniform scaling & immutable contract bounds containment
+        const pivot = glb.children[0];
+        assert.ok(pivot);
+        assert.ok(Math.abs(pivot.scale.x - pivot.scale.y) < 1e-6);
+        assert.ok(Math.abs(pivot.scale.x - pivot.scale.z) < 1e-6);
+        glb.updateMatrixWorld(true);
+        const box = new Box3().setFromObject(glb);
+        const cb = APARTMENT_FURNITURE_GLB_SPECS[id].alignment.contractBounds!;
+        assert.ok(box.min.x >= cb.minX - 1e-3 && box.max.x <= cb.maxX + 1e-3, `${id} X out of contract bounds`);
+        assert.ok(box.min.y >= cb.minY - 1e-3 && box.max.y <= cb.maxY + 1e-3, `${id} Y out of contract bounds`);
+        assert.ok(box.min.z >= cb.minZ - 1e-3 && box.max.z <= cb.maxZ + 1e-3, `${id} Z out of contract bounds`);
+      }
+
+      // Critical surface height contracts: nightstand top ≈ 0.66 (lamp base), study desk glass top ≈ 0.975 (plug_study base)
+      const nightstandBox = new Box3().setFromObject(
+        aptRig.root.getObjectByName('furniture_nightstand_bedroom_glb')!,
+      );
+      assert.ok(
+        Math.abs(nightstandBox.max.y - 0.66) < 0.015,
+        `nightstand top expected ~0.66, got ${nightstandBox.max.y}`,
+      );
+      const deskGlassTop = aptRig.root
+        .getObjectByName('furniture_desk_study_glb')!
+        .getObjectByName('desk_aero_glass_top')!;
+      const deskTopBox = new Box3().setFromObject(deskGlassTop);
+      assert.ok(
+        Math.abs(deskTopBox.max.y - 0.975) < 0.015,
+        `desk glass top expected ~0.975 for plug_study & lamp_study, got ${deskTopBox.max.y}`,
+      );
+
+      // Single furniture instance dispose + full dispose cleanly frees all registry blueprints
+      aptRig.disposeFurnitureAssetInstance('sofa_living');
+      assert.equal(aptRig.getFurnitureAssetStates().sofa_living, 'procedural');
+      assert.equal(aptRig.root.getObjectByName('placeholder_furniture_sofa_living')!.visible, true);
+      aptRig.disposeResources();
+      aptRig.disposeResources();
+      assert.equal(registry.getStats().cachedUrls.length, 0);
+
+      // Per-item error fallback: 404 on coffee_table_living must preserve its procedural placeholder while other 5 load
+      const partialFailReg = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(
+          new Set([APARTMENT_FURNITURE_GLB_SPECS.coffee_table_living.url]),
+        ),
+      });
+      let settledCount = 0;
+      let partialDone!: () => void;
+      const partialReady = new Promise<void>((r) => {
+        partialDone = r;
+      });
+      const partialApt = buildProceduralApartment({
+        assetRegistry: partialFailReg,
+        immediateAssetLoads: true,
+        onFurnitureAssetStateChange: () => {
+          settledCount += 1;
+          if (settledCount === 6) partialDone();
+        },
+      });
+      await partialReady;
+      const partialStates = partialApt.getFurnitureAssetStates();
+      assert.equal(partialStates.coffee_table_living, 'fallback_error');
+      assert.equal(
+        partialApt.root.getObjectByName('placeholder_furniture_coffee_table_living')!.visible,
+        true,
+      );
+      assert.equal(partialStates.sofa_living, 'glb_loaded');
+      assert.equal(partialStates.bed_bedroom, 'glb_loaded');
+      partialApt.disposeResources();
+      assert.equal(partialFailReg.getStats().cachedUrls.length, 0);
     },
   );
 }
