@@ -142,6 +142,8 @@ import {
 } from '../src/scene3d/assets/gltfAssetLoader';
 import {
   buildProceduralEntities,
+  DORM_EV_ALIGNMENT_SPEC,
+  DORM_EV_GLB_URL,
   HUMAN_COLLISION_RADIUS,
   isSegmentClearOfObstacles,
   PARKED_CAR_OBSTACLE_2D,
@@ -151,6 +153,7 @@ import {
   resolveNextCarAnimationState,
   ROOM_STAND_ANCHORS,
   type CarAnimationPhase,
+  type EvExternalAssetState,
 } from '../src/scene3d/builders/entitiesBuilder';
 import {
   boxPart,
@@ -9015,6 +9018,272 @@ async function runM6A1aAsyncTests(): Promise<void> {
       errRig.disposeResources();
       assert.equal(reg.getStats().cachedUrls.length, 0);
       assert.equal(errReg.getStats().cachedUrls.length, 0);
+    },
+  );
+
+  await runAsyncTest(
+    'M6A3-01',
+    'M6-A3 P0: Real dorm_ev_aero.glb aligns inside PARKED_CAR_OBSTACLE_2D, drives hover/headlights/cabinAC/occupant/4-wheel rotation, & preserves AUD-007 FSM',
+    async () => {
+      const reg = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(),
+      });
+      let evLoadedResolve!: () => void;
+      const evLoaded = new Promise<void>((r) => {
+        evLoadedResolve = r;
+      });
+
+      const rig = buildProceduralEntities({
+        assetRegistry: reg,
+        immediateAssetLoads: true,
+        onCarAssetStateChange: (st) => {
+          if (st === 'glb_loaded') evLoadedResolve();
+        },
+      });
+      await evLoaded;
+
+      const base = createInitialState();
+      rig.syncEntities(base.human, base.car, { immediate: true });
+
+      const tel0 = rig.getEntityTelemetry();
+      assert.equal(tel0.car.assetState, 'glb_loaded');
+      assert.equal(tel0.car.pickable, true);
+      assert.ok(rig.getVehiclePickMeshes().length === 1);
+
+      const evRoot = rig.root.getObjectByName('entity_dorm_ev_root')!;
+      const evGlb = evRoot.getObjectByName('entity_dorm_ev_glb')!;
+      assert.ok(evGlb, 'entity_dorm_ev_glb must mount inside entity_dorm_ev_root');
+
+      // Procedural shell hidden once GLB mounts
+      assert.equal((evRoot.getObjectByName('entity_dorm_ev_body') as Mesh).visible, false);
+      assert.equal((evRoot.getObjectByName('entity_dorm_ev_canopy') as Mesh).visible, false);
+      assert.equal((evRoot.getObjectByName('entity_dorm_ev_headlight') as Mesh).visible, false);
+
+      // Verify GLB fits strictly inside DORM_EV_ALIGNMENT_SPEC.contractBounds (local) & PARKED_CAR_OBSTACLE_2D (world)
+      rig.root.updateMatrixWorld(true);
+      const glbWorldBox = new Box3().setFromObject(evGlb);
+      assert.ok(
+        glbWorldBox.min.x >= PARKED_CAR_OBSTACLE_2D.minX - 0.02 &&
+          glbWorldBox.max.x <= PARKED_CAR_OBSTACLE_2D.maxX + 0.02,
+        `DormEV world X [${glbWorldBox.min.x}, ${glbWorldBox.max.x}] must fit obstacle [${PARKED_CAR_OBSTACLE_2D.minX}, ${PARKED_CAR_OBSTACLE_2D.maxX}]`,
+      );
+      assert.ok(
+        glbWorldBox.min.z >= PARKED_CAR_OBSTACLE_2D.minZ - 0.02 &&
+          glbWorldBox.max.z <= PARKED_CAR_OBSTACLE_2D.maxZ + 0.02,
+        `DormEV world Z [${glbWorldBox.min.z}, ${glbWorldBox.max.z}] must fit obstacle [${PARKED_CAR_OBSTACLE_2D.minZ}, ${PARKED_CAR_OBSTACLE_2D.maxZ}]`,
+      );
+      const cb = DORM_EV_ALIGNMENT_SPEC.contractBounds!;
+      assert.ok(glbWorldBox.min.y >= 0.04 && glbWorldBox.max.y <= 0.05 + cb.maxY + 0.02);
+
+      // Hover highlight drives GLB ev_aero_body emissive
+      const bodyMesh = evGlb.getObjectByName('ev_aero_body') as Mesh;
+      const bodyMat = bodyMesh.material as MeshStandardMaterial;
+      rig.setVehicleHovered(true);
+      assert.equal(bodyMat.emissive.getHex(), 0x0284c7);
+      rig.setVehicleHovered(false);
+      assert.equal(bodyMat.emissive.getHex(), 0x000000);
+
+      // Unlock + Board + Cabin AC drives GLB headlights, canopy, occupant & airflow
+      const occupiedCar = {
+        ...base.car,
+        locked: false,
+        charging: false,
+        cabinAcOn: true,
+        location: 'home' as const,
+        tripStatus: 'parked' as const,
+      };
+      const occupiedHuman = {
+        ...base.human,
+        location: 'garage' as const,
+        inCar: true,
+        activity: 'idle' as const,
+      };
+      rig.syncEntities(occupiedHuman, occupiedCar, { immediate: true });
+
+      const canopyMat = (evGlb.getObjectByName('ev_aero_glass_canopy') as Mesh)
+        .material as MeshStandardMaterial;
+      const headlightMat = (evGlb.getObjectByName('ev_aero_headlights') as Mesh)
+        .material as MeshStandardMaterial;
+      assert.equal(headlightMat.emissive.getHex(), 0xfef08a);
+      assert.equal(canopyMat.emissive.getHex(), 0x38bdf8);
+      assert.equal(rig.getEntityTelemetry().human.inCarVisible, true);
+      assert.equal(rig.getEntityTelemetry().car.cabinAirflowVisible, true);
+
+      // Departure FSM moves evRoot, rotates all 4 GLB wheels, and hides cleanly (AUD-007 unpickable)
+      const awayCar = {
+        ...occupiedCar,
+        location: 'away' as const,
+        tripStatus: 'driving' as const,
+      };
+      rig.syncEntities(
+        { ...occupiedHuman, location: 'outside', inCar: true },
+        awayCar,
+      );
+      assert.equal(rig.getEntityTelemetry().car.animPhase, 'departing');
+      const wheelFl = evGlb.getObjectByName('ev_wheel_fl') as Mesh;
+      const wheelRr = evGlb.getObjectByName('ev_wheel_rr') as Mesh;
+      const initialRotZ = wheelFl.rotation.z;
+
+      rig.updateFrame(0.15, 1.0);
+      assert.notEqual(wheelFl.rotation.z, initialRotZ, 'GLB front wheel must rotate during departure');
+      assert.equal(wheelFl.rotation.z, wheelRr.rotation.z, 'all 4 GLB wheels must rotate uniformly');
+
+      // Advance through full departure -> away_hidden (AUD-007 unpickable)
+      for (let i = 0; i < 20; i += 1) {
+        rig.updateFrame(0.1, 1.2 + i * 0.1);
+      }
+      assert.equal(rig.getEntityTelemetry().car.animPhase, 'away_hidden');
+      assert.equal(rig.getEntityTelemetry().car.visible, false);
+      assert.equal(rig.getEntityTelemetry().car.pickable, false);
+      assert.equal(rig.getVehiclePickMeshes().length, 0);
+
+      // Return home & charge -> docks at x=8.1 with charging flow active
+      rig.syncEntities(
+        { ...base.human, location: 'garage', inCar: false },
+        { ...base.car, location: 'home', tripStatus: 'parked', locked: true, charging: true, cabinAcOn: false },
+        { immediate: true },
+      );
+      const parkedTel = rig.getEntityTelemetry();
+      assert.equal(parkedTel.car.animPhase, 'parked');
+      assert.equal(parkedTel.car.worldX, 8.1);
+      assert.equal(parkedTel.car.chargingFlowVisible, true);
+      assert.equal(parkedTel.car.pickable, true);
+
+      rig.disposeResources();
+      assert.equal(reg.getStats().cachedUrls.length, 0);
+    },
+  );
+
+  await runAsyncTest(
+    'M6A3-02',
+    'M6-A3 P0: DormEV GLB covers 404 fallback, mid-load abort late-dispose, standalone instance dispose, & single-dispose lifecycle',
+    async () => {
+      // 1. HTTP 404 fallback preserves procedural vehicle cleanly
+      const errReg = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(new Set([DORM_EV_GLB_URL])),
+      });
+      const events: EvExternalAssetState[] = [];
+      let errDone!: () => void;
+      const errReady = new Promise<void>((r) => {
+        errDone = r;
+      });
+      const errRig = buildProceduralEntities({
+        assetRegistry: errReg,
+        immediateAssetLoads: true,
+        onCarAssetStateChange: (st) => {
+          events.push(st);
+          if (st === 'fallback_error') errDone();
+        },
+      });
+      await errReady;
+      assert.deepEqual(events, ['fallback_error']);
+      assert.equal(errRig.getEntityTelemetry().car.assetState, 'fallback_error');
+      assert.equal(
+        (errRig.root.getObjectByName('entity_dorm_ev_body') as Mesh).visible,
+        true,
+      );
+      assert.equal(errRig.root.getObjectByName('entity_dorm_ev_glb'), undefined);
+      errRig.disposeResources();
+      assert.equal(errReg.getStats().cachedUrls.length, 0);
+
+      // 2. Mid-load abort disposes late scene & leaves 0 cached blueprints
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseGate = r;
+      });
+      const baseFetch = makeLocalPublicFetchImpl();
+      const abortReg = createGlbAssetRegistry({
+        fetchImpl: async (url, init) => {
+          await gate;
+          return baseFetch(url, init);
+        },
+      });
+      const abortRig = buildProceduralEntities({
+        assetRegistry: abortReg,
+        immediateAssetLoads: true,
+      });
+      abortRig.disposeResources();
+      releaseGate();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(abortRig.root.getObjectByName('entity_dorm_ev_glb'), undefined);
+      assert.equal(abortReg.getStats().cachedUrls.length, 0);
+
+      // 3. Standalone disposeCarAssetInstance() restores procedural & full dispose frees GLB once
+      const liveReg = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(),
+      });
+      let liveReadyResolve!: () => void;
+      const liveReady = new Promise<void>((r) => {
+        liveReadyResolve = r;
+      });
+      const liveRig = buildProceduralEntities({
+        assetRegistry: liveReg,
+        immediateAssetLoads: true,
+        onCarAssetStateChange: (st) => {
+          if (st === 'glb_loaded') liveReadyResolve();
+        },
+      });
+      await liveReady;
+      assert.equal(liveReg.getStats().activeInstancesByUrl[DORM_EV_GLB_URL], 1);
+
+      liveRig.disposeCarAssetInstance();
+      assert.equal(liveRig.getEntityTelemetry().car.assetState, 'procedural');
+      assert.equal((liveRig.root.getObjectByName('entity_dorm_ev_body') as Mesh).visible, true);
+      assert.equal(liveRig.root.getObjectByName('entity_dorm_ev_glb'), undefined);
+      assert.equal(liveReg.getStats().cachedUrls.length, 0);
+
+      // 4. Full scene-wide disposal on freshly loaded GLB (mirroring DormScene3DEngine.dispose)
+      let secondResolve!: () => void;
+      const secondReady = new Promise<void>((r) => {
+        secondResolve = r;
+      });
+      const secondRig = buildProceduralEntities({
+        assetRegistry: liveReg,
+        immediateAssetLoads: true,
+        onCarAssetStateChange: (st) => {
+          if (st === 'glb_loaded') secondResolve();
+        },
+      });
+      await secondReady;
+      const glbRoot = secondRig.root.getObjectByName('entity_dorm_ev_glb')!;
+      const glbRes = collectAssetResources(glbRoot);
+      assert.equal(glbRes.geometries.size, 4, 'dorm_ev_aero.glb has 4 unique geometries');
+      assert.equal(glbRes.materials.size, 4, 'dorm_ev_aero.glb has 4 unique materials');
+
+      const geoCounts = new Map<BufferGeometry, number>();
+      for (const g of glbRes.geometries) {
+        geoCounts.set(g, 0);
+        const orig = g.dispose.bind(g);
+        g.dispose = () => {
+          geoCounts.set(g, (geoCounts.get(g) ?? 0) + 1);
+          orig();
+        };
+      }
+      const matCounts = new Map<Material, number>();
+      for (const m of glbRes.materials) {
+        matCounts.set(m, 0);
+        const orig = m.dispose.bind(m);
+        m.dispose = () => {
+          matCounts.set(m, (matCounts.get(m) ?? 0) + 1);
+          orig();
+        };
+      }
+
+      const seen = createEmptyAssetDisposalSets();
+      secondRig.disposeResources(
+        seen.materials,
+        seen.textures,
+        seen.geometries,
+        seen.lights,
+        seen.instancedMeshes,
+      );
+      secondRig.disposeResources(); // repeat dispose idempotent
+
+      for (const [, c] of geoCounts) assert.equal(c, 1);
+      for (const [, c] of matCounts) assert.equal(c, 1);
+      assert.equal(liveReg.getStats().cachedUrls.length, 0);
+      liveRig.disposeResources();
     },
   );
 }

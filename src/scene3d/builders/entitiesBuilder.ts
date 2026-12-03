@@ -39,6 +39,15 @@ import {
   type SpatialObstacle2D,
 } from './apartmentBuilder';
 import {
+  createGlbAssetRegistry,
+  loadGlbAssetWithAbort,
+  type GlbAlignmentSpec,
+  type GlbAssetRegistry,
+  type LoadGlbOptions,
+  type LoadGlbResult,
+  type OwnedGlbAssetHandle,
+} from '../assets/gltfAssetLoader';
+import {
   boxPart,
   disposeMaterialOnce,
   disposeObjectTree,
@@ -63,6 +72,46 @@ export interface HumanPoseTarget {
   z: number;
   facingYaw: number;
   poseKind: 'standing' | 'sitting_study' | 'lying_bed' | 'in_car' | 'hidden';
+}
+
+export type EvExternalAssetState =
+  | 'procedural'
+  | 'loading'
+  | 'glb_loaded'
+  | 'fallback_error';
+
+export const DORM_EV_GLB_URL = './models/vehicles/dorm_ev_aero.glb';
+
+export const DORM_EV_ALIGNMENT_SPEC: GlbAlignmentSpec = {
+  maxSize: [3.56, 1.28, 1.54],
+  anchor: [0, 0, 0],
+  mountMode: 'floor',
+  mountPlaneCoord: 0,
+  rotationRad: [0, 0, 0],
+  contractBounds: {
+    minX: -1.79,
+    maxX: 1.79,
+    minY: -0.01,
+    maxY: 1.32,
+    minZ: -0.78,
+    maxZ: 0.78,
+  },
+};
+
+export interface EntitiesBuilderOptions extends ProceduralBuilderOptions {
+  /** Shared reference-counted GLB asset registry */
+  assetRegistry?: GlbAssetRegistry;
+  /** Optional generic async GLB loader override for deterministic Node tests */
+  loadGlbAsset?: (
+    url: string,
+    options: LoadGlbOptions,
+  ) => Promise<LoadGlbResult>;
+  /** Disable automatic browser GLB upgrade (procedural-only fallback) */
+  disableExternalAssets?: boolean;
+  /** Execute GLB load immediately without staggered delay */
+  immediateAssetLoads?: boolean;
+  /** Invoked whenever DormEV GLB transitions state */
+  onCarAssetStateChange?: (state: EvExternalAssetState) => void;
 }
 
 export interface EntityVisualTelemetry {
@@ -95,6 +144,7 @@ export interface EntityVisualTelemetry {
     chargingFlowVisible: boolean;
     cabinAirflowVisible: boolean;
     headlightEmissiveHex: string;
+    assetState: EvExternalAssetState;
   };
 }
 
@@ -111,6 +161,7 @@ export interface ProceduralEntitiesRig {
   getEntityTelemetry: () => EntityVisualTelemetry;
   getHumanLabelAnchor: () => Vector3;
   getCarLabelAnchor: () => Vector3;
+  disposeCarAssetInstance: () => void;
   disposeResources: (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
@@ -668,13 +719,51 @@ function normalizeAngleDelta(delta: number): number {
  * vehicle raycast hitbox, and strict AUD-007 visibility synchronization.
  */
 export function buildProceduralEntities(
-  options?: ProceduralBuilderOptions,
+  options?: EntitiesBuilderOptions,
 ): ProceduralEntitiesRig {
   const root = new Group();
   root.name = 'dormos_m63_entities_root';
 
   let sharedHitboxMat: MeshBasicMaterial | null = null;
+  let evAbortController: AbortController | null = null;
+  let evAssetHandle: OwnedGlbAssetHandle | null = null;
+  let carAssetState: EvExternalAssetState = 'procedural';
+  let externalEvBodyMat: MeshStandardMaterial | null = null;
+  let externalEvCanopyMat: MeshStandardMaterial | null = null;
+  let externalEvHeadlightMat: MeshStandardMaterial | null = null;
+  let externalEvWheels: Mesh[] = [];
+  let evProceduralParts: {
+    bodyMesh: Mesh;
+    canopyMesh: Mesh;
+    headlightBar: Mesh;
+    wheels: Mesh[];
+  } | null = null;
+
   let resourcesDisposed = false;
+  const disposeCarAssetInstance = () => {
+    if (evAbortController) {
+      evAbortController.abort();
+      evAbortController = null;
+    }
+    if (evAssetHandle) {
+      evAssetHandle.dispose();
+      evAssetHandle = null;
+    }
+    externalEvBodyMat = null;
+    externalEvCanopyMat = null;
+    externalEvHeadlightMat = null;
+    externalEvWheels = [];
+    carAssetState = 'procedural';
+    if (!resourcesDisposed && evProceduralParts) {
+      evProceduralParts.bodyMesh.visible = true;
+      evProceduralParts.canopyMesh.visible = true;
+      evProceduralParts.headlightBar.visible = true;
+      for (const w of evProceduralParts.wheels) {
+        w.visible = true;
+      }
+    }
+  };
+
   const disposeResources = (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
@@ -687,11 +776,32 @@ export function buildProceduralEntities(
     }
     resourcesDisposed = true;
 
+    if (evAbortController) {
+      evAbortController.abort();
+      evAbortController = null;
+    }
+
     const geos = seenGeometries ?? new Set<BufferGeometry>();
     const mats = seenMaterials ?? new Set<Material>();
     const texs = seenTextures ?? new Set<Texture>();
     const lights = seenLights ?? new Set<Light>();
     const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
+
+    // Dispose GLB handle FIRST so shared blueprint refCount decrements before tree traversal
+    if (evAssetHandle) {
+      evAssetHandle.dispose({
+        geometries: geos,
+        materials: mats,
+        textures: texs,
+        lights,
+        instancedMeshes: instanced,
+      });
+      evAssetHandle = null;
+    }
+    externalEvBodyMat = null;
+    externalEvCanopyMat = null;
+    externalEvHeadlightMat = null;
+    externalEvWheels = [];
 
     disposeObjectTree(root, geos, mats, texs, lights, instanced);
     if (sharedHitboxMat) {
@@ -1019,6 +1129,10 @@ export function buildProceduralEntities(
     vehicleHovered = hovered;
     evBodyMat.emissive.setHex(hovered ? 0x0284c7 : 0x000000);
     evBodyMat.emissiveIntensity = hovered ? 0.16 : 0;
+    if (externalEvBodyMat) {
+      externalEvBodyMat.emissive.setHex(hovered ? 0x0284c7 : 0x000000);
+      externalEvBodyMat.emissiveIntensity = hovered ? 0.16 : 0;
+    }
   };
 
   const humanLabelAnchor = new Vector3(humanPos.x, 1.95, humanPos.z);
@@ -1099,11 +1213,21 @@ export function buildProceduralEntities(
     headlightMat.color.setHex(brightLights ? 0xfef08a : 0x94a3b8);
     headlightMat.emissive.setHex(brightLights ? 0xfef08a : 0x334155);
     headlightMat.emissiveIntensity = brightLights ? 1.35 : 0.15;
+    if (externalEvHeadlightMat) {
+      externalEvHeadlightMat.color.setHex(brightLights ? 0xfef08a : 0x94a3b8);
+      externalEvHeadlightMat.emissive.setHex(brightLights ? 0xfef08a : 0x334155);
+      externalEvHeadlightMat.emissiveIntensity = brightLights ? 1.35 : 0.15;
+    }
 
     // Canopy glow reflects Cabin AC state
     evCanopyMat.color.setHex(lastCarCabinAcOn ? 0x0ea5e9 : 0x075985);
     evCanopyMat.emissive.setHex(lastCarCabinAcOn ? 0x38bdf8 : 0x0284c7);
     evCanopyMat.emissiveIntensity = lastCarCabinAcOn ? 0.42 : 0.1;
+    if (externalEvCanopyMat) {
+      externalEvCanopyMat.color.setHex(lastCarCabinAcOn ? 0x0ea5e9 : 0x075985);
+      externalEvCanopyMat.emissive.setHex(lastCarCabinAcOn ? 0x38bdf8 : 0x0284c7);
+      externalEvCanopyMat.emissiveIntensity = lastCarCabinAcOn ? 0.42 : 0.1;
+    }
 
     // Seated occupant visible ONLY when contract says showHumanInCar
     seatedOccupantGroup.visible =
@@ -1303,6 +1427,9 @@ export function buildProceduralEntities(
       for (const w of wheels) {
         w.rotation.z += wheelRotDelta;
       }
+      for (const w of externalEvWheels) {
+        w.rotation.z += wheelRotDelta;
+      }
     }
 
     // 3. Animate Cabin AC Airflow Ribbon
@@ -1377,9 +1504,138 @@ export function buildProceduralEntities(
       worldZ: PARKED_CAR_Z,
       chargingFlowVisible: chargeCableMesh.visible,
       cabinAirflowVisible: cabinAirflowMesh.visible,
-      headlightEmissiveHex: `#${headlightMat.emissive.getHexString()}`,
+      headlightEmissiveHex: `#${(externalEvHeadlightMat ?? headlightMat).emissive.getHexString()}`,
+      assetState: carAssetState,
     },
   });
+
+  // Wire asynchronous GLB upgrade for DormEV Aero 1 (preserving t=0 procedural fallback)
+  evProceduralParts = {
+    bodyMesh: evBodyMesh,
+    canopyMesh: evCanopyMesh,
+    headlightBar,
+    wheels,
+  };
+
+  const isBrowserRuntime =
+    typeof window !== 'undefined' &&
+    typeof window.document !== 'undefined' &&
+    typeof window.location?.href === 'string' &&
+    typeof fetch === 'function';
+
+  const shouldLoadCarGlb =
+    !options?.disableExternalAssets &&
+    (Boolean(options?.assetRegistry) ||
+      typeof options?.loadGlbAsset === 'function' ||
+      isBrowserRuntime);
+
+  if (shouldLoadCarGlb) {
+    const controller = new AbortController();
+    evAbortController = controller;
+    carAssetState = 'loading';
+
+    const localReg =
+      !options?.assetRegistry && !options?.loadGlbAsset
+        ? createGlbAssetRegistry()
+        : null;
+    const acquireCarGlb = (url: string, loadOpts: LoadGlbOptions) => {
+      if (options?.loadGlbAsset) {
+        return options.loadGlbAsset(url, loadOpts);
+      }
+      if (options?.assetRegistry) {
+        return options.assetRegistry.acquireInstance(url, loadOpts);
+      }
+      if (localReg) {
+        return localReg.acquireInstance(url, loadOpts);
+      }
+      return loadGlbAssetWithAbort(url, loadOpts);
+    };
+
+    void acquireCarGlb(DORM_EV_GLB_URL, {
+      signal: controller.signal,
+      alignment: DORM_EV_ALIGNMENT_SPEC,
+    })
+      .then((result) => {
+        if (result.status !== 'loaded') {
+          if (
+            !resourcesDisposed &&
+            !controller.signal.aborted &&
+            result.status === 'error'
+          ) {
+            carAssetState = 'fallback_error';
+            options?.onCarAssetStateChange?.('fallback_error');
+          }
+          return;
+        }
+
+        if (resourcesDisposed || controller.signal.aborted) {
+          result.handle.dispose();
+          return;
+        }
+
+        result.handle.root.name = 'entity_dorm_ev_glb';
+        evAssetHandle = result.handle;
+        evRoot.add(result.handle.root);
+
+        const glbBody = result.handle.root.getObjectByName('ev_aero_body') as
+          | Mesh
+          | undefined;
+        if (glbBody) {
+          glbBody.castShadow = true;
+          glbBody.receiveShadow = true;
+          if (glbBody.material instanceof MeshStandardMaterial) {
+            externalEvBodyMat = glbBody.material;
+            externalEvBodyMat.emissive.setHex(vehicleHovered ? 0x0284c7 : 0x000000);
+            externalEvBodyMat.emissiveIntensity = vehicleHovered ? 0.16 : 0;
+          }
+        }
+
+        const glbCanopy = result.handle.root.getObjectByName(
+          'ev_aero_glass_canopy',
+        ) as Mesh | undefined;
+        if (glbCanopy?.material instanceof MeshStandardMaterial) {
+          externalEvCanopyMat = glbCanopy.material;
+        }
+
+        const glbHeadlights = result.handle.root.getObjectByName(
+          'ev_aero_headlights',
+        ) as Mesh | undefined;
+        if (glbHeadlights?.material instanceof MeshStandardMaterial) {
+          externalEvHeadlightMat = glbHeadlights.material;
+        }
+
+        externalEvWheels = [];
+        for (const wName of [
+          'ev_wheel_fl',
+          'ev_wheel_fr',
+          'ev_wheel_rl',
+          'ev_wheel_rr',
+        ]) {
+          const wObj = result.handle.root.getObjectByName(wName);
+          if (wObj instanceof Mesh) {
+            externalEvWheels.push(wObj);
+          }
+        }
+
+        // Hide procedural car shell once sculpted GLB is safely mounted
+        evBodyMesh.visible = false;
+        evCanopyMesh.visible = false;
+        headlightBar.visible = false;
+        for (const w of wheels) {
+          w.visible = false;
+        }
+
+        carAssetState = 'glb_loaded';
+        syncCarVisualAttributes();
+        options?.onCarAssetStateChange?.('glb_loaded');
+      })
+      .catch(() => {
+        if (!resourcesDisposed && !controller.signal.aborted) {
+          carAssetState = 'fallback_error';
+          options?.onCarAssetStateChange?.('fallback_error');
+        }
+      });
+  }
 
   options?.onBeforeFinalize?.(root);
 
@@ -1392,6 +1648,7 @@ export function buildProceduralEntities(
     getEntityTelemetry,
     getHumanLabelAnchor: () => humanLabelAnchor,
     getCarLabelAnchor: () => carLabelAnchor,
+    disposeCarAssetInstance,
     disposeResources,
   };
   } catch (err) {

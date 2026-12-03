@@ -328,6 +328,11 @@ export class DormScene3DEngine {
               this.devicesRig.getVisualTelemetry(),
             );
           }
+          if (this.entitiesRig) {
+            this.canvas.dataset.entityState = JSON.stringify(
+              this.entitiesRig.getEntityTelemetry(),
+            );
+          }
           if (this.apartmentRig) {
             this.canvas.dataset.furnitureAssets = JSON.stringify(
               this.apartmentRig.getFurnitureAssetStates(),
@@ -362,7 +367,10 @@ export class DormScene3DEngine {
       this.scene.add(this.devicesRig.root);
       this.entitiesRig = this.initOverrides?.buildEntities
         ? this.initOverrides.buildEntities()
-        : buildProceduralEntities();
+        : buildProceduralEntities({
+            assetRegistry: this.assetRegistry,
+            onCarAssetStateChange: refreshAssetTelemetryAndRender,
+          });
       this.scene.add(this.entitiesRig.root);
 
       this.applyVisualState(true);
