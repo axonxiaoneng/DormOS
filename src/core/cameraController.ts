@@ -57,6 +57,7 @@ export interface CameraSignalSnapshot {
   activity: DormOSState['human']['activity'];
   forced: boolean;
   forcedReason: ForcedOverviewReason;
+  controlMode?: DormOSState['human']['controlMode'];
 }
 
 export interface CameraSessionState {
@@ -529,6 +530,7 @@ export function createCameraSignalSnapshot(
     activity: human.activity,
     forced: forced.force,
     forcedReason: forced.reason,
+    controlMode: human.controlMode,
   };
 }
 
@@ -714,8 +716,17 @@ export function applySignalChangeToSession(
   const locationChanged = prevSignal.location !== human.location;
   const forcedChanged = prevSignal.forced !== forcedOverview.force;
   const forcedReasonChanged = prevSignal.forcedReason !== forcedOverview.reason;
+  const enteredAutonomous =
+    prevSignal.controlMode !== undefined &&
+    prevSignal.controlMode !== 'autonomous' &&
+    human.controlMode === 'autonomous';
 
-  if (!locationChanged && !forcedChanged && !forcedReasonChanged) {
+  if (
+    !locationChanged &&
+    !forcedChanged &&
+    !forcedReasonChanged &&
+    !enteredAutonomous
+  ) {
     return { session, clearManualInteracting: false };
   }
 
@@ -784,16 +795,19 @@ export function applySignalChangeToSession(
     return { session, clearManualInteracting: false };
   }
 
-  // Standard on-Home A3 / B1 / B3 follow-human transition
+  // Standard on-Home A3 / B1 / B3 follow-human transition (or single preset restore on manual -> autonomous)
   const nextSeq = session.transitionSeq + 1;
   return {
     session: {
       ...session,
       transitionSeq: nextSeq,
       cameraState: buildFollowHumanState(human, profile, nextSeq, {
-        delayMs: locationChanged ? profile.followDelayMs : 0,
+        delayMs: locationChanged && !enteredAutonomous ? profile.followDelayMs : 0,
         durationMs: profile.transitionDurationMs,
-        overrideZoom: forcedChanged ? null : session.cameraState.userZoomOverride,
+        overrideZoom:
+          forcedChanged || enteredAutonomous
+            ? null
+            : session.cameraState.userZoomOverride,
       }),
     },
     clearManualInteracting: false,
@@ -1156,9 +1170,10 @@ export function useSmartCamera(
   carRef.current = car;
   isHomeActiveRef.current = isHomeActive;
 
-  // Exact 4 scalar fields read by evaluateForcedOverview (immune to per-tick object clones)
+  // Exact scalar fields read by evaluateForcedOverview & mode transitions (immune to per-tick object clones)
   const humanLocation = human.location;
   const humanActivity = human.activity;
+  const humanControlMode = human.controlMode;
   const carTripStatus = car.tripStatus;
   const carLocation = car.location;
 
@@ -1181,6 +1196,7 @@ export function useSmartCamera(
     activity: humanActivity,
     forced: forcedOverview.force,
     forcedReason: forcedOverview.reason,
+    controlMode: humanControlMode,
   });
 
   // Track viewport resize / orientation changes (Mobile / PAD portrait-landscape / PC)
@@ -1242,23 +1258,29 @@ export function useSmartCamera(
     );
   }, [resetVersion]);
 
-  // React to human movement, autonomous schedule changes, and forced overview transitions
+  // React to human movement, autonomous mode/schedule changes, and forced overview transitions
   useEffect(() => {
     const prev = prevSignalRef.current;
     const curHuman = humanRef.current;
     const curCar = carRef.current;
+    const enteredAutonomous =
+      prev.controlMode !== undefined &&
+      prev.controlMode !== 'autonomous' &&
+      humanControlMode === 'autonomous';
 
     prevSignalRef.current = {
       location: humanLocation,
       activity: humanActivity,
       forced: forcedOverview.force,
       forcedReason: forcedOverview.reason,
+      controlMode: humanControlMode,
     };
 
     if (
       prev.location === humanLocation &&
       prev.forced === forcedOverview.force &&
-      prev.forcedReason === forcedOverview.reason
+      prev.forcedReason === forcedOverview.reason &&
+      !enteredAutonomous
     ) {
       return;
     }
@@ -1283,6 +1305,7 @@ export function useSmartCamera(
   }, [
     humanLocation,
     humanActivity,
+    humanControlMode,
     forcedOverview.force,
     forcedOverview.reason,
   ]);

@@ -74,6 +74,29 @@ export interface HumanPoseTarget {
   poseKind: 'standing' | 'sitting_study' | 'lying_bed' | 'in_car' | 'hidden';
 }
 
+export interface BedLyingPoseSpec {
+  facingYaw: number;
+  pivotY: number;
+  pivotZ: number;
+  pivotRotationX: number;
+}
+
+/**
+ * Pure bed lying orientation helper (Bug 3 fix):
+ * Rotating humanBodyPivot by -π/2 around local +X lays local +Y (head) along -Z (toward
+ * headboard/pillows) and keeps local +Z (face) facing +Y (upward), while aligning
+ * humanRoot.rotation.y = bedHeadToFootYawRad handles any bed placement direction.
+ */
+export function resolveBedLyingPose(bedHeadToFootYawRad = 0): BedLyingPoseSpec {
+  const safeYaw = Number.isFinite(bedHeadToFootYawRad) ? bedHeadToFootYawRad : 0;
+  return {
+    facingYaw: safeYaw,
+    pivotY: 0.14,
+    pivotZ: 0.68,
+    pivotRotationX: -Math.PI / 2,
+  };
+}
+
 export type EvExternalAssetState =
   | 'procedural'
   | 'loading'
@@ -682,13 +705,13 @@ export function resolveHumanPoseTarget(
     };
   }
 
-  // Bedroom bed mattress top at (2.7, 0.72, 2.35), pillows at z=1.52
+  // Bedroom bed mattress top at (2.7, 0.72, 2.35), pillows at z=1.52 (north headboard -> south foot)
   if (room === 'bedroom' && human.activity === 'resting') {
     return {
       x: 2.7,
       y: 0.78,
       z: 2.35,
-      facingYaw: 0,
+      facingYaw: resolveBedLyingPose(0).facingYaw,
       poseKind: 'lying_bed',
     };
   }
@@ -868,6 +891,7 @@ export function buildProceduralEntities(
     },
   ]);
   const headMesh = new Mesh(headMergedGeo, humanMergedMat);
+  headMesh.name = 'entity_human_head';
   headMesh.position.set(0, 1.42, 0);
   headMesh.castShadow = true;
   humanBodyPivot.add(headMesh);
@@ -884,8 +908,10 @@ export function buildProceduralEntities(
   const legGeo = new CylinderGeometry(0.068, 0.056, 0.62, 8);
   legGeo.translate(0, -0.31, 0);
   const leftLeg = new Mesh(legGeo, legMat);
+  leftLeg.name = 'entity_human_left_leg';
   leftLeg.position.set(-0.1, 0.64, 0);
   const rightLeg = new Mesh(legGeo, legMat);
+  rightLeg.name = 'entity_human_right_leg';
   rightLeg.position.set(0.1, 0.64, 0);
   humanBodyPivot.add(leftLeg, rightLeg);
 
@@ -1169,13 +1195,15 @@ export function buildProceduralEntities(
     }
 
     if (poseKind === 'lying_bed') {
-      // Reclined horizontally on bedroom bed mattress with calm breathing
-      humanBodyPivot.position.set(0, 0.16, -0.72);
-      humanBodyPivot.rotation.set(Math.PI / 2, 0, 0);
+      // Reclined face-up on bedroom bed mattress with head resting toward headboard/pillows (-Z)
+      const bedPose = resolveBedLyingPose(0);
+      const breath = Math.sin(elapsedSeconds * 1.6) * 0.012;
+      humanBodyPivot.position.set(0, bedPose.pivotY + breath, bedPose.pivotZ);
+      humanBodyPivot.rotation.set(bedPose.pivotRotationX, 0, 0);
       leftLeg.rotation.x = 0.04;
       rightLeg.rotation.x = -0.04;
-      leftArm.rotation.x = 0.12;
-      rightArm.rotation.x = 0.12;
+      leftArm.rotation.x = 0.08;
+      rightArm.rotation.x = 0.08;
       humanRing.visible = false;
       return;
     }

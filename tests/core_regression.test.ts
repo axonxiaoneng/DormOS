@@ -65,6 +65,12 @@ import {
   shouldEmitLeftHome,
 } from '../src/core/humanEngine';
 import {
+  createIdleAutoFollowController,
+  IDLE_AUTO_FOLLOW_MS,
+  shouldTriggerIdleAutoFollow,
+  type IdleAutoFollowSnapshot,
+} from '../src/core/idleAutoFollowController';
+import {
   APP_STAGE_LABEL,
   APP_STAGE_NUMBER,
   createInitialState,
@@ -78,6 +84,7 @@ import {
   BufferGeometry,
   Color,
   DirectionalLight,
+  Euler,
   Group,
   HemisphereLight,
   InstancedMesh,
@@ -153,6 +160,7 @@ import {
   PARKED_CAR_OBSTACLE_2D,
   planHumanWaypoints,
   planValidatedWaypointsFromPosition,
+  resolveBedLyingPose,
   resolveHumanPoseTarget,
   resolveNextCarAnimationState,
   ROOM_STAND_ANCHORS,
@@ -8021,6 +8029,398 @@ runTest('D4-02', 'Bug 2 regression: Full 360° free-view orbit, FollowHuman defa
   } finally {
     performance.now = origPerfNow;
   }
+});
+
+// =========================================================================
+// 9C. Day 5 Bug Fixes & 5s Idle Auto-Follow Regression Tests (D5-01 ~ D5-03)
+// =========================================================================
+
+runTest('D5-01', 'Bug 3 regression: Lying bed pose places head toward headboard/pillows face-up with orientation-general support & clean wake-up', () => {
+  const s = createInitialState();
+  const entRig = buildProceduralEntities({ disableExternalAssets: true });
+
+  try {
+    // 1. Resting in bedroom lies on bed (center x=2.7, z=2.35; pillows z=1.52; foot z=3.61)
+    entRig.syncEntities(
+      { ...s.human, location: 'bedroom', activity: 'resting', inCar: false },
+      s.car,
+      { immediate: true },
+    );
+    entRig.updateFrame(0.016, 0);
+    entRig.root.updateMatrixWorld(true);
+
+    const headObj = entRig.root.getObjectByName('entity_human_head')!;
+    const leftLegObj = entRig.root.getObjectByName('entity_human_left_leg')!;
+    const rightLegObj = entRig.root.getObjectByName('entity_human_right_leg')!;
+    const bodyPivot = entRig.root.getObjectByName('entity_human_body_pivot')!;
+    assert.ok(headObj && leftLegObj && rightLegObj && bodyPivot);
+
+    const headWorld = headObj.getWorldPosition(new Vector3());
+    const legMidZ =
+      (leftLegObj.getWorldPosition(new Vector3()).z +
+        rightLegObj.getWorldPosition(new Vector3()).z) /
+      2;
+
+    assert.ok(
+      headWorld.z < 1.9 && headWorld.z >= 1.25,
+      `Head z=${headWorld.z.toFixed(3)} must rest near north headboard pillows [1.25, 1.9)`,
+    );
+    assert.ok(
+      headWorld.z < legMidZ - 0.5,
+      `Head z=${headWorld.z.toFixed(3)} must be strictly north of legs z=${legMidZ.toFixed(3)}`,
+    );
+    assert.ok(
+      headWorld.y >= 0.72 && headWorld.y <= 1.05,
+      `Head y=${headWorld.y.toFixed(3)} must sit cleanly on mattress/pillows without clipping or floating`,
+    );
+
+    // Local +Z (face direction) points upward (+Y in world) under -90° X rotation
+    const faceDir = new Vector3(0, 0, 1).applyEuler(
+      new Euler(bodyPivot.rotation.x, bodyPivot.rotation.y, bodyPivot.rotation.z),
+    );
+    assert.ok(faceDir.y > 0.99, `Character face must point upward (+Y), got y=${faceDir.y}`);
+
+    // 2. Arbitrary bed placement orientations (0°, 90°, 180°, -90°) always align head toward (-sin yaw, -cos yaw)
+    for (const yaw of [0, Math.PI / 2, Math.PI, -Math.PI / 2]) {
+      const spec = resolveBedLyingPose(yaw);
+      const localHeadToHeadboard = new Vector3(0, 1, 0)
+        .applyEuler(new Euler(spec.pivotRotationX, 0, 0))
+        .applyEuler(new Euler(0, spec.facingYaw, 0));
+      const expectedX = -Math.sin(yaw);
+      const expectedZ = -Math.cos(yaw);
+      assert.ok(Math.abs(localHeadToHeadboard.x - expectedX) < 1e-6);
+      assert.ok(Math.abs(localHeadToHeadboard.z - expectedZ) < 1e-6);
+      assert.ok(Math.abs(localHeadToHeadboard.y) < 1e-6);
+    }
+
+    // 3. Waking up restores upright standing pose & ground elevation cleanly
+    entRig.syncEntities(
+      { ...s.human, location: 'living', activity: 'idle', inCar: false },
+      s.car,
+      { immediate: true },
+    );
+    entRig.updateFrame(0.016, 0.2);
+    assert.equal(bodyPivot.rotation.x, 0, 'Upright standing must reset body pivot X rotation to 0');
+    assert.equal(entRig.getEntityTelemetry().human.poseKind, 'standing');
+  } finally {
+    entRig.disposeResources();
+  }
+});
+
+runTest('D5-02', 'Bug 4 regression: Dragged free view -> autonomous mode produces single monotonic camera transition with zero wobble across 5 cycles', () => {
+  const s = createInitialState();
+  const pcProfile: DeviceZoomProfile = {
+    deviceProfile: 'pc',
+    interactionMode: 'mouse',
+    isLandscape: true,
+    overviewZoom: 1,
+    followHumanZoom: 1.22,
+    focusRoomZoom: 1.28,
+    minZoom: 1,
+    maxZoom: 2.2,
+    followDelayMs: 140,
+    transitionDurationMs: 700,
+  };
+
+  // 1. Entering autonomous mode emits single preset FollowHuman transition (even without room move AND with room move)
+  const manualLiving = { ...s.human, controlMode: 'manual' as const, location: 'living' as const, activity: 'idle' as const };
+  let session = createInitialCameraSession(manualLiving, s.car, pcProfile);
+  session = applyLinearZoomToSession(session, 1.8, manualLiving, s.car, pcProfile, { immediate: true });
+  session = applyManualPanToSession(
+    session,
+    { x: 120, y: 50, w: BASE_VIEWBOX.w / 1.8, h: BASE_VIEWBOX.h / 1.8 },
+    1.8,
+    manualLiving,
+    s.car,
+    pcProfile,
+  );
+  const sigManual = createCameraSignalSnapshot(manualLiving, s.car);
+  const autoStudy = { ...s.human, controlMode: 'autonomous' as const, location: 'study' as const, activity: 'studying' as const };
+  const autoRes = applySignalChangeToSession(session, sigManual, autoStudy, s.car, pcProfile, {
+    isHomeActive: true,
+    isManualInteracting: false,
+  });
+  assert.equal(autoRes.session.cameraState.mode, 'FollowHuman');
+  assert.equal(autoRes.session.cameraState.transitionKind, 'follow_human');
+  assert.equal(autoRes.session.cameraState.zoom, pcProfile.followHumanZoom);
+  assert.equal(autoRes.session.cameraState.userZoomOverride, null);
+  assert.equal(autoRes.session.cameraState.transitionDelayMs, 0);
+
+  // Forced overview (sleep) on manual -> autonomous transitions straight to Overview
+  const autoSleep = { ...s.human, controlMode: 'autonomous' as const, location: 'bedroom' as const, activity: 'resting' as const };
+  const sleepRes = applySignalChangeToSession(session, sigManual, autoSleep, s.car, pcProfile, {
+    isHomeActive: true,
+    isManualInteracting: false,
+  });
+  assert.equal(sleepRes.session.cameraState.mode, 'Overview');
+  assert.equal(sleepRes.session.cameraState.overviewReason, 'sleeping');
+
+  // 2. Engine frame-by-frame monotonicity + lagging pan echo & same-transitionId protection
+  const cam = new PerspectiveCamera(34, 1440 / 900, 0.1, 180);
+  const proto = DormScene3DEngine.prototype as unknown as {
+    syncCameraState: (c: typeof session.cameraState) => void;
+    renderSingleFrame: (dt: number, nowMs?: number) => void;
+    recenterMicroRotation: (r: MicroRotationRecenterReason, immediate?: boolean) => void;
+    applyPoseImmediate: (p: ReturnType<typeof cameraStateTo3DPose>) => void;
+    updateCameraTransform: () => void;
+  };
+
+  let fakeNow = 2000;
+  const origPerfNow = performance.now.bind(performance);
+  performance.now = () => fakeNow;
+
+  try {
+    let cancelCalls = 0;
+    const shell: Record<string, unknown> = {
+      disposed: false,
+      contextLost: false,
+      renderer: { render: () => {}, info: { render: { calls: 0, triangles: 0 } } },
+      scene: new Scene(),
+      camera: cam,
+      clockRef: { current: { simMinutes: 570, ambientLux: 420, timeScale: 1, isClockRunning: false, isPageVisible: true } },
+      coreVisuals: { weather: 'sunny' },
+      deviceProfile: 'pc',
+      minZoom: 1,
+      maxZoom: 2.2,
+      isHomeActive: true,
+      isManualInteracting: false,
+      manualOrbitNotified: false,
+      inputController: { cancelActiveSession: () => { cancelCalls += 1; } },
+      elapsedSeconds: 0,
+      lastTelemetryWriteMs: 0,
+      currentTarget: new Vector3(6, 0.6, 6.5),
+      targetGoal: new Vector3(6, 0.6, 6.5),
+      transitionStartTarget: new Vector3(6, 0.6, 6.5),
+      currentDistance: 25,
+      distanceGoal: 25,
+      transitionStartDistance: 25,
+      currentYawDeg: DEFAULT_CAMERA_YAW_DEG,
+      currentPitchDeg: DEFAULT_CAMERA_PITCH_DEG,
+      currentYawOffsetDeg: 0,
+      targetYawOffsetDeg: 0,
+      currentPitchOffsetDeg: 0,
+      targetPitchOffsetDeg: 0,
+      transitionStartYawOffsetDeg: 0,
+      transitionStartPitchOffsetDeg: 0,
+      transitionAnimateAngles: false,
+      transitionStartTimeMs: 0,
+      transitionDurationMs: 0,
+      activeAnimTransitionId: null,
+      lastCameraMode: session.cameraState.mode,
+      lastTransitionId: session.cameraState.transitionId,
+      callbacks: {},
+      recenterMicroRotation: proto.recenterMicroRotation,
+      applyPoseImmediate: proto.applyPoseImmediate,
+      updateCameraTransform: proto.updateCameraTransform,
+      syncProjectedLabels: () => {},
+    };
+
+    const assertMonotonic = (arr: number[], label: string) => {
+      const total = arr[arr.length - 1] - arr[0];
+      const sign = Math.sign(total);
+      for (let i = 1; i < arr.length; i += 1) {
+        const step = arr[i] - arr[i - 1];
+        if (sign >= 0) {
+          assert.ok(step >= -1e-6, `${label} reversed backward at step ${i}: ${step}`);
+        } else {
+          assert.ok(step <= 1e-6, `${label} reversed forward at step ${i}: ${step}`);
+        }
+      }
+    };
+
+    for (let cycle = 0; cycle < 5; cycle += 1) {
+      // Simulate user actively dragging + orbiting manually first
+      shell.isManualInteracting = true;
+      const pannedDuringDrag = applyManualPanToSession(
+        session,
+        {
+          x: 110 + cycle * 14,
+          y: 45 + cycle * 8,
+          w: BASE_VIEWBOX.w / 1.75,
+          h: BASE_VIEWBOX.h / 1.75,
+        },
+        1.75,
+        manualLiving,
+        s.car,
+        pcProfile,
+      );
+      // Same transitionId pan echo while isManualInteracting=true MUST NOT overwrite live pose
+      const dragPose = cameraStateTo3DPose(pannedDuringDrag.cameraState, { minZoom: 1, maxZoom: 2.2 }, { yawOffsetDeg: 125 - cycle * 40, pitchOffsetDeg: 11 }, { allowFullYawOrbit: true });
+      proto.applyPoseImmediate.call(shell, dragPose);
+      shell.currentYawOffsetDeg = dragPose.yawOffsetDeg;
+      shell.targetYawOffsetDeg = dragPose.yawOffsetDeg;
+      shell.currentPitchOffsetDeg = dragPose.pitchOffsetDeg;
+      shell.targetPitchOffsetDeg = dragPose.pitchOffsetDeg;
+      proto.updateCameraTransform.call(shell);
+
+      const laggingEcho = applyManualPanToSession(
+        pannedDuringDrag,
+        { x: 100, y: 40, w: BASE_VIEWBOX.w / 1.75, h: BASE_VIEWBOX.h / 1.75 },
+        1.75,
+        manualLiving,
+        s.car,
+        pcProfile,
+      );
+      proto.syncCameraState.call(shell, laggingEcho.cameraState);
+      assert.equal(shell.currentYawOffsetDeg, dragPose.yawOffsetDeg, 'Lagging pan echo must be ignored mid-drag');
+
+      // User releases drag -> enters autonomous mode
+      shell.isManualInteracting = false;
+      const nextAuto = applySignalChangeToSession(
+        pannedDuringDrag,
+        sigManual,
+        autoStudy,
+        s.car,
+        pcProfile,
+        { isHomeActive: true, isManualInteracting: false },
+      ).session;
+      proto.syncCameraState.call(shell, nextAuto.cameraState);
+
+      const yawSamples: number[] = [shell.currentYawOffsetDeg as number];
+      const pitchSamples: number[] = [shell.currentPitchOffsetDeg as number];
+      const distSamples: number[] = [shell.currentDistance as number];
+      const targetXSamples: number[] = [(shell.currentTarget as Vector3).x];
+
+      for (let f = 1; f <= 7; f += 1) {
+        // Inject a mid-flight same-transitionId isAnimating=true commit at f===3 to confirm zero interruption
+        if (f === 3) {
+          proto.syncCameraState.call(shell, { ...nextAuto.cameraState, isAnimating: true });
+        }
+        fakeNow += 110;
+        proto.renderSingleFrame.call(shell, 0.11, fakeNow);
+        yawSamples.push(shell.currentYawOffsetDeg as number);
+        pitchSamples.push(shell.currentPitchOffsetDeg as number);
+        distSamples.push(shell.currentDistance as number);
+        targetXSamples.push((shell.currentTarget as Vector3).x);
+      }
+
+      assertMonotonic(yawSamples, `cycle ${cycle} yaw`);
+      assertMonotonic(pitchSamples, `cycle ${cycle} pitch`);
+      assertMonotonic(distSamples, `cycle ${cycle} dist`);
+      assertMonotonic(targetXSamples, `cycle ${cycle} targetX`);
+      assert.equal(shell.currentYawOffsetDeg, 0);
+      assert.equal(shell.currentPitchOffsetDeg, 0);
+
+      // Prepare manual session for next cycle
+      session = applyManualPanToSession(
+        nextAuto,
+        nextAuto.cameraState.viewBox,
+        1.6,
+        manualLiving,
+        s.car,
+        pcProfile,
+      );
+    }
+    assert.ok(cancelCalls >= 5);
+  } finally {
+    performance.now = origPerfNow;
+  }
+});
+
+runTest('D5-03', 'Feature 2 regression: 5s idle auto-autonomous + FollowHuman respects effective user input, held drags, internal updates, & repeated cycles', () => {
+  assert.equal(IDLE_AUTO_FOLLOW_MS, 5000);
+
+  // 1. Virtual clock scheduler verifying exact 5000ms trigger & reset boundaries
+  let virtualNow = 0;
+  let nextTimerId = 1;
+  const pendingTimers = new Map<number, { fireAt: number; cb: () => void }>();
+  const advanceTime = (ms: number) => {
+    const target = virtualNow + ms;
+    while (true) {
+      let earliestId: number | null = null;
+      let earliestFire = Number.POSITIVE_INFINITY;
+      for (const [id, t] of pendingTimers.entries()) {
+        if (t.fireAt <= target && t.fireAt < earliestFire) {
+          earliestFire = t.fireAt;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) break;
+      const item = pendingTimers.get(earliestId)!;
+      pendingTimers.delete(earliestId);
+      virtualNow = item.fireAt;
+      item.cb();
+    }
+    virtualNow = target;
+  };
+
+  let snapshot: IdleAutoFollowSnapshot = {
+    humanControlMode: 'manual',
+    humanIsPaused: false,
+    cameraMode: 'Manual',
+    forcedOverview: false,
+    isCameraAngleOffset: true,
+  };
+  let triggerCount = 0;
+  const ctrl = createIdleAutoFollowController({
+    delayMs: IDLE_AUTO_FOLLOW_MS,
+    getSnapshot: () => snapshot,
+    onTrigger: () => {
+      triggerCount += 1;
+      snapshot = {
+        humanControlMode: 'autonomous',
+        humanIsPaused: false,
+        cameraMode: 'FollowHuman',
+        forcedOverview: false,
+        isCameraAngleOffset: false,
+      };
+    },
+    setTimeoutFn: (cb, ms) => {
+      const id = nextTimerId++;
+      pendingTimers.set(id, { fireAt: virtualNow + ms, cb });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeoutFn: (id) => {
+      pendingTimers.delete(id as unknown as number);
+    },
+  });
+
+  ctrl.setEnabled(true);
+  advanceTime(4999);
+  assert.equal(triggerCount, 0, 'Must NOT trigger before 5000ms idle');
+
+  // Effective user action at 4999ms resets countdown cleanly to +5000ms
+  ctrl.notifyUserActivity();
+  advanceTime(4999);
+  assert.equal(triggerCount, 0, 'User activity must delay trigger by a full 5000ms');
+  advanceTime(1);
+  assert.equal(triggerCount, 1, 'Idle trigger must fire at exact 5000ms');
+
+  // Already in autonomous + FollowHuman + default angle: must NOT trigger again even across activity/idle
+  assert.equal(shouldTriggerIdleAutoFollow(snapshot), false);
+  advanceTime(15000);
+  assert.equal(triggerCount, 1, 'Internal ticks / settled idle must never re-trigger repeatedly');
+
+  // Held drag for 8000ms must NOT interrupt drag; release starts fresh 5000ms timer
+  snapshot = {
+    humanControlMode: 'manual',
+    humanIsPaused: false,
+    cameraMode: 'Manual',
+    forcedOverview: false,
+    isCameraAngleOffset: true,
+  };
+  ctrl.setInputHeld(true);
+  advanceTime(8000);
+  assert.equal(triggerCount, 1, 'Held drag must suspend idle trigger');
+  ctrl.setInputHeld(false);
+  advanceTime(4999);
+  assert.equal(triggerCount, 1);
+  advanceTime(1);
+  assert.equal(triggerCount, 2, 'Triggers 5000ms after drag release');
+
+  // Disabling (off-Home / hidden / 2D) & dispose clean up pending timers cleanly
+  snapshot = { ...snapshot, humanControlMode: 'manual' };
+  ctrl.notifyUserActivity();
+  assert.equal(pendingTimers.size, 1);
+  ctrl.setEnabled(false);
+  assert.equal(pendingTimers.size, 0);
+  advanceTime(10000);
+  assert.equal(triggerCount, 2);
+
+  ctrl.setEnabled(true);
+  assert.equal(pendingTimers.size, 1);
+  ctrl.dispose();
+  assert.equal(pendingTimers.size, 0);
 });
 
 // =========================================================================

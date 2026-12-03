@@ -245,6 +245,8 @@ export class DormScene3DEngine {
   private transitionStartYawOffsetDeg = 0;
   private transitionStartPitchOffsetDeg = 0;
   private transitionAnimateAngles = false;
+  private isManualInteracting = false;
+  private manualOrbitNotified = false;
 
   private readonly handleContextLostBound: (e: Event) => void;
   private readonly handleContextRestoredBound: () => void;
@@ -503,11 +505,13 @@ export class DormScene3DEngine {
         this.targetPitchOffsetDeg = next.pitchOffsetDeg;
         // Leaving FollowHuman / FocusRoom via 3D orbit enters Manual free-view so Follow button appears
         if (
+          !this.manualOrbitNotified &&
           this.deviceProfile !== 'mobile' &&
           (dYawDeg !== 0 || dPitchDeg !== 0) &&
           (this.lastCameraMode === 'FollowHuman' ||
             this.lastCameraMode === 'FocusRoom')
         ) {
+          this.manualOrbitNotified = true;
           const cur = pose3DToCameraViewBox(
             { target: this.currentTarget, distance: this.currentDistance },
             { minZoom: this.minZoom, maxZoom: this.maxZoom },
@@ -524,6 +528,10 @@ export class DormScene3DEngine {
         this.recenterMicroRotation(reason);
       },
       onManualInteractingChange: (interacting) => {
+        this.isManualInteracting = interacting;
+        if (!interacting) {
+          this.manualOrbitNotified = false;
+        }
         this.callbacks.onManualInteractingChange?.(interacting);
       },
       onHoverChange: (target) => this.handleHoverChange(target),
@@ -629,8 +637,16 @@ export class DormScene3DEngine {
     this.maxZoom = maxZoom;
     this.zoomEnabled = zoomEnabled;
     this.inputController?.setState(this.isHomeActive, this.zoomEnabled);
-    // Q-2: Forced overview / zoom lock recenters micro-rotation smoothly
-    if (wasEnabled && !zoomEnabled) {
+    // Q-2: Forced overview / zoom lock recenters micro-rotation cleanly without breaking active recenter transition
+    if (
+      wasEnabled &&
+      !zoomEnabled &&
+      !this.transitionAnimateAngles &&
+      (Math.abs(this.targetYawOffsetDeg) > 0.01 ||
+        Math.abs(this.targetPitchOffsetDeg) > 0.01 ||
+        Math.abs(this.currentYawOffsetDeg) > 0.01 ||
+        Math.abs(this.currentPitchOffsetDeg) > 0.01)
+    ) {
       this.recenterMicroRotation('forced_overview');
     }
   }
@@ -774,6 +790,31 @@ export class DormScene3DEngine {
     const transitionChanged = cameraState.transitionId !== this.lastTransitionId;
     const modeChanged = cameraState.mode !== this.lastCameraMode;
     this.lastCameraMode = cameraState.mode;
+    if (
+      cameraState.mode === 'FollowHuman' ||
+      cameraState.mode === 'FocusRoom'
+    ) {
+      this.manualOrbitNotified = false;
+    }
+
+    // Bug 4 guard 1: Never snap backward to a lagging React pan echo while pointer/touch drag is live
+    if (
+      !transitionChanged &&
+      cameraState.transitionKind === 'pan' &&
+      this.isManualInteracting
+    ) {
+      return;
+    }
+
+    // Bug 4 guard 2: Never let same-transitionId metadata/isAnimating commits abort a running camera transition
+    if (
+      !transitionChanged &&
+      !modeChanged &&
+      this.transitionDurationMs > 0 &&
+      this.activeAnimTransitionId === cameraState.transitionId
+    ) {
+      return;
+    }
 
     // Q-2 & ADV-03: Only explicit Overview / Forced Overview / FollowHuman transitions recenter micro-rotation;
     // linear zoom / pan / profile_clamp in FollowHuman preserve the user's micro-rotation offset.
@@ -787,6 +828,12 @@ export class DormScene3DEngine {
       cameraState.transitionDurationMs <= 0 ||
       prefersReducedMotion() ||
       !this.isHomeActive;
+
+    if (transitionChanged && recenterReason !== null) {
+      this.inputController?.cancelActiveSession();
+      this.isManualInteracting = false;
+      this.manualOrbitNotified = false;
+    }
 
     if (recenterReason !== null) {
       this.recenterMicroRotation(recenterReason, isImmediate);
@@ -865,6 +912,7 @@ export class DormScene3DEngine {
     this.distanceGoal = pose.distance;
     this.transitionDurationMs = 0;
     this.activeAnimTransitionId = null;
+    this.transitionAnimateAngles = false;
     this.updateCameraTransform();
   }
 

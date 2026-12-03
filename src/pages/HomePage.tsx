@@ -11,12 +11,17 @@ import { ApartmentIsoSvg } from '../components/ApartmentIsoSvg';
 import { FloatingSmartControlPanel } from '../components/FloatingSmartControlPanel';
 import { HomeIcon } from '../components/Icons';
 import { useCamera } from '../core/cameraContext';
+import {
+  createIdleAutoFollowController,
+  IDLE_AUTO_FOLLOW_MS,
+  type IdleAutoFollowController,
+} from '../core/idleAutoFollowController';
 import { APP_STAGE_LABEL } from '../core/initialState';
 import {
   useRenderMode,
   type RenderFallbackReason,
 } from '../core/renderModeContext';
-import { useDormOSCore } from '../core/store';
+import { useDormOSActions, useDormOSCore } from '../core/store';
 
 // M6-A1b code splitting: load Three.js 3D viewport on demand so 2D / non-WebGL routes skip Three.js bundle
 const Apartment3DViewport = lazy(() =>
@@ -47,6 +52,7 @@ const AUTO_FALLBACK_MESSAGES: Record<
 
 export function HomePage({ isHomeActive = true }: HomePageProps) {
   const { state, selectedDeviceId } = useDormOSCore();
+  const { setHumanMode } = useDormOSActions();
   const {
     runtimeRenderMode,
     fallbackReason,
@@ -61,7 +67,11 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
   );
   const [dragMetrics, setDragMetrics] = useState<SheetDragMetrics | null>(null);
   const [settleDurationMs, setSettleDurationMs] = useState<number>(340);
+  const [isDocVisible, setIsDocVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : !document.hidden,
+  );
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const idleControllerRef = useRef<IdleAutoFollowController | null>(null);
 
   const handleToggle = useCallback(() => {
     setSettleDurationMs(340);
@@ -95,6 +105,178 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
   const camera = useCamera();
   const isDragging = Boolean(dragMetrics?.active);
   const isMobileViewport = camera.profile.deviceProfile === 'mobile';
+
+  const latestAutoFollowRef = useRef({
+    humanControlMode: state.human.controlMode,
+    humanIsPaused: state.human.isPaused,
+    cameraMode: camera.cameraState.mode,
+    forcedOverview: camera.forcedOverview.force,
+    setHumanMode,
+    followHumanNow: camera.followHumanNow,
+    resetOverview: camera.resetOverview,
+  });
+
+  useEffect(() => {
+    latestAutoFollowRef.current = {
+      humanControlMode: state.human.controlMode,
+      humanIsPaused: state.human.isPaused,
+      cameraMode: camera.cameraState.mode,
+      forcedOverview: camera.forcedOverview.force,
+      setHumanMode,
+      followHumanNow: camera.followHumanNow,
+      resetOverview: camera.resetOverview,
+    };
+  }, [
+    state.human.controlMode,
+    state.human.isPaused,
+    camera.cameraState.mode,
+    camera.forcedOverview.force,
+    setHumanMode,
+    camera.followHumanNow,
+    camera.resetOverview,
+  ]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    const handleVisibility = () => {
+      setIsDocVisible(!document.hidden);
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
+
+  // Feature 2: Auto-enter autonomous mode & smooth default FollowHuman after 5s without genuine user input
+  const idleAutoFollowEnabled =
+    isHomeActive && runtimeRenderMode === 'webgl_active' && isDocVisible;
+
+  useEffect(() => {
+    const workspaceEl = workspaceRef.current;
+    if (!workspaceEl) {
+      return;
+    }
+
+    const controller = createIdleAutoFollowController({
+      delayMs: IDLE_AUTO_FOLLOW_MS,
+      getSnapshot: () => {
+        const cur = latestAutoFollowRef.current;
+        const canvas = workspaceEl.querySelector<HTMLCanvasElement>(
+          'canvas.dorm-3d-canvas',
+        );
+        const yawOffset = Number(canvas?.dataset.yawOffset ?? '0');
+        const pitchOffset = Number(canvas?.dataset.pitchOffset ?? '0');
+        const isCameraAngleOffset =
+          (Number.isFinite(yawOffset) && Math.abs(yawOffset) > 0.2) ||
+          (Number.isFinite(pitchOffset) && Math.abs(pitchOffset) > 0.2);
+
+        return {
+          humanControlMode: cur.humanControlMode,
+          humanIsPaused: cur.humanIsPaused,
+          cameraMode: cur.cameraMode,
+          forcedOverview: cur.forcedOverview,
+          isCameraAngleOffset,
+        };
+      },
+      onTrigger: (snapshot) => {
+        const cur = latestAutoFollowRef.current;
+        if (snapshot.humanControlMode !== 'autonomous') {
+          cur.setHumanMode('autonomous');
+          return;
+        }
+        if (snapshot.humanIsPaused) {
+          cur.setHumanMode('autonomous');
+        }
+        if (
+          !snapshot.forcedOverview &&
+          (snapshot.cameraMode !== 'FollowHuman' ||
+            snapshot.isCameraAngleOffset)
+        ) {
+          cur.followHumanNow();
+        } else if (snapshot.forcedOverview && snapshot.isCameraAngleOffset) {
+          cur.resetOverview();
+        }
+      },
+    });
+    idleControllerRef.current = controller;
+
+    const handlePointerDown = () => controller.setInputHeld(true);
+    const handlePointerMove = (e: globalThis.PointerEvent) => {
+      if (e.buttons > 0) {
+        controller.notifyUserActivity();
+      }
+    };
+    const handlePointerRelease = () => controller.setInputHeld(false);
+    const handleTouchStart = () => controller.setInputHeld(true);
+    const handleTouchMove = () => controller.notifyUserActivity();
+    const handleTouchEnd = (e: globalThis.TouchEvent) => {
+      if (e.touches.length === 0) {
+        controller.setInputHeld(false);
+      } else {
+        controller.notifyUserActivity();
+      }
+    };
+    const handlePassiveActivity = () => controller.notifyUserActivity();
+    const handleBlur = () => controller.setInputHeld(false);
+
+    workspaceEl.addEventListener('pointerdown', handlePointerDown, true);
+    workspaceEl.addEventListener('pointermove', handlePointerMove, true);
+    workspaceEl.addEventListener('touchstart', handleTouchStart, {
+      capture: true,
+      passive: true,
+    });
+    workspaceEl.addEventListener('touchmove', handleTouchMove, {
+      capture: true,
+      passive: true,
+    });
+    workspaceEl.addEventListener('wheel', handlePassiveActivity, {
+      capture: true,
+      passive: true,
+    });
+    workspaceEl.addEventListener('click', handlePassiveActivity, true);
+    workspaceEl.addEventListener('input', handlePassiveActivity, true);
+    workspaceEl.addEventListener('change', handlePassiveActivity, true);
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerup', handlePointerRelease, true);
+      window.addEventListener('pointercancel', handlePointerRelease, true);
+      window.addEventListener('touchend', handleTouchEnd, true);
+      window.addEventListener('touchcancel', handleTouchEnd, true);
+      window.addEventListener('keydown', handlePassiveActivity, true);
+      window.addEventListener('blur', handleBlur);
+    }
+
+    return () => {
+      workspaceEl.removeEventListener('pointerdown', handlePointerDown, true);
+      workspaceEl.removeEventListener('pointermove', handlePointerMove, true);
+      workspaceEl.removeEventListener('touchstart', handleTouchStart, true);
+      workspaceEl.removeEventListener('touchmove', handleTouchMove, true);
+      workspaceEl.removeEventListener('wheel', handlePassiveActivity, true);
+      workspaceEl.removeEventListener('click', handlePassiveActivity, true);
+      workspaceEl.removeEventListener('input', handlePassiveActivity, true);
+      workspaceEl.removeEventListener('change', handlePassiveActivity, true);
+
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pointerup', handlePointerRelease, true);
+        window.removeEventListener('pointercancel', handlePointerRelease, true);
+        window.removeEventListener('touchend', handleTouchEnd, true);
+        window.removeEventListener('touchcancel', handleTouchEnd, true);
+        window.removeEventListener('keydown', handlePassiveActivity, true);
+        window.removeEventListener('blur', handleBlur);
+      }
+
+      if (idleControllerRef.current === controller) {
+        idleControllerRef.current = null;
+      }
+      controller.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    idleControllerRef.current?.setEnabled(idleAutoFollowEnabled);
+  }, [idleAutoFollowEnabled]);
 
   // ADV-09: Clear transient mobile Bottom Sheet drag metrics immediately on page switch or breakpoint widening
   useEffect(() => {
