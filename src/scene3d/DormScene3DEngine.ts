@@ -17,6 +17,7 @@ import {
   DEFAULT_CAMERA_FOV_DEG,
   DEFAULT_CAMERA_PITCH_DEG,
   DEFAULT_CAMERA_YAW_DEG,
+  normalizeAngleOffsetDeg,
   pose3DToCameraViewBox,
   type Camera3DPose,
 } from '../core/camera3DAdapter';
@@ -241,6 +242,9 @@ export class DormScene3DEngine {
   private transitionDurationMs = 0;
   private transitionStartTarget = new Vector3(6, 0.6, 6.5);
   private transitionStartDistance = 25;
+  private transitionStartYawOffsetDeg = 0;
+  private transitionStartPitchOffsetDeg = 0;
+  private transitionAnimateAngles = false;
 
   private readonly handleContextLostBound: (e: Event) => void;
   private readonly handleContextRestoredBound: () => void;
@@ -478,11 +482,13 @@ export class DormScene3DEngine {
             yawOffsetDeg: this.targetYawOffsetDeg,
             pitchOffsetDeg: this.targetPitchOffsetDeg,
           },
+          { allowFullYawOrbit: true },
         );
         this.applyPoseImmediate(clampedPose);
         this.callbacks.onManualPanChange?.(mapped.viewBox, mapped.zoom);
       },
       onMicroRotateDelta: (dYawDeg, dPitchDeg) => {
+        this.transitionAnimateAngles = false;
         const next = applyMicroRotationDelta(
           {
             yawOffsetDeg: this.targetYawOffsetDeg,
@@ -491,9 +497,23 @@ export class DormScene3DEngine {
           dYawDeg,
           dPitchDeg,
           this.deviceProfile,
+          { allowFullYawOrbit: true },
         );
         this.targetYawOffsetDeg = next.yawOffsetDeg;
         this.targetPitchOffsetDeg = next.pitchOffsetDeg;
+        // Leaving FollowHuman / FocusRoom via 3D orbit enters Manual free-view so Follow button appears
+        if (
+          this.deviceProfile !== 'mobile' &&
+          (dYawDeg !== 0 || dPitchDeg !== 0) &&
+          (this.lastCameraMode === 'FollowHuman' ||
+            this.lastCameraMode === 'FocusRoom')
+        ) {
+          const cur = pose3DToCameraViewBox(
+            { target: this.currentTarget, distance: this.currentDistance },
+            { minZoom: this.minZoom, maxZoom: this.maxZoom },
+          );
+          this.callbacks.onManualPanChange?.(cur.viewBox, cur.zoom);
+        }
         if (prefersReducedMotion()) {
           this.currentYawOffsetDeg = next.yawOffsetDeg;
           this.currentPitchOffsetDeg = next.pitchOffsetDeg;
@@ -638,8 +658,11 @@ export class DormScene3DEngine {
     immediate = false,
   ): void {
     const zero = recenterMicroRotation(reason);
+    // Normalize current yaw offset into (-180, 180] so returning to 0° after 360°+ orbit takes shortest path
+    this.currentYawOffsetDeg = normalizeAngleOffsetDeg(this.currentYawOffsetDeg);
     this.targetYawOffsetDeg = zero.yawOffsetDeg;
     this.targetPitchOffsetDeg = zero.pitchOffsetDeg;
+    this.transitionAnimateAngles = false;
     if (immediate || prefersReducedMotion()) {
       this.currentYawOffsetDeg = 0;
       this.currentPitchOffsetDeg = 0;
@@ -759,8 +782,14 @@ export class DormScene3DEngine {
       transitionChanged,
       modeChanged,
     );
+    const isImmediate =
+      !transitionChanged ||
+      cameraState.transitionDurationMs <= 0 ||
+      prefersReducedMotion() ||
+      !this.isHomeActive;
+
     if (recenterReason !== null) {
-      this.recenterMicroRotation(recenterReason);
+      this.recenterMicroRotation(recenterReason, isImmediate);
     }
 
     const clampedMicro = clampMicroRotationForDevice(
@@ -769,6 +798,7 @@ export class DormScene3DEngine {
         pitchOffsetDeg: this.targetPitchOffsetDeg,
       },
       this.deviceProfile,
+      { allowFullYawOrbit: true },
     );
     this.targetYawOffsetDeg = clampedMicro.yawOffsetDeg;
     this.targetPitchOffsetDeg = clampedMicro.pitchOffsetDeg;
@@ -780,16 +810,17 @@ export class DormScene3DEngine {
         maxZoom: this.maxZoom,
       },
       clampedMicro,
+      { allowFullYawOrbit: true },
     );
 
     this.lastTransitionId = cameraState.transitionId;
 
-    if (
-      !transitionChanged ||
-      cameraState.transitionDurationMs <= 0 ||
-      prefersReducedMotion() ||
-      !this.isHomeActive
-    ) {
+    if (isImmediate) {
+      if (recenterReason !== null) {
+        this.currentYawOffsetDeg = this.targetYawOffsetDeg;
+        this.currentPitchOffsetDeg = this.targetPitchOffsetDeg;
+        this.transitionAnimateAngles = false;
+      }
       this.applyPoseImmediate(pose);
       if (transitionChanged) {
         this.callbacks.onAnimatingChange?.(false, cameraState.transitionId);
@@ -799,6 +830,13 @@ export class DormScene3DEngine {
 
     this.transitionStartTarget.copy(this.currentTarget);
     this.transitionStartDistance = this.currentDistance;
+    if (recenterReason !== null) {
+      this.transitionStartYawOffsetDeg = this.currentYawOffsetDeg;
+      this.transitionStartPitchOffsetDeg = this.currentPitchOffsetDeg;
+      this.transitionAnimateAngles = true;
+    } else {
+      this.transitionAnimateAngles = false;
+    }
     this.targetGoal.set(pose.target.x, pose.target.y, pose.target.z);
     this.distanceGoal = pose.distance;
     this.transitionStartTimeMs = performance.now();
@@ -808,6 +846,11 @@ export class DormScene3DEngine {
   }
 
   private snapCameraToState(cameraState: CameraState): void {
+    this.currentYawOffsetDeg = 0;
+    this.targetYawOffsetDeg = 0;
+    this.currentPitchOffsetDeg = 0;
+    this.targetPitchOffsetDeg = 0;
+    this.transitionAnimateAngles = false;
     const pose = cameraStateTo3DPose(cameraState, {
       minZoom: this.minZoom,
       maxZoom: this.maxZoom,
@@ -945,32 +988,49 @@ export class DormScene3DEngine {
       this.currentDistance =
         this.transitionStartDistance +
         (this.distanceGoal - this.transitionStartDistance) * eased;
+      if (this.transitionAnimateAngles) {
+        this.currentYawOffsetDeg =
+          this.transitionStartYawOffsetDeg +
+          (this.targetYawOffsetDeg - this.transitionStartYawOffsetDeg) * eased;
+        this.currentPitchOffsetDeg =
+          this.transitionStartPitchOffsetDeg +
+          (this.targetPitchOffsetDeg - this.transitionStartPitchOffsetDeg) *
+            eased;
+      }
       this.updateCameraTransform();
 
       if (rawT >= 1) {
         const finishedId = this.activeAnimTransitionId;
         this.transitionDurationMs = 0;
         this.activeAnimTransitionId = null;
+        if (this.transitionAnimateAngles) {
+          this.currentYawOffsetDeg = this.targetYawOffsetDeg;
+          this.currentPitchOffsetDeg = this.targetPitchOffsetDeg;
+          this.transitionAnimateAngles = false;
+          this.updateCameraTransform();
+        }
         if (finishedId !== null) {
           this.callbacks.onAnimatingChange?.(false, finishedId);
         }
       }
     }
 
-    // Smooth damped micro-rotation convergence (D-3 / Q-2)
-    const yawDiff = this.targetYawOffsetDeg - this.currentYawOffsetDeg;
-    const pitchDiff = this.targetPitchOffsetDeg - this.currentPitchOffsetDeg;
-    if (Math.abs(yawDiff) > 0.01 || Math.abs(pitchDiff) > 0.01) {
-      const damp = dtSeconds > 0 ? 1 - Math.exp(-dtSeconds * 11) : 1;
-      this.currentYawOffsetDeg += yawDiff * damp;
-      this.currentPitchOffsetDeg += pitchDiff * damp;
-      if (Math.abs(this.targetYawOffsetDeg - this.currentYawOffsetDeg) <= 0.02) {
-        this.currentYawOffsetDeg = this.targetYawOffsetDeg;
+    // Smooth damped micro-rotation convergence (D-3 / Q-2) when not driven by synchronized transition
+    if (!this.transitionAnimateAngles) {
+      const yawDiff = this.targetYawOffsetDeg - this.currentYawOffsetDeg;
+      const pitchDiff = this.targetPitchOffsetDeg - this.currentPitchOffsetDeg;
+      if (Math.abs(yawDiff) > 0.01 || Math.abs(pitchDiff) > 0.01) {
+        const damp = dtSeconds > 0 ? 1 - Math.exp(-dtSeconds * 11) : 1;
+        this.currentYawOffsetDeg += yawDiff * damp;
+        this.currentPitchOffsetDeg += pitchDiff * damp;
+        if (Math.abs(this.targetYawOffsetDeg - this.currentYawOffsetDeg) <= 0.02) {
+          this.currentYawOffsetDeg = this.targetYawOffsetDeg;
+        }
+        if (Math.abs(this.targetPitchOffsetDeg - this.currentPitchOffsetDeg) <= 0.02) {
+          this.currentPitchOffsetDeg = this.targetPitchOffsetDeg;
+        }
+        this.updateCameraTransform();
       }
-      if (Math.abs(this.targetPitchOffsetDeg - this.currentPitchOffsetDeg) <= 0.02) {
-        this.currentPitchOffsetDeg = this.targetPitchOffsetDeg;
-      }
-      this.updateCameraTransform();
     }
 
     // Read 1Hz simMinutes from ClockRefBridge (0 React re-renders)

@@ -7,6 +7,7 @@ import {
 } from 'three';
 import {
   clampMicroRotationForDevice,
+  type MicroRotationClampOptions,
   type MicroRotationOffset,
 } from '../../core/camera3DAdapter';
 import type { DeviceProfile } from '../../core/cameraController';
@@ -136,14 +137,15 @@ export function classifyTwoFingerGesture(
 }
 
 /**
- * Pure helper applying a micro-rotation delta with device-aware hard clamping
- * (Yaw [-35°, +35°], Pitch [32°, 62°] -> offset [-13°, +17°], Mobile -> (0,0)).
+ * Pure helper applying a micro-rotation / 360° orbit delta with device-aware clamping
+ * (Pitch [32°, 62°] -> offset [-13°, +17°], Mobile -> (0,0), Yaw full 360°+ when `allowFullYawOrbit: true`).
  */
 export function applyMicroRotationDelta(
   current: MicroRotationOffset,
   dYawDeg: number,
   dPitchDeg: number,
   deviceProfile: DeviceProfile,
+  options?: MicroRotationClampOptions,
 ): MicroRotationOffset {
   return clampMicroRotationForDevice(
     {
@@ -151,6 +153,7 @@ export function applyMicroRotationDelta(
       pitchOffsetDeg: current.pitchOffsetDeg + dPitchDeg,
     },
     deviceProfile,
+    options,
   );
 }
 

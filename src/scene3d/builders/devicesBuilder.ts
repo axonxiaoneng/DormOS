@@ -765,7 +765,7 @@ export function buildProceduralDevices(
       roomId: 'living',
       bulbPos: [7.5, 2.75, 7.35],
       bulbRadius: 0.32,
-      poolPos: [7.5, 0.085, 7.25],
+      poolPos: [7.5, 0.082, 7.25],
       poolSize: 5.4,
       pointLightIntensity: 6.5,
       pointLightDistance: 10.5,
@@ -787,7 +787,7 @@ export function buildProceduralDevices(
       roomId: 'study',
       bulbPos: [7.9, 1.48, 1.45],
       bulbRadius: 0.22,
-      poolPos: [9.0, 0.085, 2.3],
+      poolPos: [9.0, 0.088, 2.3],
       poolSize: 4.0,
       pointLightIntensity: 5.0,
       pointLightDistance: 8.0,
@@ -798,7 +798,7 @@ export function buildProceduralDevices(
       roomId: 'entryway',
       bulbPos: [2.0, 2.28, 5.8],
       bulbRadius: 0.24,
-      poolPos: [2.0, 0.085, 7.1],
+      poolPos: [2.0, 0.098, 7.1],
       poolSize: 3.4,
       pointLightIntensity: 4.2,
       pointLightDistance: 7.5,
@@ -833,6 +833,9 @@ export function buildProceduralDevices(
       transparent: true,
       opacity: 0.45,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
     const poolMesh = new Mesh(
       new PlaneGeometry(cfg.poolSize, cfg.poolSize),
@@ -840,6 +843,7 @@ export function buildProceduralDevices(
     );
     poolMesh.rotation.x = -Math.PI / 2;
     poolMesh.position.set(...cfg.poolPos);
+    poolMesh.renderOrder = 2;
     poolMesh.name = `glow_pool_${cfg.deviceId}`;
     root.add(poolMesh);
 
@@ -1353,13 +1357,17 @@ export function buildProceduralDevices(
       transparent: true,
       opacity: 0.25,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     });
     const sunbeamMesh = new Mesh(
       new PlaneGeometry(sunbeamRect.w, sunbeamRect.d),
       sunbeamMat,
     );
     sunbeamMesh.rotation.x = -Math.PI / 2;
-    sunbeamMesh.position.set(sunbeamRect.cx, 0.075, sunbeamRect.cz);
+    sunbeamMesh.position.set(sunbeamRect.cx, 0.074, sunbeamRect.cz);
+    sunbeamMesh.renderOrder = 1;
     sunbeamMesh.name = `sunbeam_${deviceId}`;
     root.add(sunbeamMesh);
 
@@ -1562,7 +1570,8 @@ export function buildProceduralDevices(
   });
   const presenceRing = new Mesh(new RingGeometry(0.22, 0.34, 24), presenceRingMat);
   presenceRing.rotation.x = -Math.PI / 2;
-  presenceRing.position.set(3.1, 0.1, 8.8);
+  presenceRing.position.set(3.1, 0.105, 8.8);
+  presenceRing.renderOrder = 3;
   presenceRing.name = 'sensor_presence_pulse';
   root.add(presenceRing);
 
@@ -1581,6 +1590,7 @@ export function buildProceduralDevices(
     highlightRingMat,
   );
   highlightRing.rotation.x = -Math.PI / 2;
+  highlightRing.renderOrder = 4;
   highlightRing.visible = false;
   highlightRing.name = 'device_highlight_ring';
   root.add(highlightRing);

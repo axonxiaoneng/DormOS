@@ -86,14 +86,36 @@ function sanitizeZoomBounds(bounds?: Camera3DBounds): {
   return { minZoom, maxZoom, baseDistance };
 }
 
+export interface MicroRotationClampOptions {
+  /** Enable full continuous 360°+ horizontal orbit (while preserving safe pitch bounds & mobile lock). */
+  allowFullYawOrbit?: boolean;
+}
+
 /**
- * Pure device-aware micro-rotation angle clamp (D-3 / Q-2):
- * - Mobile: micro-rotation is strictly disabled and forced to (0, 0).
- * - PC / PAD: Yaw offset clamped to [-35°, +35°]; Pitch clamped to [32°, 62°] around 45° default.
+ * Normalizes any finite yaw angle offset (deg) into (-180, +180] so returning to 0°
+ * after 360°+ free-orbit rotations always takes the shortest angular path without unwind spin.
+ */
+export function normalizeAngleOffsetDeg(deg: number): number {
+  if (typeof deg !== 'number' || !Number.isFinite(deg)) {
+    return 0;
+  }
+  const wrapped = ((((deg + 180) % 360) + 360) % 360) - 180;
+  const result = wrapped === -180 ? 180 : wrapped;
+  return Object.is(result, -0) ? 0 : result;
+}
+
+/**
+ * Pure device-aware micro-rotation angle clamp (D-3 / Q-2 / Day 4 360° Free View):
+ * - Mobile: micro-rotation / orbit is strictly disabled and forced to (0, 0).
+ * - PC / PAD:
+ *   - Pitch is always clamped to [32°, 62°] around 45° default.
+ *   - When `options.allowFullYawOrbit` is true, Yaw orbits freely across 360°+ without hard stops;
+ *     otherwise Yaw offset stays clamped to legacy [-35°, +35°].
  */
 export function clampMicroRotationForDevice(
   offset: Partial<MicroRotationOffset> | null | undefined,
   deviceProfile: DeviceProfile | string | undefined,
+  options?: MicroRotationClampOptions,
 ): MicroRotationOffset {
   if (deviceProfile === 'mobile' || !offset) {
     return { yawOffsetDeg: 0, pitchOffsetDeg: 0 };
@@ -109,10 +131,12 @@ export function clampMicroRotationForDevice(
       ? offset.pitchOffsetDeg
       : 0;
 
-  const yawOffsetDeg = Math.max(
-    MICRO_ROTATION_YAW_MIN_DEG,
-    Math.min(MICRO_ROTATION_YAW_MAX_DEG, rawYaw),
-  );
+  const yawOffsetDeg = options?.allowFullYawOrbit
+    ? rawYaw
+    : Math.max(
+        MICRO_ROTATION_YAW_MIN_DEG,
+        Math.min(MICRO_ROTATION_YAW_MAX_DEG, rawYaw),
+      );
   const pitchOffsetDeg = Math.max(
     MICRO_ROTATION_PITCH_OFFSET_MIN_DEG,
     Math.min(MICRO_ROTATION_PITCH_OFFSET_MAX_DEG, rawPitch),
@@ -166,6 +190,7 @@ export function cameraStateTo3DPose(
   >,
   bounds?: Camera3DBounds,
   microRotation?: Partial<MicroRotationOffset> | null,
+  clampOptions?: MicroRotationClampOptions,
 ): Camera3DPose {
   const { minZoom, maxZoom, baseDistance } = sanitizeZoomBounds(bounds);
 
@@ -206,6 +231,7 @@ export function cameraStateTo3DPose(
   const clampedRot = clampMicroRotationForDevice(
     microRotation,
     cameraState?.deviceProfile,
+    clampOptions,
   );
   const yawDeg = DEFAULT_CAMERA_YAW_DEG + clampedRot.yawOffsetDeg;
   const pitchDeg = DEFAULT_CAMERA_PITCH_DEG + clampedRot.pitchOffsetDeg;

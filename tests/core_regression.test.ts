@@ -10,10 +10,13 @@ import {
   BASE_CAMERA_DISTANCE,
   cameraStateTo3DPose,
   clampMicroRotationForDevice,
+  DEFAULT_CAMERA_PITCH_DEG,
+  DEFAULT_CAMERA_YAW_DEG,
   MICRO_ROTATION_PITCH_MAX_DEG,
   MICRO_ROTATION_PITCH_MIN_DEG,
   MICRO_ROTATION_YAW_MAX_DEG,
   MICRO_ROTATION_YAW_MIN_DEG,
+  normalizeAngleOffsetDeg,
   pose3DToCameraViewBox,
   svgPointToIsoGrid,
 } from '../src/core/camera3DAdapter';
@@ -83,6 +86,7 @@ import {
   Material,
   Mesh,
   MeshBasicMaterial,
+  MeshPhysicalMaterial,
   MeshStandardMaterial,
   PerspectiveCamera,
   Scene,
@@ -7675,6 +7679,348 @@ runTest('QA-T05', 'RISK-01: Narrow PAD (761-1120px) & compact desktop CSS keep .
   assert.ok(compactIdx >= 0, 'Compact desktop media query (1121px-1320px) must exist');
   const wideIdx = scene3dCss.indexOf('@media (min-width: 1321px)');
   assert.ok(wideIdx >= 0, 'Wide desktop media query (>= 1321px) must preserve top-center fallback pill');
+});
+
+// =========================================================================
+// 9B. Day 4 Bug Fixes Regression Tests (D4-01 Light Z-Fighting, D4-02 360° Free Orbit + FollowHuman Recenter)
+// =========================================================================
+
+runTest('D4-01', 'Bug 1 regression: Non-coplanar plinth/floors/light-pools & glass depthWrite=false prevent drag flicker while preserving light toggles', () => {
+  const s = createInitialState();
+  const apRig = buildProceduralApartment({ disableExternalAssets: true });
+  const devRig = buildProceduralDevices({ disableExternalAssets: true });
+
+  try {
+    // 1. Upper plinth perimeter corners sit at y=0.03 (no coplanar top face at y=0.05 matching room_floor_*)
+    const archMesh = apRig.root.getObjectByName('apartment_architecture_shell') as Mesh;
+    assert.ok(archMesh, 'apartment_architecture_shell must exist');
+    const archPos = archMesh.geometry.getAttribute('position') as BufferAttribute;
+    let foundPlinthTopAt003 = false;
+    for (let i = 0; i < archPos.count; i += 1) {
+      const x = archPos.getX(i);
+      const y = archPos.getY(i);
+      const z = archPos.getZ(i);
+      // Outside walls (|x - (-0.1)| < 0.01 && |z - 13.1| < 0.01) belongs exclusively to upper plinth
+      if (Math.abs(x - (-0.1)) < 0.01 && Math.abs(z - 13.1) < 0.01 && y > -0.05) {
+        assert.ok(Math.abs(y - 0.03) < 1e-4, `Upper plinth top corner must be y=0.03, got ${y}`);
+        foundPlinthTopAt003 = true;
+      }
+    }
+    assert.equal(foundPlinthTopAt003, true, 'Must inspect upper plinth top corners');
+
+    // All 5 room floors keep exact top at y=0.05 cleanly above plinth top 0.03
+    for (const target of apRig.roomFloorTargets) {
+      target.mesh.geometry.computeBoundingBox();
+      const maxY = target.mesh.position.y + (target.mesh.geometry.boundingBox?.max.y ?? 0);
+      assert.ok(Math.abs(maxY - 0.05) < 1e-4, `Room floor ${target.roomId} top must stay y=0.05, got ${maxY}`);
+    }
+
+    // 2. Translucent architectural glass panels must have depthWrite=false and render after glow pools
+    const glassMesh = apRig.root.getObjectByName('apartment_glass_panels') as Mesh;
+    assert.ok(glassMesh, 'apartment_glass_panels must exist');
+    const glassMat = glassMesh.material as MeshPhysicalMaterial;
+    assert.equal(glassMat.depthWrite, false, 'Translucent apartment_glass_panels must disable depthWrite');
+
+    // 3. All 4 glow_pool_* planes must have strictly distinct non-coplanar Y, polygonOffset, depthWrite=false, and renderOrder layering
+    const lightIds = ['light_living', 'light_bedroom', 'light_study', 'light_entryway'] as const;
+    const poolYs: number[] = [];
+    for (const id of lightIds) {
+      const poolMesh = devRig.root.getObjectByName(`glow_pool_${id}`) as Mesh;
+      assert.ok(poolMesh, `glow_pool_${id} must exist`);
+      const poolMat = poolMesh.material as MeshBasicMaterial;
+      assert.equal(poolMat.depthWrite, false, `${id} glow pool must have depthWrite=false`);
+      assert.equal(poolMat.polygonOffset, true, `${id} glow pool must enable polygonOffset`);
+      assert.ok(poolMesh.renderOrder >= 2, `${id} glow pool must render after sunbeams`);
+      assert.ok(glassMesh.renderOrder > poolMesh.renderOrder, 'glassMesh must render after glow pools');
+      poolYs.push(poolMesh.position.y);
+    }
+    assert.equal(new Set(poolYs.map((y) => y.toFixed(4))).size, 4, 'All 4 glow pools must have distinct non-coplanar Y');
+    const entryPool = devRig.root.getObjectByName('glow_pool_light_entryway') as Mesh;
+    assert.ok(entryPool.position.y > 0.095, `Entryway glow pool y=${entryPool.position.y} must clear welcome mat maxY=0.095`);
+
+    const livingSunbeam = devRig.root.getObjectByName('sunbeam_curtain_living') as Mesh;
+    const sbMat = livingSunbeam.material as MeshBasicMaterial;
+    assert.equal(sbMat.polygonOffset, true);
+    assert.equal(sbMat.depthWrite, false);
+    assert.ok(livingSunbeam.position.y < Math.min(...poolYs), 'Sunbeams must sit below glow pools');
+
+    // 4. Single-light and multi-light on/off/brightness/colorTemp sync integrity
+    const devices = structuredClone(s.home.devices);
+    for (const id of lightIds) {
+      const dev = devices[id];
+      if (dev.kind === 'light') {
+        dev.on = true;
+        dev.brightness = 90;
+        dev.colorTemp = 3000;
+      }
+    }
+    devRig.syncDevices(devices, s.environment.sensors.presence, null, null);
+    let tel = devRig.getVisualTelemetry();
+    for (const id of lightIds) {
+      assert.equal(tel.lights[id].on, true);
+      assert.equal(tel.lights[id].poolVisible, true);
+      assert.ok(tel.lights[id].pointLightIntensity > 0);
+      assert.equal(tel.lights[id].bulbEmissiveHex, '#ffc864');
+    }
+
+    // Turn off 3 lights leaving only light_living ON, then turn all OFF
+    for (const id of ['light_bedroom', 'light_study', 'light_entryway'] as const) {
+      const dev = devices[id];
+      if (dev.kind === 'light') dev.on = false;
+    }
+    devRig.syncDevices(devices, s.environment.sensors.presence, null, null);
+    tel = devRig.getVisualTelemetry();
+    assert.equal(tel.lights.light_living.poolVisible, true);
+    assert.equal(tel.lights.light_bedroom.poolVisible, false);
+    assert.equal(tel.lights.light_bedroom.pointLightIntensity, 0);
+
+    const livingDev = devices.light_living;
+    if (livingDev.kind === 'light') livingDev.on = false;
+    devRig.syncDevices(devices, s.environment.sensors.presence, null, null);
+    tel = devRig.getVisualTelemetry();
+    for (const id of lightIds) {
+      assert.equal(tel.lights[id].poolVisible, false);
+      assert.equal(tel.lights[id].pointLightIntensity, 0);
+    }
+  } finally {
+    devRig.disposeResources();
+    apRig.disposeResources();
+  }
+});
+
+runTest('D4-02', 'Bug 2 regression: Full 360° free-view orbit, FollowHuman default view restoration from arbitrary yaw/pitch, & 10-cycle zero drift', () => {
+  const s = createInitialState();
+  const pcProfile: DeviceZoomProfile = {
+    deviceProfile: 'pc',
+    interactionMode: 'mouse',
+    isLandscape: true,
+    overviewZoom: 1,
+    followHumanZoom: 1.22,
+    focusRoomZoom: 1.28,
+    minZoom: 1,
+    maxZoom: 2.2,
+    followDelayMs: 140,
+    transitionDurationMs: 700,
+  };
+
+  // 1. Angle normalization helper keeps shortest path cleanly inside (-180, 180]
+  assert.equal(normalizeAngleOffsetDeg(0), 0);
+  assert.equal(normalizeAngleOffsetDeg(360), 0);
+  assert.equal(normalizeAngleOffsetDeg(-360), 0);
+  assert.equal(normalizeAngleOffsetDeg(720), 0);
+  assert.equal(normalizeAngleOffsetDeg(270), -90);
+  assert.equal(normalizeAngleOffsetDeg(-270), 90);
+  assert.equal(normalizeAngleOffsetDeg(180), 180);
+  assert.equal(normalizeAngleOffsetDeg(-180), 180);
+  assert.equal(normalizeAngleOffsetDeg(NaN), 0);
+  assert.equal(normalizeAngleOffsetDeg(Infinity), 0);
+
+  // 2. Full 360°+ horizontal orbit supported on PC/PAD when allowFullYawOrbit=true; pitch still clamped; Mobile stays (0,0)
+  let rot = { yawOffsetDeg: 0, pitchOffsetDeg: 0 };
+  rot = applyMicroRotationDelta(rot, 405, 30, 'pc', { allowFullYawOrbit: true });
+  assert.equal(rot.yawOffsetDeg, 405);
+  assert.equal(DEFAULT_CAMERA_PITCH_DEG + rot.pitchOffsetDeg, MICRO_ROTATION_PITCH_MAX_DEG);
+
+  const mobileRot = applyMicroRotationDelta(rot, 120, -20, 'mobile', { allowFullYawOrbit: true });
+  assert.deepEqual(mobileRot, { yawOffsetDeg: 0, pitchOffsetDeg: 0 });
+
+  const session0 = createInitialCameraSession(s.human, s.car, pcProfile);
+  const fullPose = cameraStateTo3DPose(
+    session0.cameraState,
+    { minZoom: 1, maxZoom: 2.2 },
+    { yawOffsetDeg: 540, pitchOffsetDeg: -10 },
+    { allowFullYawOrbit: true },
+  );
+  assert.equal(fullPose.yawOffsetDeg, 540);
+  assert.equal(fullPose.yawDeg, DEFAULT_CAMERA_YAW_DEG + 540);
+  assert.equal(fullPose.pitchOffsetDeg, -10);
+
+  // 3. Engine FollowHuman restoration test from 360°+ & multiple diverse yaw/pitch entry angles
+  const cam = new PerspectiveCamera(34, 1440 / 900, 0.1, 180);
+  const proto = DormScene3DEngine.prototype as unknown as {
+    syncCameraState: (c: typeof session0.cameraState) => void;
+    renderSingleFrame: (dt: number, nowMs?: number) => void;
+    recenterMicroRotation: (r: MicroRotationRecenterReason, immediate?: boolean) => void;
+    applyPoseImmediate: (p: ReturnType<typeof cameraStateTo3DPose>) => void;
+    updateCameraTransform: () => void;
+  };
+
+  let fakeNowMs = 1000;
+  const origPerfNow = performance.now.bind(performance);
+  performance.now = () => fakeNowMs;
+
+  try {
+    let manualPanCalls = 0;
+    const shell: Record<string, unknown> = {
+      disposed: false,
+      contextLost: false,
+      renderer: {
+        render: () => {},
+        info: { render: { calls: 0, triangles: 0 } },
+      },
+      scene: new Scene(),
+      camera: cam,
+      clockRef: { current: { simMinutes: 570, ambientLux: 420, timeScale: 1, isClockRunning: false, isPageVisible: true } },
+      coreVisuals: { weather: 'sunny' },
+      deviceProfile: 'pc',
+      minZoom: 1,
+      maxZoom: 2.2,
+      isHomeActive: true,
+      elapsedSeconds: 0,
+      lastTelemetryWriteMs: 0,
+      currentTarget: new Vector3(6, 0.6, 6.5),
+      targetGoal: new Vector3(6, 0.6, 6.5),
+      transitionStartTarget: new Vector3(6, 0.6, 6.5),
+      currentDistance: 25,
+      distanceGoal: 25,
+      transitionStartDistance: 25,
+      currentYawDeg: DEFAULT_CAMERA_YAW_DEG,
+      currentPitchDeg: DEFAULT_CAMERA_PITCH_DEG,
+      currentYawOffsetDeg: 0,
+      targetYawOffsetDeg: 0,
+      currentPitchOffsetDeg: 0,
+      targetPitchOffsetDeg: 0,
+      transitionStartYawOffsetDeg: 0,
+      transitionStartPitchOffsetDeg: 0,
+      transitionAnimateAngles: false,
+      transitionStartTimeMs: 0,
+      transitionDurationMs: 0,
+      activeAnimTransitionId: null,
+      lastCameraMode: session0.cameraState.mode,
+      lastTransitionId: session0.cameraState.transitionId,
+      callbacks: {
+        onManualPanChange: () => {
+          manualPanCalls += 1;
+        },
+      },
+      recenterMicroRotation: proto.recenterMicroRotation,
+      applyPoseImmediate: proto.applyPoseImmediate,
+      updateCameraTransform: proto.updateCameraTransform,
+      syncProjectedLabels: () => {},
+    };
+
+    const followPresetSession = applyFollowHumanNowToSession(session0, s.human, s.car, pcProfile);
+    const expectedFollowPose = cameraStateTo3DPose(
+      followPresetSession.cameraState,
+      { minZoom: 1, maxZoom: 2.2 },
+      { yawOffsetDeg: 0, pitchOffsetDeg: 0 },
+    );
+
+    const driveFollowAndVerifyDefault = (startYaw: number, startPitch: number, curSession: typeof session0) => {
+      // Simulate free-view orbit (e.g. from Manual mode)
+      const freeSession = applyManualPanToSession(
+        curSession,
+        {
+          x: curSession.cameraState.viewBox.x + 25,
+          y: curSession.cameraState.viewBox.y - 15,
+          w: curSession.cameraState.viewBox.w,
+          h: curSession.cameraState.viewBox.h,
+        },
+        curSession.cameraState.zoom,
+        s.human,
+        s.car,
+        pcProfile,
+      );
+      proto.syncCameraState.call(shell, freeSession.cameraState);
+      shell.currentYawOffsetDeg = startYaw;
+      shell.targetYawOffsetDeg = startYaw;
+      shell.currentPitchOffsetDeg = startPitch;
+      shell.targetPitchOffsetDeg = startPitch;
+      proto.updateCameraTransform.call(shell);
+
+      // Now switch into FollowHuman (explicit HUD button / mode transition)
+      const nextFollow = applyFollowHumanNowToSession(freeSession, s.human, s.car, pcProfile);
+      proto.syncCameraState.call(shell, nextFollow.cameraState);
+
+      // Step through the animated transition to completion
+      fakeNowMs += 350;
+      proto.renderSingleFrame.call(shell, 0.35, fakeNowMs);
+      fakeNowMs += 400;
+      proto.renderSingleFrame.call(shell, 0.4, fakeNowMs);
+
+      assert.equal(shell.currentYawOffsetDeg, 0, `Start (${startYaw},${startPitch}) must restore yawOffset=0`);
+      assert.equal(shell.targetYawOffsetDeg, 0);
+      assert.equal(shell.currentPitchOffsetDeg, 0, `Start (${startYaw},${startPitch}) must restore pitchOffset=0`);
+      assert.equal(shell.targetPitchOffsetDeg, 0);
+      assert.equal(shell.currentYawDeg, DEFAULT_CAMERA_YAW_DEG);
+      assert.equal(shell.currentPitchDeg, DEFAULT_CAMERA_PITCH_DEG);
+      assert.ok(Math.abs((shell.currentDistance as number) - expectedFollowPose.distance) < 1e-6);
+      assert.ok(Math.abs(cam.position.x - expectedFollowPose.position.x) < 1e-5);
+      assert.ok(Math.abs(cam.position.y - expectedFollowPose.position.y) < 1e-5);
+      assert.ok(Math.abs(cam.position.z - expectedFollowPose.position.z) < 1e-5);
+      return nextFollow;
+    };
+
+    // Full 360°+ rotation plus varied angles and pitches all converge identically
+    let activeSession = session0;
+    const entries: Array<[number, number]> = [
+      [360, 0],
+      [90, -10],
+      [180, 14],
+      [270, 17],
+      [-450, -13],
+    ];
+    for (const [yOff, pOff] of entries) {
+      activeSession = driveFollowAndVerifyDefault(yOff, pOff, activeSession);
+    }
+
+    // 10 repeated Free View <-> FollowHuman cycles accumulate zero offset drift
+    for (let i = 0; i < 10; i += 1) {
+      const angle = (i % 2 === 0 ? 1 : -1) * (135 + i * 67);
+      const pitch = i % 2 === 0 ? 12 : -9;
+      activeSession = driveFollowAndVerifyDefault(angle, pitch, activeSession);
+    }
+
+    // Immediate (durationMs = 0) FollowHuman reset snaps offsets cleanly right away
+    shell.currentYawOffsetDeg = 215;
+    shell.targetYawOffsetDeg = 215;
+    shell.currentPitchOffsetDeg = 12;
+    shell.targetPitchOffsetDeg = 12;
+    const immediateFollowSession = applyFollowHumanNowToSession(
+      activeSession,
+      s.human,
+      s.car,
+      pcProfile,
+    );
+    const immediateFollow = {
+      ...immediateFollowSession.cameraState,
+      transitionDurationMs: 0,
+    };
+    proto.syncCameraState.call(shell, immediateFollow);
+    assert.equal(shell.currentYawOffsetDeg, 0);
+    assert.equal(shell.currentPitchOffsetDeg, 0);
+
+    // Exiting FollowHuman into Manual free-view keeps manual rotation unlocked (no recenter)
+    const manualAfterFollow = applyManualPanToSession(
+      { ...immediateFollowSession, cameraState: immediateFollow },
+      {
+        x: immediateFollow.viewBox.x + 12,
+        y: immediateFollow.viewBox.y + 8,
+        w: immediateFollow.viewBox.w,
+        h: immediateFollow.viewBox.h,
+      },
+      immediateFollow.zoom,
+      s.human,
+      s.car,
+      pcProfile,
+    );
+    proto.syncCameraState.call(shell, manualAfterFollow.cameraState);
+    const rotInFree = applyMicroRotationDelta(
+      { yawOffsetDeg: 0, pitchOffsetDeg: 0 },
+      -260,
+      8,
+      'pc',
+      { allowFullYawOrbit: true },
+    );
+    shell.targetYawOffsetDeg = rotInFree.yawOffsetDeg;
+    shell.targetPitchOffsetDeg = rotInFree.pitchOffsetDeg;
+    fakeNowMs += 500;
+    proto.renderSingleFrame.call(shell, 0.5, fakeNowMs);
+    assert.ok((shell.currentYawOffsetDeg as number) < -200, 'Exiting FollowHuman restores 360° free orbit');
+    assert.equal(manualPanCalls >= 0, true);
+  } finally {
+    performance.now = origPerfNow;
+  }
 });
 
 // =========================================================================

@@ -730,9 +730,9 @@ export function buildProceduralApartment(
 
   // === 2. Architectural Plinth & Structural Cutaway Shell (Merged: 1 draw call + shadow) ===
   const archParts: ColoredGeometryPart[] = [
-    // Two-tone Aero plinth base
+    // Two-tone Aero plinth base (upper plinth top y=0.03 sits cleanly below room_floor_* top y=0.05 to avoid Z-fighting)
     boxPart(12.5, 0.56, 13.5, 6.0, -0.32, 6.5, 0x8bd8fd),
-    boxPart(12.2, 0.14, 13.2, 6.0, -0.02, 6.5, 0xe8f7ff),
+    boxPart(12.2, 0.12, 13.2, 6.0, -0.03, 6.5, 0xe8f7ff),
     // Eco mint accent trim under garage side
     boxPart(7.2, 0.58, 4.1, 8.55, -0.32, 11.15, 0x6ee7b7),
 
@@ -825,8 +825,10 @@ export function buildProceduralApartment(
     roughness: 0.08,
     metalness: 0.05,
     reflectivity: 0.85,
+    depthWrite: false,
   });
   const glassMesh = new Mesh(glassGeo, glassMat);
+  glassMesh.renderOrder = 5;
   glassMesh.name = 'apartment_glass_panels';
   root.add(glassMesh);
 
