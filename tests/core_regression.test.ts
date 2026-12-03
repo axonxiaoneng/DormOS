@@ -127,6 +127,8 @@ import {
   buildProceduralDevices,
   LAMP_PENDANT_GLB_URL,
   LAMP_TABLE_GLB_URL,
+  TV_LIVING_ALIGNMENT_SPEC,
+  TV_LIVING_GLB_URL,
   type AcExternalAssetState,
 } from '../src/scene3d/builders/devicesBuilder';
 import {
@@ -8471,7 +8473,7 @@ async function runM6A1aAsyncTests(): Promise<void> {
         onExternalAssetStateChange: (deviceId, st) => {
           if (st === 'glb_loaded') {
             settledDevices.add(deviceId);
-            if (settledDevices.size === 6) {
+            if (settledDevices.size === 7) {
               allReadyResolve();
             }
           }
@@ -8480,12 +8482,13 @@ async function runM6A1aAsyncTests(): Promise<void> {
 
       await allReady;
 
-      // Only 3 total fetches for 6 live device instances (2 ACs + 2 table lamps + 2 pendant lamps)!
+      // Only 4 total fetches for 7 live device instances (2 ACs + 2 table lamps + 2 pendant lamps + 1 living TV)!
       const stats = registry.getStats();
-      assert.equal(stats.totalFetches, 3, `expected 3 deduplicated GLB fetches for 6 devices, got ${stats.totalFetches}`);
+      assert.equal(stats.totalFetches, 4, `expected 4 deduplicated GLB fetches for 7 devices, got ${stats.totalFetches}`);
       assert.equal(stats.activeInstancesByUrl[AC_WALL_UNIT_GLB_URL], 2);
       assert.equal(stats.activeInstancesByUrl[LAMP_TABLE_GLB_URL], 2);
       assert.equal(stats.activeInstancesByUrl[LAMP_PENDANT_GLB_URL], 2);
+      assert.equal(stats.activeInstancesByUrl[TV_LIVING_GLB_URL], 1);
 
       // Verify wall alignment of BOTH ACs (living north z=5.08, bedroom west x=0.11)
       const acLivingGlb = rig.root.getObjectByName('device_ac_living_glb')!;
@@ -8535,6 +8538,7 @@ async function runM6A1aAsyncTests(): Promise<void> {
       assert.equal(tel.lights.light_study.assetState, 'glb_loaded');
       assert.equal(tel.lights.light_living.assetState, 'glb_loaded');
       assert.equal(tel.lights.light_entryway.assetState, 'glb_loaded');
+      assert.equal(tel.tv_living.assetState, 'glb_loaded');
 
       // Check isolated lamp_emissive_shade materials
       const bedShade = (rig.root.getObjectByName('device_light_bedroom_glb')!.getObjectByName('lamp_emissive_shade') as Mesh).material as MeshStandardMaterial;
@@ -8594,13 +8598,14 @@ async function runM6A1aAsyncTests(): Promise<void> {
         allLoadedResolve = r;
       });
 
+      const totalSlots = Object.keys(APARTMENT_FURNITURE_GLB_SPECS).length;
       const aptRig = buildProceduralApartment({
         assetRegistry: registry,
         immediateAssetLoads: true,
         onFurnitureAssetStateChange: (id, st) => {
           if (st === 'glb_loaded') {
             loadedIds.add(id);
-            if (loadedIds.size === 6) {
+            if (loadedIds.size === totalSlots) {
               allLoadedResolve();
             }
           }
@@ -8679,7 +8684,7 @@ async function runM6A1aAsyncTests(): Promise<void> {
         immediateAssetLoads: true,
         onFurnitureAssetStateChange: () => {
           settledCount += 1;
-          if (settledCount === 6) partialDone();
+          if (settledCount === totalSlots) partialDone();
         },
       });
       await partialReady;
@@ -8693,6 +8698,323 @@ async function runM6A1aAsyncTests(): Promise<void> {
       assert.equal(partialStates.bed_bedroom, 'glb_loaded');
       partialApt.disposeResources();
       assert.equal(partialFailReg.getStats().cachedUrls.length, 0);
+    },
+  );
+
+  await runAsyncTest(
+    'M6A2-01',
+    'M6-A2: Same-material mesh merging reduces ac_wall_unit from 13 to 5 meshes, keeps LED alignment & material isolation, & disposes cleanly',
+    async () => {
+      const mergedReg = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(),
+      });
+      const [resLiving, resBedroom] = await Promise.all([
+        mergedReg.acquireInstance(AC_WALL_UNIT_GLB_URL, {
+          alignment: AC_LIVING_ALIGNMENT_SPEC,
+          mergeStaticSameMaterialMeshes: true,
+        }),
+        mergedReg.acquireInstance(AC_WALL_UNIT_GLB_URL, {
+          alignment: AC_BEDROOM_ALIGNMENT_SPEC,
+          mergeStaticSameMaterialMeshes: true,
+        }),
+      ]);
+      assert.equal(resLiving.status, 'loaded');
+      assert.equal(resBedroom.status, 'loaded');
+      assert.equal(mergedReg.getStats().totalFetches, 1);
+
+      const livingRes = collectAssetResources(resLiving.handle.root);
+      const bedroomRes = collectAssetResources(resBedroom.handle.root);
+      let livingMeshCount = 0;
+      let bedroomMeshCount = 0;
+      resLiving.handle.root.traverse((o) => {
+        if (o instanceof Mesh) livingMeshCount += 1;
+      });
+      resBedroom.handle.root.traverse((o) => {
+        if (o instanceof Mesh) bedroomMeshCount += 1;
+      });
+      assert.equal(livingMeshCount, 5, 'merged ac_wall_unit must have 5 meshes (down from 13)');
+      assert.equal(bedroomMeshCount, 5);
+      assert.equal(livingRes.geometries.size, 5);
+      assert.equal(livingRes.materials.size, 5);
+      assert.ok(resLiving.handle.root.getObjectByName('ac_chassis_shell'));
+      assert.ok(resLiving.handle.root.getObjectByName('ac_oled_display_disc'));
+      assert.ok(resBedroom.handle.root.getObjectByName('ac_chassis_shell'));
+      assert.ok(resBedroom.handle.root.getObjectByName('ac_oled_display_disc'));
+
+      // Material isolation across merged siblings
+      const livingShell = resLiving.handle.root.getObjectByName('ac_chassis_shell') as Mesh;
+      const bedroomShell = resBedroom.handle.root.getObjectByName('ac_chassis_shell') as Mesh;
+      assert.notEqual(livingShell.material, bedroomShell.material);
+      (livingShell.material as MeshStandardMaterial).emissive.setHex(0xf59e0b);
+      assert.equal((bedroomShell.material as MeshStandardMaterial).emissive.getHex(), 0x000000);
+
+      // Shared geometry ref-counted single dispose
+      const sharedGeoCounts = new Map<BufferGeometry, number>();
+      for (const g of resLiving.handle.sharedResources!.geometries) {
+        sharedGeoCounts.set(g, 0);
+        const orig = g.dispose.bind(g);
+        g.dispose = () => {
+          sharedGeoCounts.set(g, (sharedGeoCounts.get(g) ?? 0) + 1);
+          orig();
+        };
+      }
+      resLiving.handle.dispose();
+      for (const [, c] of sharedGeoCounts) assert.equal(c, 0);
+      resBedroom.handle.dispose();
+      resBedroom.handle.dispose();
+      for (const [, c] of sharedGeoCounts) assert.equal(c, 1);
+      assert.equal(mergedReg.getStats().cachedUrls.length, 0);
+    },
+  );
+
+  await runAsyncTest(
+    'M6A2-02',
+    'M6-A2: All 6 new home/decor/wallbox GLBs align inside contracts, clear eco pond & 25 room paths, & fall back per-item',
+    async () => {
+      const m6a2Ids: FurnitureAssetId[] = [
+        'tv_console_living',
+        'shoe_cabinet_entryway',
+        'welcome_mat_entryway',
+        'planter_living',
+        'balcony_greenery',
+        'wallbox_ev',
+      ];
+      const registry = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(),
+      });
+      const totalSlots = Object.keys(APARTMENT_FURNITURE_GLB_SPECS).length;
+      const loaded = new Set<FurnitureAssetId>();
+      let allDone!: () => void;
+      const ready = new Promise<void>((r) => {
+        allDone = r;
+      });
+
+      const aptRig = buildProceduralApartment({
+        assetRegistry: registry,
+        immediateAssetLoads: true,
+        onFurnitureAssetStateChange: (id, st) => {
+          if (st === 'glb_loaded') {
+            loaded.add(id);
+            if (loaded.size === totalSlots) allDone();
+          }
+        },
+      });
+      await ready;
+
+      const states = aptRig.getFurnitureAssetStates();
+      for (const id of m6a2Ids) {
+        assert.equal(states[id], 'glb_loaded', `M6-A2 asset ${id} must load cleanly`);
+        const ph = aptRig.root.getObjectByName(`placeholder_furniture_${id}`);
+        assert.ok(ph && ph.visible === false, `placeholder ${id} must hide after GLB mount`);
+        const glb = aptRig.root.getObjectByName(`furniture_${id}_glb`)!;
+        assert.ok(glb, `GLB root for ${id} must exist`);
+        glb.updateMatrixWorld(true);
+        const box = new Box3().setFromObject(glb);
+        const cb = APARTMENT_FURNITURE_GLB_SPECS[id].alignment.contractBounds!;
+        assert.ok(box.min.x >= cb.minX - 1e-3 && box.max.x <= cb.maxX + 1e-3, `${id} X out of bounds`);
+        assert.ok(box.min.y >= cb.minY - 1e-3 && box.max.y <= cb.maxY + 1e-3, `${id} Y out of bounds`);
+        assert.ok(box.min.z >= cb.minZ - 1e-3 && box.max.z <= cb.maxZ + 1e-3, `${id} Z out of bounds`);
+      }
+
+      // TV console top aligns flush at y ≈ 0.52 for tv_living_frame.glb
+      const consoleBox = new Box3().setFromObject(
+        aptRig.root.getObjectByName('furniture_tv_console_living_glb')!,
+      );
+      assert.ok(
+        Math.abs(consoleBox.max.y - 0.52) < 0.015,
+        `tv_console_living top expected ~0.52, got ${consoleBox.max.y}`,
+      );
+
+      // Balcony greenery world vertices must NEVER overlap eco_water_pond (x >= 1.56, z >= 10.70)
+      const balconyGlb = aptRig.root.getObjectByName('furniture_balcony_greenery_glb')!;
+      balconyGlb.updateMatrixWorld(true);
+      const vTmp = new Vector3();
+      balconyGlb.traverse((obj) => {
+        if (obj instanceof Mesh) {
+          const pos = obj.geometry.getAttribute('position');
+          for (let i = 0; i < pos.count; i += 1) {
+            vTmp.set(pos.getX(i), pos.getY(i), pos.getZ(i)).applyMatrix4(obj.matrixWorld);
+            assert.equal(
+              vTmp.x >= 1.56 && vTmp.z >= 10.7,
+              false,
+              `balcony greenery vertex (${vTmp.x.toFixed(3)}, ${vTmp.z.toFixed(3)}) overlaps eco_water_pond`,
+            );
+          }
+        }
+      });
+
+      // Shoe cabinet obstacle included in APARTMENT_FURNITURE_OBSTACLES still clears all 25 room-to-room paths
+      assert.ok(
+        APARTMENT_FURNITURE_OBSTACLES.some((o) => o.id === 'furniture_entryway_shoe_cabinet'),
+      );
+      const roomIds: RoomId[] = ['living', 'bedroom', 'study', 'entryway', 'garage'];
+      const fullObstacles = [
+        ...APARTMENT_WALL_OBSTACLES,
+        ...APARTMENT_FURNITURE_OBSTACLES,
+        PARKED_CAR_OBSTACLE_2D,
+      ];
+      for (const fromRoom of roomIds) {
+        for (const toRoom of roomIds) {
+          const fromPt = ROOM_STAND_ANCHORS[fromRoom];
+          const toPt = ROOM_STAND_ANCHORS[toRoom];
+          const wps = planHumanWaypoints(fromRoom, toRoom, { x: toPt.x, z: toPt.z });
+          let prev = { x: fromPt.x, z: fromPt.z };
+          for (const wp of wps) {
+            assert.equal(
+              isSegmentClearOfObstacles(prev.x, prev.z, wp.x, wp.z, fullObstacles, HUMAN_COLLISION_RADIUS),
+              true,
+              `path ${fromRoom}->${toRoom} blocked at (${wp.x},${wp.z})`,
+            );
+            prev = wp;
+          }
+        }
+      }
+
+      // Per-item 404 fallback on wallbox_ev preserves placeholder while others load
+      const failReg = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(
+          new Set([APARTMENT_FURNITURE_GLB_SPECS.wallbox_ev.url]),
+        ),
+      });
+      let errSettled = 0;
+      let errDone!: () => void;
+      const errReady = new Promise<void>((r) => {
+        errDone = r;
+      });
+      const errApt = buildProceduralApartment({
+        assetRegistry: failReg,
+        immediateAssetLoads: true,
+        onFurnitureAssetStateChange: () => {
+          errSettled += 1;
+          if (errSettled === totalSlots) errDone();
+        },
+      });
+      await errReady;
+      assert.equal(errApt.getFurnitureAssetStates().wallbox_ev, 'fallback_error');
+      assert.equal(errApt.root.getObjectByName('placeholder_furniture_wallbox_ev')!.visible, true);
+      assert.equal(errApt.getFurnitureAssetStates().shoe_cabinet_entryway, 'glb_loaded');
+
+      aptRig.disposeResources();
+      errApt.disposeResources();
+      assert.equal(registry.getStats().cachedUrls.length, 0);
+      assert.equal(failReg.getStats().cachedUrls.length, 0);
+    },
+  );
+
+  await runAsyncTest(
+    'M6A2-03',
+    'M6-A2: tv_living_frame.glb sits flush on console, clears merged double-faced screen, preserves CanvasTexture channels, & falls back on 404',
+    async () => {
+      const reg = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(),
+      });
+      let tvSettled!: () => void;
+      const tvReady = new Promise<void>((r) => {
+        tvSettled = r;
+      });
+
+      const rig = buildProceduralDevices({
+        assetRegistry: reg,
+        immediateAssetLoads: true,
+        onExternalAssetStateChange: (deviceId, st) => {
+          if (deviceId === 'tv_living' && st === 'glb_loaded') tvSettled();
+        },
+      });
+      await tvReady;
+
+      const tvGlb = rig.root.getObjectByName('device_tv_living_glb')!;
+      const tvBezel = rig.root.getObjectByName('device_tv_living_bezel') as Mesh;
+      const tvScreen = rig.root.getObjectByName('device_tv_living_screen') as Mesh;
+      assert.ok(tvGlb);
+      assert.equal(tvBezel.visible, false, 'procedural TV bezel must hide once GLB frame mounts');
+      assert.ok(tvScreen && tvScreen.visible === true);
+      assert.equal(
+        rig.root.getObjectByName('device_tv_living_screen_front'),
+        undefined,
+        'double-faced TV screen must merge into 1 Draw Call mesh',
+      );
+
+      // Flush on console top (y=0.52) and inside contractBounds
+      tvGlb.updateMatrixWorld(true);
+      const tvBox = new Box3().setFromObject(tvGlb);
+      const cb = TV_LIVING_ALIGNMENT_SPEC.contractBounds!;
+      assert.ok(Math.abs(tvBox.min.y - 0.52) < 1e-3, `TV frame must rest at y=0.52, got ${tvBox.min.y}`);
+      assert.ok(tvBox.min.x >= cb.minX - 1e-3 && tvBox.max.x <= cb.maxX + 1e-3);
+      assert.ok(tvBox.max.y <= cb.maxY + 1e-3);
+      assert.ok(tvBox.min.z >= cb.minZ - 1e-3 && tvBox.max.z <= cb.maxZ + 1e-3);
+
+      // Verify screen vertices sit strictly outside bezel/backing X span [9.935..10.025] at x=9.91 and x=10.05
+      const screenPos = tvScreen.geometry.getAttribute('position');
+      for (let i = 0; i < screenPos.count; i += 1) {
+        const sx = screenPos.getX(i);
+        assert.ok(
+          Math.abs(sx - 9.91) < 1e-3 || Math.abs(sx - 10.05) < 1e-3,
+          `TV screen plane X must sit cleanly at 9.91 or 10.05, got ${sx}`,
+        );
+      }
+      const screenUpperVerticesClearBezel = (() => {
+        let minBezelX = Infinity;
+        let maxBezelX = -Infinity;
+        const tmp = new Vector3();
+        tvGlb.traverse((o) => {
+          if (o instanceof Mesh) {
+            const p = o.geometry.getAttribute('position');
+            for (let i = 0; i < p.count; i += 1) {
+              tmp.set(p.getX(i), p.getY(i), p.getZ(i)).applyMatrix4(o.matrixWorld);
+              if (tmp.y > 0.66) {
+                minBezelX = Math.min(minBezelX, tmp.x);
+                maxBezelX = Math.max(maxBezelX, tmp.x);
+              }
+            }
+          }
+        });
+        return minBezelX > 9.925 && maxBezelX < 10.035;
+      })();
+      assert.equal(screenUpperVerticesClearBezel, true, 'TV bezel/backing must not clip/z-fight screens at x=9.91 / 10.05');
+
+      // Channel & power sync + material.version stability
+      const base = createInitialState();
+      const chSky = {
+        ...base.home.devices,
+        tv_living: { ...(base.home.devices.tv_living as Extract<SmartDevice, { kind: 'tv' }>), on: true, playing: true, channel: '晴空自然景观' },
+      };
+      rig.syncDevices(chSky, true, 'tv_living', null);
+      const v1 = rig.getVisualTelemetry().tv_living.materialVersion;
+      assert.equal(rig.getVisualTelemetry().tv_living.channelKey, 'sky');
+      assert.equal(rig.getVisualTelemetry().tv_living.assetState, 'glb_loaded');
+
+      const chOcean = {
+        ...base.home.devices,
+        tv_living: { ...(base.home.devices.tv_living as Extract<SmartDevice, { kind: 'tv' }>), on: true, playing: false, channel: '海洋珊瑚水景' },
+      };
+      rig.syncDevices(chOcean, true, 'tv_living', null);
+      assert.equal(rig.getVisualTelemetry().tv_living.channelKey, 'ocean');
+      assert.equal(rig.getVisualTelemetry().tv_living.playing, false);
+      assert.equal(rig.getVisualTelemetry().tv_living.materialVersion, v1, 'switching live channels must not bump material.version');
+
+      // 404 fallback keeps procedural bezel visible
+      const errReg = createGlbAssetRegistry({
+        fetchImpl: makeLocalPublicFetchImpl(new Set([TV_LIVING_GLB_URL])),
+      });
+      let errDone!: () => void;
+      const errReady = new Promise<void>((r) => {
+        errDone = r;
+      });
+      const errRig = buildProceduralDevices({
+        assetRegistry: errReg,
+        immediateAssetLoads: true,
+        onExternalAssetStateChange: (id, st) => {
+          if (id === 'tv_living' && st === 'fallback_error') errDone();
+        },
+      });
+      await errReady;
+      assert.equal(errRig.getVisualTelemetry().tv_living.assetState, 'fallback_error');
+      assert.equal((errRig.root.getObjectByName('device_tv_living_bezel') as Mesh).visible, true);
+
+      rig.disposeResources();
+      errRig.disposeResources();
+      assert.equal(reg.getStats().cachedUrls.length, 0);
+      assert.equal(errReg.getStats().cachedUrls.length, 0);
     },
   );
 }

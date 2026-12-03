@@ -215,7 +215,7 @@ function buildLivingLSofa() {
   // Local coordinate frame matches apartmentBuilder sofa footprint centered at (6.55, 0, 6.605):
   // Main bench: x in [-1.56, +1.56], z in [-1.14, -0.22]
   // Chaise (left -X, forward +Z): x in [-1.56, -0.62], z in [-0.22, +1.14]
-  const legParts = [];
+  // Merge chrome legs, pearl frame, and Aero cushions/pillows into 1 vertex-colored mesh (1 DC)
   const legCoords = [
     [-1.44, -1.02],
     [0.0, -1.02],
@@ -225,36 +225,25 @@ function buildLivingLSofa() {
     [-1.44, 1.02],
     [-0.72, -0.32],
   ];
+  const mergedParts = [];
   for (const [lx, lz] of legCoords) {
-    legParts.push(
+    mergedParts.push(
       prepPart(new CylinderGeometry(0.032, 0.022, 0.11, 10), {
         pos: [lx, 0.055, lz],
+        color: 0xd8e6f2,
       }),
     );
   }
-  const legsMesh = new Mesh(mergeParts(legParts), makeChromeMat('sofa_chrome_legs'));
-  legsMesh.name = 'sofa_chrome_legs';
-  legsMesh.castShadow = true;
-  root.add(legsMesh);
-
-  // Beveled pearl-white plinth frame
-  const frameParts = [
+  mergedParts.push(
     prepPart(roundedBoxGeo(3.12, 0.14, 0.9, 0.08, 0.025, 2), {
       pos: [0, 0.175, -0.68],
+      color: 0xf7fbff,
     }),
     prepPart(roundedBoxGeo(0.94, 0.14, 1.44, 0.08, 0.025, 2), {
       pos: [-1.09, 0.175, 0.41],
+      color: 0xf7fbff,
     }),
-  ];
-  const frameMesh = new Mesh(mergeParts(frameParts), makePearlWhiteMat('sofa_pearl_frame'));
-  frameMesh.name = 'sofa_pearl_frame';
-  frameMesh.castShadow = true;
-  frameMesh.receiveShadow = true;
-  root.add(frameMesh);
-
-  // Plush vertex-colored Frutiger Aero upholstery cushions + backrests + armrests + accent pillows
-  const cushionParts = [
-    // 3 main bench seat cushions (slightly rounded pillowed blocks)
+    // 3 main bench seat cushions
     prepPart(roundedBoxGeo(0.92, 0.21, 0.78, 0.09, 0.045, 3), {
       pos: [-1.03, 0.34, -0.62],
       color: 0x0ea5e9,
@@ -322,18 +311,18 @@ function buildLivingLSofa() {
       scale: [1.1, 0.9, 0.45],
       color: 0x7dd3fc,
     }),
-  ];
-  const cushionMat = new MeshStandardMaterial({
-    name: 'sofa_aero_fabric',
+  );
+  const bodyMat = new MeshStandardMaterial({
+    name: 'sofa_l_living_aero',
     vertexColors: true,
-    roughness: 0.68,
-    metalness: 0.03,
+    roughness: 0.34,
+    metalness: 0.1,
   });
-  const cushionMesh = new Mesh(mergeParts(cushionParts), cushionMat);
-  cushionMesh.name = 'sofa_aero_cushions';
-  cushionMesh.castShadow = true;
-  cushionMesh.receiveShadow = true;
-  root.add(cushionMesh);
+  const bodyMesh = new Mesh(mergeParts(mergedParts), bodyMat);
+  bodyMesh.name = 'sofa_l_living_body';
+  bodyMesh.castShadow = true;
+  bodyMesh.receiveShadow = true;
+  root.add(bodyMesh);
 
   return root;
 }
@@ -345,8 +334,8 @@ function buildLivingCoffeeTable() {
   const root = new Group();
   root.name = 'dormos_coffee_table_living_v1';
 
-  // Sculpted tubular brushed-chrome U-sled frame on left & right + support rails
-  const chromeParts = [];
+  // Merged opaque chrome sled frame + lower magazine shelf + tray/orb/books (1 DC; glass top stays separate)
+  const opaqueParts = [];
   for (const side of [-1, 1]) {
     const x = side * 0.66;
     const curve = new CatmullRomCurve3([
@@ -359,39 +348,33 @@ function buildLivingCoffeeTable() {
       new Vector3(x, 0.45, 0.38),
       new Vector3(x, 0.46, 0.34),
     ]);
-    chromeParts.push(prepPart(new TubeGeometry(curve, 28, 0.024, 8, false)));
+    opaqueParts.push(prepPart(new TubeGeometry(curve, 28, 0.024, 8, false), { color: 0xe2eef8 }));
   }
-  // Cross tie rails under glass top & lower shelf
-  chromeParts.push(
+  opaqueParts.push(
     prepPart(new CylinderGeometry(0.016, 0.016, 1.32, 8), {
       pos: [0, 0.45, -0.34],
       rot: [0, 0, Math.PI / 2],
+      color: 0xe2eef8,
     }),
     prepPart(new CylinderGeometry(0.016, 0.016, 1.32, 8), {
       pos: [0, 0.45, 0.34],
       rot: [0, 0, Math.PI / 2],
+      color: 0xe2eef8,
     }),
     prepPart(new CylinderGeometry(0.014, 0.014, 1.32, 8), {
       pos: [0, 0.16, -0.26],
       rot: [0, 0, Math.PI / 2],
+      color: 0xe2eef8,
     }),
     prepPart(new CylinderGeometry(0.014, 0.014, 1.32, 8), {
       pos: [0, 0.16, 0.26],
       rot: [0, 0, Math.PI / 2],
+      color: 0xe2eef8,
     }),
-  );
-  const chromeMesh = new Mesh(mergeParts(chromeParts), makeChromeMat('table_chrome_frame'));
-  chromeMesh.name = 'table_chrome_frame';
-  chromeMesh.castShadow = true;
-  root.add(chromeMesh);
-
-  // Floating white-lacquer lower magazine shelf + minimalist Aero ceramic tray & decor orb
-  const shelfParts = [
     prepPart(roundedBoxGeo(1.24, 0.045, 0.62, 0.12, 0.012, 2), {
       pos: [0, 0.185, 0],
       color: 0xf7fbff,
     }),
-    // Small aqua tray & glossy sphere accent resting on lower shelf
     prepPart(new CylinderGeometry(0.16, 0.14, 0.025, 16), {
       pos: [-0.26, 0.22, 0.02],
       color: 0xdcf2ff,
@@ -400,7 +383,6 @@ function buildLivingCoffeeTable() {
       pos: [-0.26, 0.285, 0.02],
       color: 0x38bdf8,
     }),
-    // Art book stack on lower shelf
     prepPart(roundedBoxGeo(0.32, 0.035, 0.24, 0.02, 0.005, 1), {
       pos: [0.24, 0.225, -0.02],
       rot: [0, 0.14, 0],
@@ -411,18 +393,18 @@ function buildLivingCoffeeTable() {
       rot: [0, -0.08, 0],
       color: 0xbbf7d0,
     }),
-  ];
-  const shelfMat = new MeshStandardMaterial({
-    name: 'table_lower_shelf_satin',
+  );
+  const opaqueMat = new MeshStandardMaterial({
+    name: 'coffee_table_opaque_aero',
     vertexColors: true,
     roughness: 0.26,
-    metalness: 0.06,
+    metalness: 0.22,
   });
-  const shelfMesh = new Mesh(mergeParts(shelfParts), shelfMat);
-  shelfMesh.name = 'table_lower_shelf';
-  shelfMesh.castShadow = true;
-  shelfMesh.receiveShadow = true;
-  root.add(shelfMesh);
+  const opaqueMesh = new Mesh(mergeParts(opaqueParts), opaqueMat);
+  opaqueMesh.name = 'coffee_table_opaque_base';
+  opaqueMesh.castShadow = true;
+  opaqueMesh.receiveShadow = true;
+  root.add(opaqueMesh);
 
   // Rounded stadium tempered aqua glass tabletop (y = 0.465..0.52)
   const glassTopGeo = prepPart(roundedBoxGeo(1.72, 0.055, 0.9, 0.18, 0.014, 2), {
@@ -443,58 +425,39 @@ function buildBedroomBed() {
   const root = new Group();
   root.name = 'dormos_bed_bedroom_v1';
 
-  // Group 1: Upholstered pearl-white platform frame + 7-flute sculpted headboard + chrome feet
-  const frameParts = [
-    // 4 recessed chrome corner feet
+  // Merged frame, headboard flutes, mattress, pillows, and Aero duvet into 1 vertex-colored mesh (1 DC)
+  const bedParts = [
     prepPart(new CylinderGeometry(0.04, 0.032, 0.09, 10), { pos: [-1.36, 0.045, -1.12], color: 0xcbd5e1 }),
     prepPart(new CylinderGeometry(0.04, 0.032, 0.09, 10), { pos: [1.36, 0.045, -1.12], color: 0xcbd5e1 }),
     prepPart(new CylinderGeometry(0.04, 0.032, 0.09, 10), { pos: [-1.36, 0.045, 1.12], color: 0xcbd5e1 }),
     prepPart(new CylinderGeometry(0.04, 0.032, 0.09, 10), { pos: [1.36, 0.045, 1.12], color: 0xcbd5e1 }),
-    // Rounded padded platform surround
     prepPart(roundedBoxGeo(3.02, 0.29, 2.52, 0.12, 0.035, 3), {
       pos: [0, 0.235, 0],
       color: 0xe6f3ff,
     }),
-    // Sculpted arched headboard frame along -Z (z in [-1.25, -1.07])
     prepPart(roundedBoxGeo(3.02, 0.86, 0.16, 0.14, 0.035, 3), {
       pos: [0, 0.72, -1.17],
       color: 0xf8fcff,
     }),
   ];
-  // 7 soft vertical padded flutes on the front of the headboard
   for (let i = 0; i < 7; i += 1) {
     const fx = -1.2 + i * 0.4;
-    frameParts.push(
+    bedParts.push(
       prepPart(roundedBoxGeo(0.35, 0.72, 0.09, 0.07, 0.025, 2), {
         pos: [fx, 0.74, -1.08],
         color: i % 2 === 0 ? 0xffffff : 0xf0f8ff,
       }),
     );
   }
-  const frameMat = new MeshStandardMaterial({
-    name: 'bed_upholstered_frame',
-    vertexColors: true,
-    roughness: 0.42,
-    metalness: 0.05,
-  });
-  const frameMesh = new Mesh(mergeParts(frameParts), frameMat);
-  frameMesh.name = 'bed_upholstered_frame';
-  frameMesh.castShadow = true;
-  frameMesh.receiveShadow = true;
-  root.add(frameMesh);
-
-  // Group 2: Plush mattress (top y ~ 0.56 so world y = 0.61 matches lying_bed pose), turned-down white sheet & 4 plump pillows
-  const linenParts = [
+  bedParts.push(
     prepPart(roundedBoxGeo(2.86, 0.22, 2.28, 0.1, 0.04, 3), {
       pos: [0, 0.45, 0.06],
       color: 0xffffff,
     }),
-    // Crisp folded top sheet turn-down lip
     prepPart(roundedBoxGeo(2.9, 0.07, 0.34, 0.05, 0.025, 2), {
       pos: [0, 0.585, -0.34],
       color: 0xf4fbff,
     }),
-    // 2 main plump sleeping pillows
     prepPart(new SphereGeometry(0.42, 14, 10), {
       pos: [-0.68, 0.66, -0.82],
       rot: [0.24, 0.04, 0],
@@ -507,7 +470,6 @@ function buildBedroomBed() {
       scale: [1.18, 0.36, 0.68],
       color: 0xe8f5ff,
     }),
-    // 2 decorative Aero lumbar accent cushions
     prepPart(new SphereGeometry(0.28, 12, 10), {
       pos: [-0.58, 0.67, -0.58],
       rot: [0.35, 0.08, 0],
@@ -520,26 +482,10 @@ function buildBedroomBed() {
       scale: [1.1, 0.42, 0.52],
       color: 0xbae6fd,
     }),
-  ];
-  const linenMat = new MeshStandardMaterial({
-    name: 'bed_linens_cotton',
-    vertexColors: true,
-    roughness: 0.72,
-    metalness: 0.02,
-  });
-  const linenMesh = new Mesh(mergeParts(linenParts), linenMat);
-  linenMesh.name = 'bed_mattress_pillows';
-  linenMesh.castShadow = true;
-  linenMesh.receiveShadow = true;
-  root.add(linenMesh);
-
-  // Group 3: Sculpted Frutiger Aero quilted sky-blue duvet draping softly over the lower 2/3 of the bed
-  const duvetParts = [
     prepPart(roundedBoxGeo(2.94, 0.16, 1.54, 0.14, 0.055, 3), {
       pos: [0, 0.585, 0.44],
       color: 0x38bdf8,
     }),
-    // Soft quilted horizontal puffs across duvet surface
     prepPart(roundedBoxGeo(2.84, 0.06, 0.36, 0.08, 0.022, 2), {
       pos: [0, 0.645, 0.04],
       color: 0x56c8fa,
@@ -552,23 +498,22 @@ function buildBedroomBed() {
       pos: [0, 0.645, 0.88],
       color: 0x26b2f2,
     }),
-    // Soft draped foot throw blanket accent band
     prepPart(roundedBoxGeo(2.96, 0.14, 0.34, 0.09, 0.04, 2), {
       pos: [0, 0.57, 1.05],
       color: 0x0ea5e9,
     }),
-  ];
-  const duvetMat = new MeshStandardMaterial({
-    name: 'bed_aero_duvet',
+  );
+  const bedMat = new MeshStandardMaterial({
+    name: 'bed_bedroom_aero',
     vertexColors: true,
-    roughness: 0.64,
-    metalness: 0.03,
+    roughness: 0.48,
+    metalness: 0.04,
   });
-  const duvetMesh = new Mesh(mergeParts(duvetParts), duvetMat);
-  duvetMesh.name = 'bed_aero_duvet';
-  duvetMesh.castShadow = true;
-  duvetMesh.receiveShadow = true;
-  root.add(duvetMesh);
+  const bedMesh = new Mesh(mergeParts(bedParts), bedMat);
+  bedMesh.name = 'bed_bedroom_body';
+  bedMesh.castShadow = true;
+  bedMesh.receiveShadow = true;
+  root.add(bedMesh);
 
   return root;
 }
@@ -580,13 +525,11 @@ function buildBedroomNightstand() {
   const root = new Group();
   root.name = 'dormos_nightstand_bedroom_v1';
 
-  const bodyParts = [
-    // Rounded pearl-white main cabinet shell (y = 0.11..0.61 -> top exactly 0.61)
+  const mergedParts = [
     prepPart(roundedBoxGeo(0.74, 0.5, 0.68, 0.08, 0.025, 3), {
       pos: [0, 0.36, -0.01],
       color: 0xf8fcff,
     }),
-    // Two soft-aqua inset drawer faces on +Z front
     prepPart(roundedBoxGeo(0.62, 0.18, 0.04, 0.03, 0.01, 2), {
       pos: [0, 0.46, 0.33],
       color: 0xdcf2ff,
@@ -595,39 +538,32 @@ function buildBedroomNightstand() {
       pos: [0, 0.24, 0.33],
       color: 0xbae6fd,
     }),
-  ];
-  const bodyMat = new MeshStandardMaterial({
-    name: 'nightstand_pearl_body',
-    vertexColors: true,
-    roughness: 0.28,
-    metalness: 0.05,
-  });
-  const bodyMesh = new Mesh(mergeParts(bodyParts), bodyMat);
-  bodyMesh.name = 'nightstand_body';
-  bodyMesh.castShadow = true;
-  bodyMesh.receiveShadow = true;
-  root.add(bodyMesh);
-
-  // 4 tapered brushed-chrome legs + 2 capsule drawer pulls
-  const chromeParts = [
-    prepPart(new CylinderGeometry(0.024, 0.016, 0.12, 10), { pos: [-0.28, 0.06, -0.25] }),
-    prepPart(new CylinderGeometry(0.024, 0.016, 0.12, 10), { pos: [0.28, 0.06, -0.25] }),
-    prepPart(new CylinderGeometry(0.024, 0.016, 0.12, 10), { pos: [-0.28, 0.06, 0.25] }),
-    prepPart(new CylinderGeometry(0.024, 0.016, 0.12, 10), { pos: [0.28, 0.06, 0.25] }),
-    // Sleek horizontal capsule handles
+    prepPart(new CylinderGeometry(0.024, 0.016, 0.12, 10), { pos: [-0.28, 0.06, -0.25], color: 0xe2eef8 }),
+    prepPart(new CylinderGeometry(0.024, 0.016, 0.12, 10), { pos: [0.28, 0.06, -0.25], color: 0xe2eef8 }),
+    prepPart(new CylinderGeometry(0.024, 0.016, 0.12, 10), { pos: [-0.28, 0.06, 0.25], color: 0xe2eef8 }),
+    prepPart(new CylinderGeometry(0.024, 0.016, 0.12, 10), { pos: [0.28, 0.06, 0.25], color: 0xe2eef8 }),
     prepPart(new CylinderGeometry(0.012, 0.012, 0.2, 8), {
       pos: [0, 0.46, 0.362],
       rot: [0, 0, Math.PI / 2],
+      color: 0xe2eef8,
     }),
     prepPart(new CylinderGeometry(0.012, 0.012, 0.2, 8), {
       pos: [0, 0.24, 0.362],
       rot: [0, 0, Math.PI / 2],
+      color: 0xe2eef8,
     }),
   ];
-  const chromeMesh = new Mesh(mergeParts(chromeParts), makeChromeMat('nightstand_chrome_hardware'));
-  chromeMesh.name = 'nightstand_chrome_hardware';
-  chromeMesh.castShadow = true;
-  root.add(chromeMesh);
+  const bodyMat = new MeshStandardMaterial({
+    name: 'nightstand_bedroom_aero',
+    vertexColors: true,
+    roughness: 0.28,
+    metalness: 0.14,
+  });
+  const bodyMesh = new Mesh(mergeParts(mergedParts), bodyMat);
+  bodyMesh.name = 'nightstand_bedroom_body';
+  bodyMesh.castShadow = true;
+  bodyMesh.receiveShadow = true;
+  root.add(bodyMesh);
 
   return root;
 }
@@ -640,8 +576,8 @@ function buildStudyDesk() {
   const root = new Group();
   root.name = 'dormos_desk_study_v1';
 
-  // Group 1: Brushed-aluminum arched A-frame side legs + crossbar + sleek curved monitor stand
-  const chromeParts = [];
+  // Merged opaque aluminum frame + drawer + monitor housing + keyboard/mouse (1 DC; glass top stays separate!)
+  const opaqueParts = [];
   for (const side of [-1, 1]) {
     const x = side * 1.36;
     const legLoop = new CatmullRomCurve3([
@@ -652,28 +588,29 @@ function buildStudyDesk() {
       new Vector3(x, 0.08, 0.54),
       new Vector3(x, 0.85, 0.54),
     ]);
-    chromeParts.push(prepPart(new TubeGeometry(legLoop, 26, 0.032, 8, false)));
-    // Top leg support cap rail
-    chromeParts.push(
+    opaqueParts.push(prepPart(new TubeGeometry(legLoop, 26, 0.032, 8, false), { color: 0xe2eef8 }));
+    opaqueParts.push(
       prepPart(new CylinderGeometry(0.024, 0.024, 1.08, 8), {
         pos: [x, 0.85, 0],
         rot: [Math.PI / 2, 0, 0],
+        color: 0xe2eef8,
       }),
     );
   }
-  // Longitudinal modesty/support beams under glass top
-  chromeParts.push(
+  opaqueParts.push(
     prepPart(new CylinderGeometry(0.022, 0.022, 2.72, 8), {
       pos: [0, 0.84, -0.42],
       rot: [0, 0, Math.PI / 2],
+      color: 0xe2eef8,
     }),
     prepPart(new CylinderGeometry(0.022, 0.022, 2.72, 8), {
       pos: [0, 0.84, 0.42],
       rot: [0, 0, Math.PI / 2],
+      color: 0xe2eef8,
     }),
-    // Sculpted monitor weighted base + curved aluminum neck (aligned to world x=9.10 -> local x=+0.05, world z=1.255 -> local z=-0.295)
     prepPart(roundedBoxGeo(0.56, 0.032, 0.34, 0.06, 0.01, 2), {
       pos: [0.05, 0.941, -0.31],
+      color: 0xe2eef8,
     }),
     prepPart(
       new TubeGeometry(
@@ -687,16 +624,8 @@ function buildStudyDesk() {
         8,
         false,
       ),
+      { color: 0xe2eef8 },
     ),
-  );
-  const chromeMesh = new Mesh(mergeParts(chromeParts), makeChromeMat('desk_aluminum_frame'));
-  chromeMesh.name = 'desk_chrome_structure';
-  chromeMesh.castShadow = true;
-  root.add(chromeMesh);
-
-  // Group 2: Floating under-desk organizer drawer + sculpted white curved monitor housing + sleek keyboard/desk mat
-  const whiteParts = [
-    // Right under-desk floating drawer unit (clear of user knees at x=0)
     prepPart(roundedBoxGeo(0.64, 0.16, 0.82, 0.05, 0.018, 2), {
       pos: [0.96, 0.74, -0.02],
       color: 0xf7fbff,
@@ -705,17 +634,14 @@ function buildStudyDesk() {
       pos: [0.96, 0.74, 0.4],
       color: 0xbae6fd,
     }),
-    // Sculpted ultra-thin monitor housing sitting strictly behind study_monitor_screen (local z=-0.295)
     prepPart(roundedBoxGeo(1.56, 0.95, 0.055, 0.045, 0.016, 2), {
       pos: [0.05, 1.61, -0.345],
       color: 0xffffff,
     }),
-    // Curved Aero chin strip on monitor
     prepPart(roundedBoxGeo(1.54, 0.05, 0.06, 0.02, 0.008, 1), {
       pos: [0.05, 1.15, -0.34],
       color: 0xe2eef8,
     }),
-    // Soft sky-tinted desk mat + slim wireless keyboard + mouse resting on glass top (y = 0.925)
     prepPart(roundedBoxGeo(1.12, 0.008, 0.44, 0.04, 0.003, 1), {
       pos: [0.05, 0.929, 0.16],
       color: 0xdcf2ff,
@@ -729,18 +655,18 @@ function buildStudyDesk() {
       scale: [0.82, 0.42, 1.25],
       color: 0xf8fcff,
     }),
-  ];
-  const whiteMat = new MeshStandardMaterial({
-    name: 'desk_pearl_white_accents',
+  );
+  const opaqueMat = new MeshStandardMaterial({
+    name: 'desk_study_opaque_aero',
     vertexColors: true,
-    roughness: 0.26,
-    metalness: 0.08,
+    roughness: 0.25,
+    metalness: 0.2,
   });
-  const whiteMesh = new Mesh(mergeParts(whiteParts), whiteMat);
-  whiteMesh.name = 'desk_white_details';
-  whiteMesh.castShadow = true;
-  whiteMesh.receiveShadow = true;
-  root.add(whiteMesh);
+  const opaqueMesh = new Mesh(mergeParts(opaqueParts), opaqueMat);
+  opaqueMesh.name = 'desk_study_opaque_structure';
+  opaqueMesh.castShadow = true;
+  opaqueMesh.receiveShadow = true;
+  root.add(opaqueMesh);
 
   // Group 3: Beveled translucent aqua tempered glass tabletop (top surface at EXACT local y = 0.925 -> world 0.975!)
   const glassTopGeo = prepPart(roundedBoxGeo(3.04, 0.065, 1.3, 0.1, 0.014, 2), {
@@ -808,43 +734,28 @@ function buildStudyChair() {
     chromeParts.push(prepPart(new TubeGeometry(armCurve, 12, 0.015, 6, false), { color: 0xdbe6f0 }));
   }
 
-  const chromeMat = new MeshStandardMaterial({
-    name: 'chair_chrome_hardware',
-    vertexColors: true,
-    roughness: 0.26,
-    metalness: 0.38,
-  });
-  const chromeMesh = new Mesh(mergeParts(chromeParts), chromeMat);
-  chromeMesh.name = 'chair_chrome_base';
-  chromeMesh.castShadow = true;
-  root.add(chromeMesh);
-
-  // Group 2: Contoured sky-blue ergonomic seat pan + white/sky lumbar backrest + armrests + headrest
-  const shellParts = [
-    // Contoured seat cushion
+  // Merge chrome base, spine, armrest loops, seat, backrest, and headrest into 1 vertex-colored mesh (1 DC)
+  const chairParts = [
+    ...chromeParts,
     prepPart(roundedBoxGeo(0.54, 0.09, 0.5, 0.12, 0.032, 3), {
       pos: [0, 0.495, 0.0],
       color: 0x28a8e8,
     }),
-    // Outer white ergonomic backrest shell
     prepPart(roundedBoxGeo(0.5, 0.48, 0.075, 0.12, 0.025, 3), {
       pos: [0, 0.81, 0.275],
       rot: [0.08, 0, 0],
       color: 0xf8fcff,
     }),
-    // Sky-blue breathable mesh lumbar pad on front of backrest
     prepPart(roundedBoxGeo(0.42, 0.4, 0.06, 0.1, 0.02, 2), {
       pos: [0, 0.81, 0.245],
       rot: [0.08, 0, 0],
       color: 0x38bdf8,
     }),
-    // Floating curved headrest
     prepPart(roundedBoxGeo(0.32, 0.14, 0.075, 0.06, 0.025, 2), {
       pos: [0, 1.11, 0.255],
       rot: [-0.08, 0, 0],
       color: 0x0ea5e9,
     }),
-    // Left & right padded armrest tops
     prepPart(roundedBoxGeo(0.08, 0.035, 0.28, 0.035, 0.01, 2), {
       pos: [-0.31, 0.695, 0.02],
       color: 0xe0f2fe,
@@ -854,17 +765,17 @@ function buildStudyChair() {
       color: 0xe0f2fe,
     }),
   ];
-  const shellMat = new MeshStandardMaterial({
-    name: 'chair_aero_upholstery',
+  const chairMat = new MeshStandardMaterial({
+    name: 'chair_study_aero',
     vertexColors: true,
-    roughness: 0.46,
-    metalness: 0.06,
+    roughness: 0.34,
+    metalness: 0.16,
   });
-  const shellMesh = new Mesh(mergeParts(shellParts), shellMat);
-  shellMesh.name = 'chair_aero_shell';
-  shellMesh.castShadow = true;
-  shellMesh.receiveShadow = true;
-  root.add(shellMesh);
+  const chairMesh = new Mesh(mergeParts(chairParts), chairMat);
+  chairMesh.name = 'chair_study_body';
+  chairMesh.castShadow = true;
+  chairMesh.receiveShadow = true;
+  root.add(chairMesh);
 
   return root;
 }

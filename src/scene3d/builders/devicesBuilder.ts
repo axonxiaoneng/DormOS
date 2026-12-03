@@ -1,6 +1,7 @@
 import {
   Box3,
   BoxGeometry,
+  BufferAttribute,
   BufferGeometry,
   CanvasTexture,
   CylinderGeometry,
@@ -44,6 +45,7 @@ import {
 } from '../assets/gltfAssetLoader';
 import {
   boxPart,
+  disposeGeometryOnce,
   disposeMaterialOnce,
   disposeObjectTree,
   disposeTextureOnce,
@@ -61,6 +63,7 @@ export type AcExternalAssetState = ExternalAssetState;
 /** Local offline GLB asset paths (0 external CDN) */
 export const AC_WALL_UNIT_GLB_URL = './models/appliances/ac_wall_unit.glb';
 export const AC_LIVING_GLB_URL = AC_WALL_UNIT_GLB_URL;
+export const TV_LIVING_GLB_URL = './models/appliances/tv_living_frame.glb';
 export const LAMP_TABLE_GLB_URL = './models/lighting/lamp_table_aero.glb';
 export const LAMP_PENDANT_GLB_URL = './models/lighting/lamp_pendant_aero.glb';
 
@@ -95,6 +98,23 @@ export const AC_BEDROOM_ALIGNMENT_SPEC: GlbAlignmentSpec = {
     maxY: 3.07,
     minZ: 1.325,
     maxZ: 3.775,
+  },
+};
+
+/** Immutable spatial contract & alignment spec for tv_living frame resting on tv_console_living (top y=0.52) */
+export const TV_LIVING_ALIGNMENT_SPEC: GlbAlignmentSpec = {
+  maxSize: [0.46, 1.36, 2.08],
+  anchor: [9.98, 0.52, 7.4],
+  mountMode: 'floor',
+  mountPlaneCoord: 0.52,
+  rotationRad: [0, 0, 0],
+  contractBounds: {
+    minX: 9.52,
+    maxX: 10.38,
+    minY: 0.51,
+    maxY: 1.92,
+    minZ: 6.32,
+    maxZ: 8.48,
   },
 };
 
@@ -248,6 +268,7 @@ export interface DeviceVisualTelemetry {
     hasMap: boolean;
     emissiveIntensity: number;
     materialVersion: number;
+    assetState: ExternalAssetState;
   };
   plug_study: {
     on: boolean;
@@ -581,6 +602,8 @@ export function buildProceduralDevices(
   const deviceAssetHandles = new Map<string, OwnedGlbAssetHandle>();
   const lightRigs: Record<string, LightRig> = {};
   const acRigs: Record<string, AcRig> = {};
+  let tvAssetState: ExternalAssetState = 'procedural';
+  let tvBezelRef: Mesh | null = null;
 
   const notifyDeviceAssetState = (
     deviceId: string,
@@ -620,6 +643,12 @@ export function buildProceduralDevices(
       lightRig.assetState = 'procedural';
       if (!resourcesDisposed) {
         lightRig.bulbMesh.visible = true;
+      }
+    }
+    if (deviceId === 'tv_living') {
+      tvAssetState = 'procedural';
+      if (!resourcesDisposed && tvBezelRef) {
+        tvBezelRef.visible = true;
       }
     }
   };
@@ -1067,6 +1096,7 @@ export function buildProceduralDevices(
     void acquireDeviceGlb(deviceId, AC_WALL_UNIT_GLB_URL, {
       signal: controller.signal,
       alignment,
+      mergeStaticSameMaterialMeshes: true,
     })
       .then((result) => {
         if (result.status !== 'loaded') {
@@ -1217,6 +1247,54 @@ export function buildProceduralDevices(
     });
   };
 
+  const mountTvGlbAsync = (delayMs: number) => {
+    const controller = new AbortController();
+    deviceAbortControllers.set('tv_living', controller);
+    tvAssetState = 'loading';
+
+    scheduleDeferredAssetTask(delayMs, controller.signal, () => {
+      void acquireDeviceGlb('tv_living', TV_LIVING_GLB_URL, {
+        signal: controller.signal,
+        alignment: TV_LIVING_ALIGNMENT_SPEC,
+      })
+        .then((result) => {
+          if (result.status !== 'loaded') {
+            if (
+              !resourcesDisposed &&
+              !controller.signal.aborted &&
+              result.status === 'error'
+            ) {
+              tvAssetState = 'fallback_error';
+              if (tvBezelRef) tvBezelRef.visible = true;
+              notifyDeviceAssetState('tv_living', 'fallback_error');
+            }
+            return;
+          }
+
+          if (resourcesDisposed || controller.signal.aborted) {
+            result.handle.dispose();
+            return;
+          }
+
+          result.handle.root.name = 'device_tv_living_glb';
+          deviceAssetHandles.set('tv_living', result.handle);
+          root.add(result.handle.root);
+          if (tvBezelRef) {
+            tvBezelRef.visible = false;
+          }
+          tvAssetState = 'glb_loaded';
+          notifyDeviceAssetState('tv_living', 'glb_loaded');
+        })
+        .catch(() => {
+          if (!resourcesDisposed && !controller.signal.aborted) {
+            tvAssetState = 'fallback_error';
+            if (tvBezelRef) tvBezelRef.visible = true;
+            notifyDeviceAssetState('tv_living', 'fallback_error');
+          }
+        });
+    });
+  };
+
   if (hasLegacyAcLivingOnlyLoader) {
     mountAcGlbAsync('ac_living', AC_LIVING_ALIGNMENT_SPEC);
   } else if (hasMultiAssetLoader) {
@@ -1224,7 +1302,9 @@ export function buildProceduralDevices(
     mountAcGlbAsync('ac_living', AC_LIVING_ALIGNMENT_SPEC);
     mountAcGlbAsync('ac_bedroom', AC_BEDROOM_ALIGNMENT_SPEC);
 
-    // Tier 2 (Staggered on-demand): 4 Aero smart lamps share 2 GLB blueprints
+    // Tier 2 (Staggered on-demand): Living TV frame + 4 Aero smart lamps
+    const tvDelay = options?.immediateAssetLoads ? 0 : 80;
+    mountTvGlbAsync(tvDelay);
     const lampDelay = options?.immediateAssetLoads ? 0 : 140;
     mountLightGlbAsync('light_bedroom', lampDelay);
     mountLightGlbAsync('light_study', lampDelay);
@@ -1346,6 +1426,7 @@ export function buildProceduralDevices(
   const tvBezel = new Mesh(new BoxGeometry(0.1, 1.24, 2.02), tvBezelMat);
   tvBezel.position.set(9.98, 1.24, 7.4);
   tvBezel.name = 'device_tv_living_bezel';
+  tvBezelRef = tvBezel;
   root.add(tvBezel);
 
   const tvScreenMat = new MeshStandardMaterial({
@@ -1358,19 +1439,67 @@ export function buildProceduralDevices(
     metalness: 0.05,
     side: DoubleSide,
   });
-  const tvScreen = new Mesh(new PlaneGeometry(1.9, 1.12), tvScreenMat);
-  tvScreen.rotation.y = -Math.PI / 2;
-  tvScreen.position.set(9.91, 1.24, 7.4);
+
+  // Merge back-facing (-X at x=9.91) and camera-facing (+X at x=10.05) display planes
+  // into 1 single UV-mapped BufferGeometry mesh to save 1 Draw Call while keeping live channels visible.
+  const backPlane = new PlaneGeometry(1.9, 1.12);
+  backPlane.rotateY(-Math.PI / 2);
+  backPlane.translate(9.91, 1.24, 7.4);
+  const frontPlane = new PlaneGeometry(1.9, 1.12);
+  frontPlane.rotateY(Math.PI / 2);
+  frontPlane.translate(10.05, 1.24, 7.4);
+
+  const bNonIdx = backPlane.toNonIndexed();
+  const fNonIdx = frontPlane.toNonIndexed();
+  disposeGeometryOnce(backPlane);
+  disposeGeometryOnce(frontPlane);
+
+  const bPos = bNonIdx.getAttribute('position');
+  const fPos = fNonIdx.getAttribute('position');
+  const bNorm = bNonIdx.getAttribute('normal');
+  const fNorm = fNonIdx.getAttribute('normal');
+  const bUv = bNonIdx.getAttribute('uv');
+  const fUv = fNonIdx.getAttribute('uv');
+  const totalTvVerts = bPos.count + fPos.count;
+
+  const tvPosArr = new Float32Array(totalTvVerts * 3);
+  const tvNormArr = new Float32Array(totalTvVerts * 3);
+  const tvUvArr = new Float32Array(totalTvVerts * 2);
+
+  for (let i = 0; i < bPos.count; i += 1) {
+    tvPosArr[i * 3] = bPos.getX(i);
+    tvPosArr[i * 3 + 1] = bPos.getY(i);
+    tvPosArr[i * 3 + 2] = bPos.getZ(i);
+    tvNormArr[i * 3] = bNorm.getX(i);
+    tvNormArr[i * 3 + 1] = bNorm.getY(i);
+    tvNormArr[i * 3 + 2] = bNorm.getZ(i);
+    tvUvArr[i * 2] = bUv.getX(i);
+    tvUvArr[i * 2 + 1] = bUv.getY(i);
+  }
+  for (let i = 0; i < fPos.count; i += 1) {
+    const vIdx = bPos.count + i;
+    tvPosArr[vIdx * 3] = fPos.getX(i);
+    tvPosArr[vIdx * 3 + 1] = fPos.getY(i);
+    tvPosArr[vIdx * 3 + 2] = fPos.getZ(i);
+    tvNormArr[vIdx * 3] = fNorm.getX(i);
+    tvNormArr[vIdx * 3 + 1] = fNorm.getY(i);
+    tvNormArr[vIdx * 3 + 2] = fNorm.getZ(i);
+    tvUvArr[vIdx * 2] = fUv.getX(i);
+    tvUvArr[vIdx * 2 + 1] = fUv.getY(i);
+  }
+  disposeGeometryOnce(bNonIdx);
+  disposeGeometryOnce(fNonIdx);
+
+  const mergedTvScreenGeo = new BufferGeometry();
+  mergedTvScreenGeo.setAttribute('position', new BufferAttribute(tvPosArr, 3));
+  mergedTvScreenGeo.setAttribute('normal', new BufferAttribute(tvNormArr, 3));
+  mergedTvScreenGeo.setAttribute('uv', new BufferAttribute(tvUvArr, 2));
+  mergedTvScreenGeo.computeBoundingBox();
+  mergedTvScreenGeo.computeBoundingSphere();
+
+  const tvScreen = new Mesh(mergedTvScreenGeo, tvScreenMat);
   tvScreen.name = 'device_tv_living_screen';
   root.add(tvScreen);
-
-  // Also place a thin matching display face on the camera-facing side of the glass TV frame
-  // so viewers immediately observe live 3-channel changes from the default oblique camera angle!
-  const tvScreenFront = new Mesh(new PlaneGeometry(1.9, 1.12), tvScreenMat);
-  tvScreenFront.rotation.y = Math.PI / 2;
-  tvScreenFront.position.set(10.05, 1.24, 7.4);
-  tvScreenFront.name = 'device_tv_living_screen_front';
-  root.add(tvScreenFront);
 
   registerDeviceHitbox('tv_living', 'living', 1.15, 1.65, 2.35, 9.96, 1.22, 7.4);
 
@@ -1740,6 +1869,7 @@ export function buildProceduralDevices(
         hasMap: tvScreenMat.map !== null,
         emissiveIntensity: Number(tvScreenMat.emissiveIntensity.toFixed(3)),
         materialVersion: tvScreenMat.version,
+        assetState: tvAssetState,
       },
       plug_study: {
         on: plugOn,

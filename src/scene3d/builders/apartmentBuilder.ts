@@ -95,6 +95,8 @@ export const APARTMENT_FURNITURE_OBSTACLES: readonly SpatialObstacle2D[] = [
   // Study
   { id: 'furniture_study_desk', category: 'furniture', minX: 7.525, maxX: 10.575, minZ: 0.89, maxZ: 2.21 },
   { id: 'furniture_study_chair', category: 'furniture', minX: 8.72, maxX: 9.48, minZ: 2.57, maxZ: 3.33 },
+  // Entryway shoe cabinet (clear of bedroom/entryway wall z=5.08 & doorway z=6.1..8.4)
+  { id: 'furniture_entryway_shoe_cabinet', category: 'furniture', minX: 0.55, maxX: 2.35, minZ: 5.09, maxZ: 5.62 },
   // Living room
   { id: 'furniture_sofa_main', category: 'furniture', minX: 4.975, maxX: 8.125, minZ: 5.46, maxZ: 6.38 },
   { id: 'furniture_sofa_chaise', category: 'furniture', minX: 4.975, maxX: 5.925, minZ: 6.35, maxZ: 7.75 },
@@ -124,7 +126,13 @@ export type FurnitureAssetId =
   | 'bed_bedroom'
   | 'nightstand_bedroom'
   | 'desk_study'
-  | 'chair_study';
+  | 'chair_study'
+  | 'tv_console_living'
+  | 'shoe_cabinet_entryway'
+  | 'welcome_mat_entryway'
+  | 'planter_living'
+  | 'balcony_greenery'
+  | 'wallbox_ev';
 
 export type FurnitureExternalAssetState =
   | 'procedural'
@@ -264,6 +272,126 @@ export const APARTMENT_FURNITURE_GLB_SPECS: Record<
         maxY: 1.32,
         minZ: 2.56,
         maxZ: 3.34,
+      },
+    },
+  },
+  tv_console_living: {
+    id: 'tv_console_living',
+    url: './models/furniture/tv_console_living.glb',
+    tierDelayMs: 60,
+    alignment: {
+      maxSize: [0.85, 0.47, 2.13],
+      anchor: [9.95, 0.05, 7.4],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 9.51,
+        maxX: 10.39,
+        minY: 0.04,
+        maxY: 0.56,
+        minZ: 6.31,
+        maxZ: 8.49,
+      },
+    },
+  },
+  shoe_cabinet_entryway: {
+    id: 'shoe_cabinet_entryway',
+    url: './models/furniture/shoe_cabinet_entryway.glb',
+    tierDelayMs: 120,
+    alignment: {
+      maxSize: [1.8, 0.96, 0.52],
+      anchor: [1.45, 0.05, 5.35],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 0.52,
+        maxX: 2.38,
+        minY: 0.04,
+        maxY: 1.08,
+        minZ: 5.08,
+        maxZ: 5.66,
+      },
+    },
+  },
+  welcome_mat_entryway: {
+    id: 'welcome_mat_entryway',
+    url: './models/furniture/welcome_mat_entryway.glb',
+    tierDelayMs: 120,
+    alignment: {
+      maxSize: [1.36, 0.045, 1.46],
+      anchor: [1.4, 0.05, 7.25],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 0.7,
+        maxX: 2.1,
+        minY: 0.04,
+        maxY: 0.11,
+        minZ: 6.5,
+        maxZ: 8.0,
+      },
+    },
+  },
+  planter_living: {
+    id: 'planter_living',
+    url: './models/decor/planter_living_aero.glb',
+    tierDelayMs: 160,
+    alignment: {
+      maxSize: [0.7, 1.24, 0.7],
+      anchor: [4.55, 0.05, 8.45],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 4.19,
+        maxX: 4.91,
+        minY: 0.04,
+        maxY: 1.32,
+        minZ: 8.09,
+        maxZ: 8.81,
+      },
+    },
+  },
+  balcony_greenery: {
+    id: 'balcony_greenery',
+    url: './models/decor/balcony_greenery_aero.glb',
+    tierDelayMs: 160,
+    alignment: {
+      maxSize: [1.78, 1.18, 2.5],
+      anchor: [1.04, 0.15, 11.46],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.15,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 0.1,
+        maxX: 2.0,
+        minY: 0.14,
+        maxY: 1.38,
+        minZ: 10.11,
+        maxZ: 12.85,
+      },
+    },
+  },
+  wallbox_ev: {
+    id: 'wallbox_ev',
+    url: './models/appliances/wallbox_ev_charger.glb',
+    tierDelayMs: 140,
+    alignment: {
+      maxSize: [0.54, 1.35, 0.24],
+      anchor: [11.35, 0.05, 9.45],
+      mountMode: 'floor',
+      mountPlaneCoord: 0.05,
+      rotationRad: [0, 0, 0],
+      contractBounds: {
+        minX: 11.07,
+        maxX: 11.63,
+        minY: 0.04,
+        maxY: 1.44,
+        minZ: 9.32,
+        maxZ: 9.58,
       },
     },
   },
@@ -503,6 +631,12 @@ export function buildProceduralApartment(
     nightstand_bedroom: 'procedural',
     desk_study: 'procedural',
     chair_study: 'procedural',
+    tv_console_living: 'procedural',
+    shoe_cabinet_entryway: 'procedural',
+    welcome_mat_entryway: 'procedural',
+    planter_living: 'procedural',
+    balcony_greenery: 'procedural',
+    wallbox_ev: 'procedural',
   };
 
   let resourcesDisposed = false;
@@ -636,13 +770,7 @@ export function buildProceduralApartment(
     boxPart(0.18, 0.26, 4.1, 12.0, 3.07, 7.05, 0xf8fcff),
     boxPart(0.18, 3.2, 0.22, 12.0, 1.6, 9.05, 0xf8fcff),
 
-    // Home Wallbox EV Charger Pedestal on garage back wall (x=11.35, z=9.45)
-    boxPart(0.54, 1.35, 0.24, 11.35, 0.68, 9.45, 0xffffff),
-    boxPart(0.42, 0.48, 0.26, 11.35, 0.9, 9.45, 0x22c55e),
-
-    // Entryway welcome mat
-    boxPart(1.35, 0.04, 1.45, 1.4, 0.06, 7.25, 0x86efac),
-    // Living room soft area rug
+    // Living room soft area rug (wallbox_ev & welcome_mat_entryway upgraded to GLB slots with placeholders)
     boxPart(4.3, 0.03, 2.6, 7.35, 0.055, 7.2, 0xe7f6ff),
   ];
 
@@ -710,21 +838,8 @@ export function buildProceduralApartment(
   });
 
   const staticFurnitureParts: ColoredGeometryPart[] = [
-    // TV Media Console (procedural architectural piece preserved)
-    boxPart(0.86, 0.44, 2.15, 9.95, 0.25, 7.4, 0xffffff),
-    boxPart(0.88, 0.08, 2.18, 9.95, 0.48, 7.4, 0xdbeafe),
-
-    // --- POTTED GREENERY & ECO MEADOW TERRACE (Front-Left Frutiger Aero Accent) ---
-    cylinderPart(0.26, 0.2, 0.38, 10, 4.55, 0.22, 8.45, 0xffffff),
-    spherePart(0.36, 10, 8, 4.55, 0.62, 8.45, 0x4ade80),
-    spherePart(0.24, 10, 8, 4.72, 0.85, 8.32, 0x22c55e),
-
     // Eco terrace lawn pad (x=0.1..4.75, z=10.1..12.85)
     boxPart(4.65, 0.14, 2.75, 2.42, 0.08, 11.48, 0x86efac),
-    // Terrace rounded Aero shrubs
-    spherePart(0.46, 10, 8, 0.95, 0.46, 10.65, 0x4ade80),
-    spherePart(0.34, 10, 8, 1.48, 0.42, 10.88, 0x22c55e),
-    spherePart(0.32, 10, 8, 0.72, 0.36, 11.9, 0x34d399),
   ];
 
   const furnitureGeo = mergeColoredGeometries(staticFurnitureParts);
@@ -813,6 +928,38 @@ export function buildProceduralApartment(
     ],
     [boxPart(1.75, 0.06, 0.92, 7.7, 0.52, 7.55, 0xbae6fd)],
   );
+
+  // Per-slot procedural placeholders for the 6 M6-A2 GLB assets
+  registerFurniturePlaceholder('tv_console_living', [
+    boxPart(0.86, 0.44, 2.15, 9.95, 0.25, 7.4, 0xffffff),
+    boxPart(0.88, 0.08, 2.18, 9.95, 0.48, 7.4, 0xdbeafe),
+  ]);
+
+  registerFurniturePlaceholder('shoe_cabinet_entryway', [
+    boxPart(1.78, 0.92, 0.5, 1.45, 0.51, 5.35, 0xf8fcff),
+    boxPart(1.78, 0.05, 0.52, 1.45, 0.95, 5.35, 0xdcf2ff),
+  ]);
+
+  registerFurniturePlaceholder('welcome_mat_entryway', [
+    boxPart(1.35, 0.04, 1.45, 1.4, 0.06, 7.25, 0x86efac),
+  ]);
+
+  registerFurniturePlaceholder('planter_living', [
+    cylinderPart(0.26, 0.2, 0.38, 10, 4.55, 0.22, 8.45, 0xffffff),
+    spherePart(0.36, 10, 8, 4.55, 0.62, 8.45, 0x4ade80),
+    spherePart(0.24, 10, 8, 4.72, 0.85, 8.32, 0x22c55e),
+  ]);
+
+  registerFurniturePlaceholder('balcony_greenery', [
+    spherePart(0.46, 10, 8, 0.95, 0.46, 10.65, 0x4ade80),
+    spherePart(0.34, 10, 8, 1.48, 0.42, 10.88, 0x22c55e),
+    spherePart(0.32, 10, 8, 0.72, 0.36, 11.9, 0x34d399),
+  ]);
+
+  registerFurniturePlaceholder('wallbox_ev', [
+    boxPart(0.54, 1.35, 0.24, 11.35, 0.68, 9.45, 0xffffff),
+    boxPart(0.42, 0.48, 0.26, 11.35, 0.9, 9.45, 0x22c55e),
+  ]);
 
   // Staggered asynchronous GLB furniture upgrades (Tier 1 living hero -> Tier 2 bedroom & study)
   const isBrowserRuntime =

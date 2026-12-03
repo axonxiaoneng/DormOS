@@ -1,5 +1,6 @@
 import {
   Box3,
+  BufferAttribute,
   BufferGeometry,
   Group,
   InstancedMesh,
@@ -518,6 +519,187 @@ export interface LoadGlbOptions {
   parseGlbAsync?: (buffer: ArrayBuffer) => Promise<{ scene: Group }>;
   /** Optional alignment spec applied immediately after parse; fails safely if outside contractBounds */
   alignment?: GlbAlignmentSpec;
+  /** Merge static sub-meshes sharing the exact same Material instance to reduce draw calls (M6-A2) */
+  mergeStaticSameMaterialMeshes?: boolean;
+}
+
+/**
+ * Merges static `Mesh` nodes sharing the exact same `Material` reference inside a parsed
+ * GLB blueprint into single world-baked `BufferGeometry` meshes, reducing Draw Calls
+ * while preserving `ac_chassis_shell` naming and zero runtime `BufferGeometryUtils` bloat.
+ */
+export function optimizeStaticBlueprintMeshes(scene: Group): Group {
+  scene.updateMatrixWorld(true);
+
+  const byMaterial = new Map<Material, Mesh[]>();
+  scene.traverse((obj) => {
+    const anyObj = obj as {
+      isMesh?: boolean;
+      isSkinnedMesh?: boolean;
+      isInstancedMesh?: boolean;
+    };
+    if (!anyObj.isMesh || anyObj.isSkinnedMesh || anyObj.isInstancedMesh) {
+      return;
+    }
+    const mesh = obj as Mesh;
+    if (Array.isArray(mesh.material) || !(mesh.material instanceof Material)) {
+      return;
+    }
+    if (!mesh.geometry || !mesh.geometry.getAttribute('position')) {
+      return;
+    }
+    if (mesh.matrixWorld.determinant() <= 0) {
+      return;
+    }
+    const list = byMaterial.get(mesh.material);
+    if (list) {
+      list.push(mesh);
+    } else {
+      byMaterial.set(mesh.material, [mesh]);
+    }
+  });
+
+  const candidateOldGeos = new Set<BufferGeometry>();
+
+  for (const [material, meshes] of byMaterial.entries()) {
+    if (meshes.length < 2) {
+      continue;
+    }
+
+    const bakedGeos: BufferGeometry[] = [];
+    let totalVertices = 0;
+
+    for (const mesh of meshes) {
+      candidateOldGeos.add(mesh.geometry);
+      const cloned = mesh.geometry.index
+        ? mesh.geometry.toNonIndexed()
+        : mesh.geometry.clone();
+      cloned.applyMatrix4(mesh.matrixWorld);
+      if (!cloned.getAttribute('normal')) {
+        cloned.computeVertexNormals();
+      }
+      totalVertices += cloned.getAttribute('position').count;
+      bakedGeos.push(cloned);
+    }
+
+    if (totalVertices === 0) {
+      for (const g of bakedGeos) disposeGeometryOnce(g);
+      continue;
+    }
+
+    const firstUv = bakedGeos[0].getAttribute('uv');
+    const allHaveUv =
+      Boolean(firstUv) &&
+      bakedGeos.every((g) => {
+        const uv = g.getAttribute('uv');
+        return Boolean(uv && uv.itemSize === firstUv!.itemSize);
+      });
+
+    const firstColor = bakedGeos[0].getAttribute('color');
+    const allHaveColor =
+      Boolean(firstColor) &&
+      bakedGeos.every((g) => {
+        const col = g.getAttribute('color');
+        return Boolean(col && col.itemSize === firstColor!.itemSize);
+      });
+
+    const positions = new Float32Array(totalVertices * 3);
+    const normals = new Float32Array(totalVertices * 3);
+    const uvs = allHaveUv
+      ? new Float32Array(totalVertices * firstUv!.itemSize)
+      : null;
+    const colors = allHaveColor
+      ? new Float32Array(totalVertices * firstColor!.itemSize)
+      : null;
+
+    let offset = 0;
+    for (const g of bakedGeos) {
+      const posAttr = g.getAttribute('position');
+      const normAttr = g.getAttribute('normal');
+      const count = posAttr.count;
+
+      for (let i = 0; i < count; i += 1) {
+        const dst3 = (offset + i) * 3;
+        positions[dst3] = posAttr.getX(i);
+        positions[dst3 + 1] = posAttr.getY(i);
+        positions[dst3 + 2] = posAttr.getZ(i);
+        normals[dst3] = normAttr.getX(i);
+        normals[dst3 + 1] = normAttr.getY(i);
+        normals[dst3 + 2] = normAttr.getZ(i);
+      }
+
+      if (uvs && firstUv) {
+        const uvAttr = g.getAttribute('uv');
+        const stride = firstUv.itemSize;
+        for (let i = 0; i < count; i += 1) {
+          const dst = (offset + i) * stride;
+          uvs[dst] = uvAttr.getX(i);
+          if (stride >= 2) uvs[dst + 1] = uvAttr.getY(i);
+          if (stride >= 3) uvs[dst + 2] = uvAttr.getZ(i);
+        }
+      }
+
+      if (colors && firstColor) {
+        const colAttr = g.getAttribute('color');
+        const stride = firstColor.itemSize;
+        for (let i = 0; i < count; i += 1) {
+          const dst = (offset + i) * stride;
+          colors[dst] = colAttr.getX(i);
+          if (stride >= 2) colors[dst + 1] = colAttr.getY(i);
+          if (stride >= 3) colors[dst + 2] = colAttr.getZ(i);
+          if (stride >= 4) colors[dst + 3] = colAttr.getW(i);
+        }
+      }
+
+      offset += count;
+      disposeGeometryOnce(g);
+    }
+
+    const mergedGeo = new BufferGeometry();
+    mergedGeo.setAttribute('position', new BufferAttribute(positions, 3));
+    mergedGeo.setAttribute('normal', new BufferAttribute(normals, 3));
+    if (uvs && firstUv) {
+      mergedGeo.setAttribute('uv', new BufferAttribute(uvs, firstUv.itemSize));
+    }
+    if (colors && firstColor) {
+      mergedGeo.setAttribute(
+        'color',
+        new BufferAttribute(colors, firstColor.itemSize),
+      );
+    }
+    mergedGeo.computeBoundingBox();
+    mergedGeo.computeBoundingSphere();
+
+    const mergedMesh = new Mesh(mergedGeo, material);
+    const hasAcChassis = meshes.some((m) => m.name === 'ac_chassis_shell');
+    mergedMesh.name = hasAcChassis
+      ? 'ac_chassis_shell'
+      : meshes[0].name || 'merged_static_mesh';
+    mergedMesh.castShadow = meshes.some((m) => m.castShadow);
+    mergedMesh.receiveShadow = meshes.some((m) => m.receiveShadow);
+
+    for (const m of meshes) {
+      m.parent?.remove(m);
+    }
+    scene.add(mergedMesh);
+  }
+
+  if (candidateOldGeos.size > 0) {
+    const stillReferenced = new Set<BufferGeometry>();
+    scene.traverse((obj) => {
+      const geo = (obj as { geometry?: BufferGeometry }).geometry;
+      if (geo instanceof BufferGeometry) {
+        stillReferenced.add(geo);
+      }
+    });
+    for (const oldGeo of candidateOldGeos) {
+      if (!stillReferenced.has(oldGeo)) {
+        disposeGeometryOnce(oldGeo);
+      }
+    }
+  }
+
+  return scene;
 }
 
 export type LoadGlbResult =
@@ -899,6 +1081,9 @@ export function createGlbAssetRegistry(defaultOptions?: {
         if (internalController.signal.aborted) {
           disposeObjectTree(raw.scene);
           return { status: 'aborted' as const };
+        }
+        if (options?.mergeStaticSameMaterialMeshes) {
+          optimizeStaticBlueprintMeshes(raw.scene);
         }
         const entry: BlueprintCacheEntry = {
           url,
