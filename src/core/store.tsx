@@ -139,6 +139,44 @@ export function resolveNextStorageStatus(
   return saveStatus;
 }
 
+/**
+ * Tracks whether the user intentionally entered manual mode and/or switched
+ * human, vehicle, or scene state while in manual mode so the 5s idle auto-follow
+ * controller preserves user intent instead of reverting to autonomous mode.
+ * Returning to 'autonomous' (or resetting state) re-enables idle auto-follow.
+ */
+export function resolveManualHoldForAction(
+  prevHold: boolean,
+  prevState: DormOSState,
+  action: DormOSAction,
+  nextState: DormOSState,
+): boolean {
+  switch (action.type) {
+    case 'SET_HUMAN_MODE':
+      return action.mode === 'manual';
+    case 'RESET_STATE':
+      return false;
+    case 'MANUAL_MOVE_HUMAN':
+    case 'MANUAL_SET_ACTIVITY':
+    case 'MANUAL_LEAVE_HOME':
+    case 'MANUAL_RETURN_HOME':
+    case 'CAR_BOARD':
+    case 'CAR_EXIT':
+    case 'CAR_START_TRIP':
+    case 'CAR_APPROACH_HOME':
+    case 'CAR_COMPLETE_RETURN':
+      return true;
+    case 'ACTIVATE_SCENE':
+      return prevState.human.controlMode === 'manual' ? true : prevHold;
+    case 'AUTO_DISPATCH_EVENT':
+      return action.source === 'user' && nextState.human.controlMode === 'manual'
+        ? true
+        : prevHold;
+    default:
+      return prevHold;
+  }
+}
+
 export type DormOSAction =
   | { type: 'UPDATE_DEVICE'; deviceId: string; patch: DeviceUpdatePatch }
   | { type: 'ACTIVATE_SCENE'; sceneId: Exclude<HomeSceneId, 'none'> }
@@ -1919,6 +1957,7 @@ export interface DormOSCoreContextValue {
   selectedDeviceId: string | null;
   deviceFlash: DeviceFlashSignal | null;
   tripDemoRunning: boolean;
+  manualHoldActive: boolean;
   storageStatus: StorageStatus;
   recentEvents: readonly DormEvent[];
   stateResetVersion: number;
@@ -2015,6 +2054,8 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
   );
   const [recentEvents, setRecentEvents] = useState<readonly DormEvent[]>([]);
   const [tripDemoRunning, setTripDemoRunning] = useState<boolean>(false);
+  const [manualHoldActive, setManualHoldActive] = useState<boolean>(false);
+  const manualHoldRef = useRef<boolean>(false);
 
   // Sole imperative source of latest accepted state (NEVER overwritten in render body — React 18 concurrent-safe)
   const stateRef = useRef<DormOSState>(initialHydrated);
@@ -2035,7 +2076,26 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
   }
 
   const dispatchAction = useCallback((action: DormOSAction): boolean => {
-    return dispatcherRef.current!.dispatchAction(action);
+    const prevState = stateRef.current;
+    const accepted = dispatcherRef.current!.dispatchAction(action);
+    if (
+      accepted ||
+      action.type === 'SET_HUMAN_MODE' ||
+      action.type === 'ACTIVATE_SCENE' ||
+      action.type === 'RESET_STATE'
+    ) {
+      const nextHold = resolveManualHoldForAction(
+        manualHoldRef.current,
+        prevState,
+        action,
+        stateRef.current,
+      );
+      if (nextHold !== manualHoldRef.current) {
+        manualHoldRef.current = nextHold;
+        setManualHoldActive(nextHold);
+      }
+    }
+    return accepted;
   }, []);
 
   // AUD-008: Internal trip step executors (strictly separated from public manual callbacks so
@@ -2593,6 +2653,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       selectedDeviceId,
       deviceFlash,
       tripDemoRunning,
+      manualHoldActive,
       storageStatus,
       recentEvents,
       stateResetVersion,
@@ -2604,6 +2665,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       selectedDeviceId,
       deviceFlash,
       tripDemoRunning,
+      manualHoldActive,
       storageStatus,
       recentEvents,
       stateResetVersion,

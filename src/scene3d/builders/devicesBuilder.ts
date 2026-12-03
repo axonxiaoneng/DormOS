@@ -4,22 +4,28 @@ import {
   BufferAttribute,
   BufferGeometry,
   CanvasTexture,
+  ClampToEdgeWrapping,
   CylinderGeometry,
+  DataTexture,
   DoubleSide,
   Group,
   InstancedMesh,
   Light,
+  LinearFilter,
   Material,
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  NoColorSpace,
   Object3D,
   PlaneGeometry,
   PointLight,
+  RGBAFormat,
   RingGeometry,
   SRGBColorSpace,
   SphereGeometry,
   Texture,
+  UnsignedByteType,
   Vector3,
 } from 'three';
 import type {
@@ -385,23 +391,37 @@ function acModeColorHex(
   return 0x0ea5e9;
 }
 
-function createRadialGlowTexture(): CanvasTexture | null {
-  if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+export function createRadialGlowTexture(): DataTexture {
+  const size = 128;
+  const data = new Uint8Array(size * size * 4);
+  const half = (size - 1) / 2;
+  const maxRadius = 61;
 
-  const grad = ctx.createRadialGradient(64, 64, 4, 64, 64, 62);
-  grad.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
-  grad.addColorStop(0.45, 'rgba(255, 255, 255, 0.36)');
-  grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const idx = (y * size + x) * 4;
+      const dist = Math.hypot(x - half, y - half);
+      // Border pixels stay strictly transparent (alpha=0) to avoid ClampToEdge bleed on Safari Metal
+      const isBorder = x === 0 || y === 0 || x === size - 1 || y === size - 1;
+      const falloff = isBorder
+        ? 0
+        : Math.pow(Math.max(0, 1 - dist / maxRadius), 2.1);
+      data[idx] = 255;
+      data[idx + 1] = 255;
+      data[idx + 2] = 255;
+      data[idx + 3] = Math.round(255 * 0.92 * falloff);
+    }
+  }
 
-  const tex = new CanvasTexture(canvas);
-  tex.colorSpace = SRGBColorSpace;
+  const tex = new DataTexture(data, size, size, RGBAFormat, UnsignedByteType);
+  tex.colorSpace = NoColorSpace;
+  tex.generateMipmaps = false;
+  tex.minFilter = LinearFilter;
+  tex.magFilter = LinearFilter;
+  tex.wrapS = ClampToEdgeWrapping;
+  tex.wrapT = ClampToEdgeWrapping;
+  tex.premultiplyAlpha = false;
+  tex.needsUpdate = true;
   return tex;
 }
 
@@ -591,7 +611,7 @@ export function buildProceduralDevices(
   const deviceMetas: Record<string, DevicePickMeta> = {};
 
   let sharedHitboxMat: MeshBasicMaterial | null = null;
-  let glowTexture: CanvasTexture | null = null;
+  let glowTexture: DataTexture | null = null;
   const tvTextures: Record<'sky' | 'ocean' | 'city', CanvasTexture | null> = {
     sky: null,
     ocean: null,

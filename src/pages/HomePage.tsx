@@ -51,7 +51,7 @@ const AUTO_FALLBACK_MESSAGES: Record<
 };
 
 export function HomePage({ isHomeActive = true }: HomePageProps) {
-  const { state, selectedDeviceId } = useDormOSCore();
+  const { state, selectedDeviceId, manualHoldActive } = useDormOSCore();
   const { setHumanMode } = useDormOSActions();
   const {
     runtimeRenderMode,
@@ -109,6 +109,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
   const latestAutoFollowRef = useRef({
     humanControlMode: state.human.controlMode,
     humanIsPaused: state.human.isPaused,
+    manualHoldActive,
     cameraMode: camera.cameraState.mode,
     forcedOverview: camera.forcedOverview.force,
     setHumanMode,
@@ -120,6 +121,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
     latestAutoFollowRef.current = {
       humanControlMode: state.human.controlMode,
       humanIsPaused: state.human.isPaused,
+      manualHoldActive,
       cameraMode: camera.cameraState.mode,
       forcedOverview: camera.forcedOverview.force,
       setHumanMode,
@@ -129,6 +131,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
   }, [
     state.human.controlMode,
     state.human.isPaused,
+    manualHoldActive,
     camera.cameraState.mode,
     camera.forcedOverview.force,
     setHumanMode,
@@ -149,9 +152,13 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
     };
   }, []);
 
-  // Feature 2: Auto-enter autonomous mode & smooth default FollowHuman after 5s without genuine user input
+  // Feature 2 + Day 6 Issue 5: Auto-enter autonomous mode & smooth default FollowHuman
+  // after 5s without genuine user input, EXCEPT when user explicitly entered manual hold
   const idleAutoFollowEnabled =
-    isHomeActive && runtimeRenderMode === 'webgl_active' && isDocVisible;
+    isHomeActive &&
+    runtimeRenderMode === 'webgl_active' &&
+    isDocVisible &&
+    !manualHoldActive;
 
   useEffect(() => {
     const workspaceEl = workspaceRef.current;
@@ -178,6 +185,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
           cameraMode: cur.cameraMode,
           forcedOverview: cur.forcedOverview,
           isCameraAngleOffset,
+          manualHoldActive: cur.manualHoldActive,
         };
       },
       onTrigger: (snapshot) => {

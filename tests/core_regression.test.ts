@@ -10,6 +10,8 @@ import {
   BASE_CAMERA_DISTANCE,
   cameraStateTo3DPose,
   clampMicroRotationForDevice,
+  computeAspectFitDistanceMultiplier,
+  DEFAULT_CAMERA_FOV_DEG,
   DEFAULT_CAMERA_PITCH_DEG,
   DEFAULT_CAMERA_YAW_DEG,
   MICRO_ROTATION_PITCH_MAX_DEG,
@@ -18,6 +20,7 @@ import {
   MICRO_ROTATION_YAW_MIN_DEG,
   normalizeAngleOffsetDeg,
   pose3DToCameraViewBox,
+  REFERENCE_FIT_ASPECT,
   svgPointToIsoGrid,
 } from '../src/core/camera3DAdapter';
 import {
@@ -136,6 +139,7 @@ import {
   AC_LIVING_GLB_URL,
   AC_WALL_UNIT_GLB_URL,
   buildProceduralDevices,
+  createRadialGlowTexture,
   LAMP_PENDANT_GLB_URL,
   LAMP_TABLE_GLB_URL,
   TV_LIVING_ALIGNMENT_SPEC,
@@ -157,16 +161,25 @@ import {
   DORM_EV_GLB_URL,
   HUMAN_COLLISION_RADIUS,
   isSegmentClearOfObstacles,
+  LIVING_SOFA_SEAT_CENTER,
+  LIVING_TV_LOOK_TARGET,
   PARKED_CAR_OBSTACLE_2D,
   planHumanWaypoints,
   planValidatedWaypointsFromPosition,
   resolveBedLyingPose,
   resolveHumanPoseTarget,
   resolveNextCarAnimationState,
+  resolveSofaSittingPose,
   ROOM_STAND_ANCHORS,
   type CarAnimationPhase,
   type EvExternalAssetState,
 } from '../src/scene3d/builders/entitiesBuilder';
+import {
+  createSceneCollisionWorld,
+  FURNITURE_INTERACTION_ZONES,
+  isSegmentClearOfColliders,
+  resolveStepAgainstColliders,
+} from '../src/scene3d/collision/furnitureCollisionSystem';
 import {
   boxPart,
   mergeColoredGeometries,
@@ -215,6 +228,7 @@ import {
   deriveDeterministicContext,
   dormOSReducer,
   reduceDormOSActionWithEvents,
+  resolveManualHoldForAction,
   resolveNextStorageStatus,
   seedSimulationStateForEvent,
   selectStableCoreState,
@@ -4628,8 +4642,8 @@ runTest('M63-01', 'M6.3: 25-pair doorway waypoint planner clears real thick wall
     { location: 'living', inCar: false, activity: 'idle' },
     { location: 'home', tripStatus: 'parked' },
   );
-  assert.equal(resolveHumanPoseTarget({ location: 'living', activity: 'idle', inCar: false }, visHome).poseKind, 'standing');
-  assert.equal(resolveHumanPoseTarget({ location: 'living', activity: 'walking', inCar: false }, visHome).poseKind, 'standing');
+  assert.equal(resolveHumanPoseTarget({ location: 'living', activity: 'idle', inCar: false }, visHome).poseKind, 'sitting_sofa');
+  assert.equal(resolveHumanPoseTarget({ location: 'living', activity: 'walking', inCar: false }, visHome).poseKind, 'sitting_sofa');
   assert.equal(resolveHumanPoseTarget({ location: 'study', activity: 'studying', inCar: false }, visHome).poseKind, 'sitting_study');
   assert.equal(resolveHumanPoseTarget({ location: 'bedroom', activity: 'resting', inCar: false }, visHome).poseKind, 'lying_bed');
   assert.equal(resolveHumanPoseTarget({ location: 'entryway', activity: 'leaving', inCar: false }, visHome).poseKind, 'standing');
@@ -5505,7 +5519,10 @@ runTest('ADV-T01', 'Batch 1 (ADV-01): Idempotent syncEntities, hover/device isol
     const strictWallsAndFurniture: SpatialObstacle2D[] = [
       ...APARTMENT_WALL_OBSTACLES,
       ...APARTMENT_FURNITURE_OBSTACLES.filter(
-        (o) => o.id !== 'furniture_study_chair' && o.id !== 'furniture_bed',
+        (o) =>
+          o.id !== 'furniture_study_chair' &&
+          o.id !== 'furniture_bed' &&
+          o.id !== 'furniture_sofa_chaise',
       ),
       PARKED_CAR_OBSTACLE_2D,
     ];
@@ -8095,7 +8112,7 @@ runTest('D5-01', 'Bug 3 regression: Lying bed pose places head toward headboard/
 
     // 3. Waking up restores upright standing pose & ground elevation cleanly
     entRig.syncEntities(
-      { ...s.human, location: 'living', activity: 'idle', inCar: false },
+      { ...s.human, location: 'bedroom', activity: 'idle', inCar: false },
       s.car,
       { immediate: true },
     );
@@ -10033,6 +10050,395 @@ async function runM6A1aAsyncTests(): Promise<void> {
     },
   );
 }
+
+// =========================================================================
+// 9D. Day 6 Real-Device Fixes & Behavior Enhancement Tests (D6-01 ~ D6-06)
+// =========================================================================
+
+runTest('D6-01', 'Issue 1 regression: Minimal mobile portrait viewports scale camera distance to keep full 3D apartment unclipped while preserving PC/PAD framing', () => {
+  assert.equal(computeAspectFitDistanceMultiplier(undefined), 1);
+  assert.equal(computeAspectFitDistanceMultiplier(1440 / 900), 1);
+  assert.equal(computeAspectFitDistanceMultiplier(1024 / 768), 1);
+
+  const halfFovRad = ((DEFAULT_CAMERA_FOV_DEG / 2) * Math.PI) / 180;
+  const tanHalfFov = Math.tan(halfFovRad);
+
+  for (const [vw, vh] of [
+    [320, 568],
+    [360, 640],
+    [390, 844],
+  ]) {
+    const aspect = vw / vh;
+    const mult = computeAspectFitDistanceMultiplier(aspect);
+    assert.ok(mult > 1.8 && mult <= 2.85, `Expected positive fit multiplier for ${vw}x${vh}, got ${mult}`);
+    assert.ok(aspect < REFERENCE_FIT_ASPECT);
+
+    const overview = buildOverviewState(detectDeviceCameraProfile(), 'user', 1);
+    const pose = cameraStateTo3DPose(
+      { ...overview, deviceProfile: 'mobile' },
+      { minZoom: 1, maxZoom: 2.4, viewportAspect: aspect },
+    );
+    const visibleHorizontalSpan = 2 * pose.distance * tanHalfFov * aspect;
+    assert.ok(
+      visibleHorizontalSpan >= 19.5,
+      `Minimal mobile ${vw}x${vh} horizontal span ${visibleHorizontalSpan.toFixed(2)} must fit entire diagonal apartment`,
+    );
+
+    // Inverse mapping stays exact under aspect fitting
+    const roundtrip = pose3DToCameraViewBox(pose, {
+      minZoom: 1,
+      maxZoom: 2.4,
+      viewportAspect: aspect,
+    });
+    assert.ok(Math.abs(roundtrip.zoom - 1) < 1e-4);
+  }
+});
+
+runTest('D6-02', 'Issue 2 regression: Bottom Sheet drag keeps mobile hero canvas height invariant with 0 drag resizes and synchronous resize frame recovery', () => {
+  const globalCss = readFileSync(
+    resolve(process.cwd(), 'src', 'styles', 'global.css'),
+    'utf8',
+  );
+  const mobileHeroIdx = globalCss.indexOf('.home-hero-canvas {');
+  assert.ok(mobileHeroIdx >= 0);
+  const mobileBrandIdx = globalCss.indexOf('.home-brand-bar {', mobileHeroIdx);
+  assert.ok(mobileBrandIdx > mobileHeroIdx);
+  const mobileSlice = globalCss.slice(mobileHeroIdx, mobileBrandIdx);
+
+  assert.ok(
+    !mobileSlice.includes('--sheet-drag-h') &&
+      !mobileSlice.includes('transition: height'),
+    'Mobile .home-hero-canvas must NOT animate or resize height during Bottom Sheet drag',
+  );
+  assert.ok(
+    mobileSlice.includes('.home-workspace.is-sheet-dragging .home-hero-canvas') &&
+      mobileSlice.includes('pointer-events: none'),
+    'Mobile drag mode must still guard background canvas pointer events',
+  );
+
+  const engineSrc = readFileSync(
+    resolve(process.cwd(), 'src', 'scene3d', 'DormScene3DEngine.ts'),
+    'utf8',
+  );
+  assert.ok(
+    engineSrc.includes('this.renderer.render(this.scene, this.camera);') &&
+      engineSrc.includes('width === this.lastCanvasWidth'),
+    'DormScene3DEngine.resize() must deduplicate identical dimensions and synchronously render after buffer realloc',
+  );
+});
+
+runTest('D6-03', 'Issue 3 regression: Living room human sits on L-sofa chaise facing living TV & recovers standing/walk poses cleanly on transitions', () => {
+  const visHome = resolveEntityVisibility(
+    { location: 'living', inCar: false, activity: 'idle' },
+    { location: 'home', tripStatus: 'parked' },
+  );
+  const livingIdle = resolveHumanPoseTarget(
+    { location: 'living', activity: 'idle', inCar: false },
+    visHome,
+  );
+  assert.equal(livingIdle.poseKind, 'sitting_sofa');
+  assert.ok(Math.abs(livingIdle.x - LIVING_SOFA_SEAT_CENTER.x) < 1e-4);
+  assert.ok(Math.abs(livingIdle.y - LIVING_SOFA_SEAT_CENTER.y) < 1e-4);
+  assert.ok(Math.abs(livingIdle.z - LIVING_SOFA_SEAT_CENTER.z) < 1e-4);
+
+  const sofaSpec = resolveSofaSittingPose();
+  const toTvX = LIVING_TV_LOOK_TARGET.x - sofaSpec.x;
+  const toTvZ = LIVING_TV_LOOK_TARGET.z - sofaSpec.z;
+  const toTvLen = Math.hypot(toTvX, toTvZ);
+  const fwdX = Math.sin(sofaSpec.facingYaw);
+  const fwdZ = Math.cos(sofaSpec.facingYaw);
+  const facingDot = (fwdX * toTvX + fwdZ * toTvZ) / toTvLen;
+  assert.ok(facingDot > 0.999, `Sofa sitter must face living TV (dot=${facingDot})`);
+
+  // Verify entity rig boots seated on sofa facing TV and transitions cleanly to study/entryway and back
+  const entRig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    const base = createInitialState();
+    entRig.syncEntities(base.human, base.car, { immediate: true });
+    let tel = entRig.getEntityTelemetry();
+    assert.equal(tel.human.poseKind, 'sitting_sofa');
+    assert.ok(Math.abs(tel.human.worldX - LIVING_SOFA_SEAT_CENTER.x) < 0.05);
+    assert.ok(Math.abs(tel.human.worldZ - LIVING_SOFA_SEAT_CENTER.z) < 0.05);
+
+    entRig.syncEntities(
+      { ...base.human, location: 'entryway', activity: 'leaving', inCar: false },
+      base.car,
+      { immediate: true },
+    );
+    tel = entRig.getEntityTelemetry();
+    assert.equal(tel.human.poseKind, 'standing');
+
+    entRig.syncEntities(
+      { ...base.human, location: 'living', activity: 'idle', inCar: false },
+      base.car,
+      { immediate: true },
+    );
+    tel = entRig.getEntityTelemetry();
+    assert.equal(tel.human.poseKind, 'sitting_sofa');
+  } finally {
+    entRig.disposeResources();
+  }
+});
+
+runTest('D6-04', 'Issue 4 regression: Unified SceneCollisionWorld prevents bed/furniture clipping along all walk segments & runtime steps while preserving interactable mounts', () => {
+  const world = createSceneCollisionWorld({
+    walls: APARTMENT_WALL_OBSTACLES,
+    furniture: APARTMENT_FURNITURE_OBSTACLES,
+    parkedCar: PARKED_CAR_OBSTACLE_2D,
+    collisionRadius: HUMAN_COLLISION_RADIUS,
+  });
+  assert.equal(FURNITURE_INTERACTION_ZONES.length, 3);
+
+  // Every walk segment (living <-> bedroom_sleep <-> study <-> sofa) must strictly clear ALL furniture & walls with 0 exemptions!
+  const routes: Array<{
+    label: string;
+    from: { x: number; z: number };
+    to: { x: number; z: number; poseKind: 'lying_bed' | 'sitting_sofa' | 'sitting_study' | 'standing' };
+  }> = [
+    {
+      label: 'living_sofa -> bedroom_sleep',
+      from: { x: LIVING_SOFA_SEAT_CENTER.x, z: LIVING_SOFA_SEAT_CENTER.z },
+      to: { x: 2.7, z: 2.35, poseKind: 'lying_bed' },
+    },
+    {
+      label: 'bedroom_sleep -> living_sofa',
+      from: { x: 2.7, z: 2.35 },
+      to: { x: LIVING_SOFA_SEAT_CENTER.x, z: LIVING_SOFA_SEAT_CENTER.z, poseKind: 'sitting_sofa' },
+    },
+    {
+      label: 'bedroom_sleep -> study_desk',
+      from: { x: 2.7, z: 2.35 },
+      to: { x: 9.1, z: 2.88, poseKind: 'sitting_study' },
+    },
+    {
+      label: 'bedroom_stand -> bedroom_sleep',
+      from: ROOM_STAND_ANCHORS.bedroom,
+      to: { x: 2.7, z: 2.35, poseKind: 'lying_bed' },
+    },
+  ];
+
+  for (const r of routes) {
+    const plan = planValidatedWaypointsFromPosition(r.from, r.to, { carAtHome: true });
+    assert.equal(plan.blocked, false, `${r.label} must succeed cleanly without deadlock`);
+    assert.ok(plan.waypoints.length >= 2, `${r.label} must include safe staging waypoints`);
+
+    let curX = r.from.x;
+    let curZ = r.from.z;
+    for (const wp of plan.waypoints) {
+      if ((wp.transition ?? 'walk') === 'walk') {
+        assert.equal(
+          isSegmentClearOfColliders(
+            curX,
+            curZ,
+            wp.x,
+            wp.z,
+            world.colliders,
+            HUMAN_COLLISION_RADIUS,
+          ),
+          true,
+          `${r.label} walk segment (${curX.toFixed(2)},${curZ.toFixed(2)})->(${wp.x.toFixed(2)},${wp.z.toFixed(2)}) must NEVER clip bed or any furniture`,
+        );
+      }
+      curX = wp.x;
+      curZ = wp.z;
+    }
+  }
+
+  // Runtime per-frame step guard blocks penetration into axis-aligned & rotated OBB furniture colliders
+  const rotatedWorld = createSceneCollisionWorld({
+    walls: APARTMENT_WALL_OBSTACLES,
+    furniture: APARTMENT_FURNITURE_OBSTACLES,
+    extraColliders: [
+      {
+        id: 'rotated_test_bench',
+        category: 'furniture',
+        centerX: 6.5,
+        centerZ: 8.8,
+        halfWidth: 0.6,
+        halfDepth: 0.25,
+        rotationYawRad: Math.PI / 4,
+      },
+    ],
+    collisionRadius: HUMAN_COLLISION_RADIUS,
+  });
+  const bedPush = resolveStepAgainstColliders(
+    4.55,
+    3.95,
+    4.1,
+    3.5,
+    rotatedWorld.colliders,
+    HUMAN_COLLISION_RADIUS,
+  );
+  assert.equal(bedPush.collided, true);
+  assert.equal(
+    isSegmentClearOfColliders(
+      4.55,
+      3.95,
+      bedPush.x,
+      bedPush.z,
+      rotatedWorld.colliders,
+      HUMAN_COLLISION_RADIUS * 0.9,
+    ),
+    true,
+  );
+});
+
+runTest('D6-05', 'Issue 5 regression: Explicit manual mode + scene/human/car actions hold manual mode permanently past 5s, while autonomous idle follow stays active when enabled', () => {
+  const s0 = createInitialState();
+
+  // 1. Fresh load starts with manualHoldActive = false so 5s idle auto-follow works
+  assert.equal(
+    shouldTriggerIdleAutoFollow({
+      humanControlMode: 'manual',
+      humanIsPaused: false,
+      cameraMode: 'Overview',
+      forcedOverview: false,
+      isCameraAngleOffset: false,
+      manualHoldActive: false,
+    }),
+    true,
+  );
+
+  // 2. Switching explicitly to manual mode engages manualHoldActive -> blocks idle auto-autonomous
+  const afterManualMode = dormOSReducer(s0, { type: 'SET_HUMAN_MODE', mode: 'manual' });
+  let hold = resolveManualHoldForAction(
+    false,
+    s0,
+    { type: 'SET_HUMAN_MODE', mode: 'manual' },
+    afterManualMode,
+  );
+  assert.equal(hold, true);
+
+  // Switching scenes / moving rooms / setting activities / clock ticks in manual keep hold = true
+  const afterScene = dormOSReducer(afterManualMode, {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'sleep',
+  });
+  hold = resolveManualHoldForAction(
+    hold,
+    afterManualMode,
+    { type: 'ACTIVATE_SCENE', sceneId: 'sleep' },
+    afterScene,
+  );
+  assert.equal(hold, true);
+
+  const afterMove = dormOSReducer(afterScene, {
+    type: 'MANUAL_MOVE_HUMAN',
+    roomId: 'study',
+  });
+  hold = resolveManualHoldForAction(
+    hold,
+    afterScene,
+    { type: 'MANUAL_MOVE_HUMAN', roomId: 'study' },
+    afterMove,
+  );
+  assert.equal(hold, true);
+
+  const afterTick = dormOSReducer(afterMove, {
+    type: 'TICK_SIMULATION',
+    deltaMinutes: 5,
+  });
+  hold = resolveManualHoldForAction(
+    hold,
+    afterMove,
+    { type: 'TICK_SIMULATION', deltaMinutes: 5 },
+    afterTick,
+  );
+  assert.equal(hold, true);
+  assert.equal(
+    shouldTriggerIdleAutoFollow({
+      humanControlMode: 'manual',
+      humanIsPaused: false,
+      cameraMode: 'Manual',
+      forcedOverview: false,
+      isCameraAngleOffset: true,
+      manualHoldActive: hold,
+    }),
+    false,
+    'Idle auto-follow must NOT revert to autonomous while user is in manual hold',
+  );
+
+  // 3. Switching back to autonomous clears manualHoldActive, allowing camera drag -> 5s idle follow recovery again
+  const afterAuto = dormOSReducer(afterTick, {
+    type: 'SET_HUMAN_MODE',
+    mode: 'autonomous',
+  });
+  hold = resolveManualHoldForAction(
+    hold,
+    afterTick,
+    { type: 'SET_HUMAN_MODE', mode: 'autonomous' },
+    afterAuto,
+  );
+  assert.equal(hold, false);
+
+  // Device updates or scene presets while autonomous NEVER re-engage manualHoldActive
+  const afterAutoScene = dormOSReducer(afterAuto, {
+    type: 'ACTIVATE_SCENE',
+    sceneId: 'home',
+  });
+  hold = resolveManualHoldForAction(
+    hold,
+    afterAuto,
+    { type: 'ACTIVATE_SCENE', sceneId: 'home' },
+    afterAutoScene,
+  );
+  assert.equal(hold, false);
+  assert.equal(
+    shouldTriggerIdleAutoFollow({
+      humanControlMode: 'autonomous',
+      humanIsPaused: false,
+      cameraMode: 'Manual',
+      forcedOverview: false,
+      isCameraAngleOffset: true,
+      manualHoldActive: hold,
+    }),
+    true,
+  );
+});
+
+runTest('D6-06', 'Issue 6 regression: Safari iPad light artifacts mitigated via mipmapless NoColorSpace DataTexture glow, NeutralToneMapping, and floor/shadow bias', () => {
+  const glow = createRadialGlowTexture();
+  assert.equal(glow.generateMipmaps, false);
+  assert.equal(glow.image.width, 128);
+  assert.equal(glow.image.height, 128);
+  const raw = glow.image.data as Uint8Array;
+  // Border texels have RGB=255 and Alpha=0 to prevent premultiplied WebGL bleed speckles
+  assert.equal(raw[0], 255);
+  assert.equal(raw[1], 255);
+  assert.equal(raw[2], 255);
+  assert.equal(raw[3], 0);
+  // Center texel has non-zero smooth glow alpha
+  const centerIdx = (64 * 128 + 64) * 4;
+  assert.ok(raw[centerIdx + 3] > 200);
+  glow.dispose();
+
+  const apRig = buildProceduralApartment({ disableExternalAssets: true });
+  try {
+    let sun: DirectionalLight | null = null;
+    apRig.root.traverse((obj) => {
+      if (obj instanceof DirectionalLight && obj.castShadow) {
+        sun = obj;
+      }
+    });
+    assert.ok(sun !== null, 'Directional sun light must exist');
+    assert.ok((sun as DirectionalLight).shadow.normalBias >= 0.03);
+    for (const t of apRig.roomFloorTargets) {
+      assert.ok(t.material.roughness >= 0.52);
+    }
+  } finally {
+    apRig.disposeResources();
+  }
+
+  const engineSrc = readFileSync(
+    resolve(process.cwd(), 'src', 'scene3d', 'DormScene3DEngine.ts'),
+    'utf8',
+  );
+  assert.ok(
+    engineSrc.includes('NeutralToneMapping') &&
+      engineSrc.includes("precision: 'highp'"),
+    'Renderer must configure NeutralToneMapping and highp precision',
+  );
+});
 
 // =========================================================================
 // Report Summary

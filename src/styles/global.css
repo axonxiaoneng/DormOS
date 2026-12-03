@@ -528,6 +528,7 @@ body {
   pointer-events: auto;
 }
 
+/* Keep 3D stage height invariant across Bottom Sheet expand/collapse/drag so WebGL canvas never resizes or flickers */
 .home-hero-canvas {
   position: relative;
   display: flex;
@@ -535,21 +536,19 @@ body {
   align-items: center;
   justify-content: center;
   width: 100%;
-  height: calc(100% - var(--sheet-expanded-h) - 8px);
+  height: calc(100% - var(--sheet-collapsed-h) - 8px);
   min-width: 0;
   overflow: hidden;
   touch-action: none;
-  transition: height var(--sheet-settle-ms) var(--motion-ease);
 }
 
-/* When Bottom Sheet is collapsed on Mobile, apartment spans the entire available area above the handle and centers H+V */
 .home-workspace.is-panel-collapsed .home-hero-canvas {
   height: calc(100% - var(--sheet-collapsed-h) - 8px);
 }
 
-/* Live 1:1 finger-tracking drag mode: zero transition lag, blocks accidental SVG hotspot taps while dragging */
+/* Live 1:1 finger-tracking drag mode: overlay sheet without resizing WebGL stage, blocking accidental background taps */
 .home-workspace.is-sheet-dragging .home-hero-canvas {
-  height: calc(100% - var(--sheet-drag-h, var(--sheet-collapsed-h)) - 8px);
+  height: calc(100% - var(--sheet-collapsed-h) - 8px);
   transition: none !important;
   pointer-events: none;
 }

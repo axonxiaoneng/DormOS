@@ -9,6 +9,8 @@ export interface IdleAutoFollowSnapshot {
   cameraMode: CameraMode;
   forcedOverview: boolean;
   isCameraAngleOffset: boolean;
+  /** True when user explicitly switched to manual control and changed scene/human/car state; suppresses idle auto-return. */
+  manualHoldActive?: boolean;
 }
 
 export interface IdleAutoFollowControllerOptions {
@@ -35,6 +37,9 @@ export interface IdleAutoFollowController {
 export function shouldTriggerIdleAutoFollow(
   snapshot: IdleAutoFollowSnapshot,
 ): boolean {
+  if (snapshot.manualHoldActive) {
+    return false;
+  }
   if (snapshot.humanControlMode !== 'autonomous' || snapshot.humanIsPaused) {
     return true;
   }

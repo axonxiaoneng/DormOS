@@ -3,6 +3,7 @@ import {
   InstancedMesh,
   Light,
   Material,
+  NeutralToneMapping,
   PCFShadowMap,
   PerspectiveCamera,
   SRGBColorSpace,
@@ -236,6 +237,12 @@ export class DormScene3DEngine {
   private currentPitchOffsetDeg = 0;
   private targetPitchOffsetDeg = 0;
   private lastCameraMode: CameraState['mode'] = 'Overview';
+  private lastCameraState: CameraState;
+  private viewportAspect = 16 / 10;
+  private lastCanvasWidth = 0;
+  private lastCanvasHeight = 0;
+  private lastPixelRatio = 0;
+  private resizeCount = 0;
   private lastTransitionId = -1;
   private activeAnimTransitionId: number | null = null;
   private transitionStartTimeMs = 0;
@@ -263,6 +270,7 @@ export class DormScene3DEngine {
     this.zoomEnabled = options.zoomEnabled;
     this.deviceProfile = options.initialCameraState.deviceProfile;
     this.lastCameraMode = options.initialCameraState.mode;
+    this.lastCameraState = options.initialCameraState;
     this.isHomeActive = options.isHomeActive;
     this.coreVisuals = options.initialCoreVisuals;
     // Single source of truth for visibility (R-05): synced from DormOSClockContext via ClockRefBridge
@@ -282,6 +290,7 @@ export class DormScene3DEngine {
             antialias: true,
             alpha: true,
             powerPreference: 'high-performance',
+            precision: 'highp',
           });
       const gl = renderer.getContext();
       if (!gl || gl.isContextLost()) {
@@ -296,6 +305,8 @@ export class DormScene3DEngine {
         ),
       );
       renderer.outputColorSpace = SRGBColorSpace;
+      renderer.toneMapping = NeutralToneMapping;
+      renderer.toneMappingExposure = 1.0;
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = PCFShadowMap;
       renderer.setClearColor(0x000000, 0);
@@ -305,6 +316,9 @@ export class DormScene3DEngine {
       canvas.style.width = '100%';
       canvas.style.height = '100%';
       canvas.style.display = 'block';
+      if (canvas.dataset) {
+        canvas.dataset.resizeCount = '0';
+      }
       canvas.setAttribute('aria-label', 'DormOS 3D 智能公寓画布');
 
       this.renderer = renderer;
@@ -315,13 +329,14 @@ export class DormScene3DEngine {
       this.contextTracked = true;
 
       this.scene = new Scene();
-      const width = Math.max(1, this.container.clientWidth || 1280);
-      const height = Math.max(1, this.container.clientHeight || 800);
+      const width = Math.max(2, this.container.clientWidth || 1280);
+      const height = Math.max(2, this.container.clientHeight || 800);
+      this.viewportAspect = width / height;
       this.camera = new PerspectiveCamera(
         DEFAULT_CAMERA_FOV_DEG,
-        width / height,
+        this.viewportAspect,
         0.1,
-        180,
+        220,
       );
 
       // Shared reference-counted GLB asset registry for M6-A1b multi-instance ACs, lamps, & furniture
@@ -432,7 +447,11 @@ export class DormScene3DEngine {
       getZoomState: () => {
         const cur = pose3DToCameraViewBox(
           { target: this.currentTarget, distance: this.currentDistance },
-          { minZoom: this.minZoom, maxZoom: this.maxZoom },
+          {
+            minZoom: this.minZoom,
+            maxZoom: this.maxZoom,
+            viewportAspect: this.viewportAspect,
+          },
         );
         return { zoom: cur.zoom, minZoom: this.minZoom, maxZoom: this.maxZoom };
       },
@@ -442,7 +461,11 @@ export class DormScene3DEngine {
       onWheelZoom: (deltaY) => {
         const curPose = pose3DToCameraViewBox(
           { target: this.currentTarget, distance: this.currentDistance },
-          { minZoom: this.minZoom, maxZoom: this.maxZoom },
+          {
+            minZoom: this.minZoom,
+            maxZoom: this.maxZoom,
+            viewportAspect: this.viewportAspect,
+          },
         );
         const factor = Math.exp(-deltaY * 0.0014);
         const nextZoom = Math.min(
@@ -469,7 +492,11 @@ export class DormScene3DEngine {
         };
         const mapped = pose3DToCameraViewBox(
           { target: nextTarget, distance: this.currentDistance },
-          { minZoom: this.minZoom, maxZoom: this.maxZoom },
+          {
+            minZoom: this.minZoom,
+            maxZoom: this.maxZoom,
+            viewportAspect: this.viewportAspect,
+          },
         );
         // S6-LOG-12 (A-06): pass actual runtime deviceProfile (no hardcoded 'pc')
         const clampedPose = cameraStateTo3DPose(
@@ -479,7 +506,11 @@ export class DormScene3DEngine {
             centerY: mapped.centerY,
             deviceProfile: this.deviceProfile,
           },
-          { minZoom: this.minZoom, maxZoom: this.maxZoom },
+          {
+            minZoom: this.minZoom,
+            maxZoom: this.maxZoom,
+            viewportAspect: this.viewportAspect,
+          },
           {
             yawOffsetDeg: this.targetYawOffsetDeg,
             pitchOffsetDeg: this.targetPitchOffsetDeg,
@@ -514,7 +545,11 @@ export class DormScene3DEngine {
           this.manualOrbitNotified = true;
           const cur = pose3DToCameraViewBox(
             { target: this.currentTarget, distance: this.currentDistance },
-            { minZoom: this.minZoom, maxZoom: this.maxZoom },
+            {
+              minZoom: this.minZoom,
+              maxZoom: this.maxZoom,
+              viewportAspect: this.viewportAspect,
+            },
           );
           this.callbacks.onManualPanChange?.(cur.viewBox, cur.zoom);
         }
@@ -855,11 +890,13 @@ export class DormScene3DEngine {
       {
         minZoom: this.minZoom,
         maxZoom: this.maxZoom,
+        viewportAspect: this.viewportAspect,
       },
       clampedMicro,
       { allowFullYawOrbit: true },
     );
 
+    this.lastCameraState = cameraState;
     this.lastTransitionId = cameraState.transitionId;
 
     if (isImmediate) {
@@ -893,6 +930,7 @@ export class DormScene3DEngine {
   }
 
   private snapCameraToState(cameraState: CameraState): void {
+    this.lastCameraState = cameraState;
     this.currentYawOffsetDeg = 0;
     this.targetYawOffsetDeg = 0;
     this.currentPitchOffsetDeg = 0;
@@ -901,6 +939,7 @@ export class DormScene3DEngine {
     const pose = cameraStateTo3DPose(cameraState, {
       minZoom: this.minZoom,
       maxZoom: this.maxZoom,
+      viewportAspect: this.viewportAspect,
     });
     this.applyPoseImmediate(pose);
   }
@@ -941,12 +980,78 @@ export class DormScene3DEngine {
     }
     const width = this.container.clientWidth;
     const height = this.container.clientHeight;
-    if (width <= 0 || height <= 0) {
+    if (width < 2 || height < 2) {
       return;
     }
-    this.camera.aspect = width / height;
+    const dpr = Math.min(
+      typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      2,
+    );
+    if (
+      width === this.lastCanvasWidth &&
+      height === this.lastCanvasHeight &&
+      dpr === this.lastPixelRatio
+    ) {
+      this.syncProjectedLabels();
+      return;
+    }
+
+    const prevAspect = this.viewportAspect;
+    const nextAspect = width / height;
+    this.lastCanvasWidth = width;
+    this.lastCanvasHeight = height;
+    this.lastPixelRatio = dpr;
+    this.resizeCount += 1;
+    this.viewportAspect = nextAspect;
+
+    this.camera.aspect = nextAspect;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(width, height, false);
+    if (this.canvas?.dataset) {
+      this.canvas.dataset.resizeCount = String(this.resizeCount);
+    }
+
+    if (Math.abs(nextAspect - prevAspect) > 1e-3 && this.lastCameraState) {
+      const clampedMicro = clampMicroRotationForDevice(
+        {
+          yawOffsetDeg: this.targetYawOffsetDeg,
+          pitchOffsetDeg: this.targetPitchOffsetDeg,
+        },
+        this.deviceProfile,
+        { allowFullYawOrbit: true },
+      );
+      const refitPose = cameraStateTo3DPose(
+        this.lastCameraState,
+        {
+          minZoom: this.minZoom,
+          maxZoom: this.maxZoom,
+          viewportAspect: this.viewportAspect,
+        },
+        clampedMicro,
+        { allowFullYawOrbit: true },
+      );
+      this.distanceGoal = refitPose.distance;
+      this.targetGoal.set(
+        refitPose.target.x,
+        refitPose.target.y,
+        refitPose.target.z,
+      );
+      if (this.transitionDurationMs <= 0) {
+        this.currentDistance = refitPose.distance;
+        this.currentTarget.set(
+          refitPose.target.x,
+          refitPose.target.y,
+          refitPose.target.z,
+        );
+        this.updateCameraTransform();
+      }
+    }
+
+    // Re-render synchronously right after drawing buffer reallocation so a WebGL-cleared canvas is never shown blank
+    if (!this.contextLost && this.scene) {
+      this.renderer.render(this.scene, this.camera);
+    }
     this.syncProjectedLabels();
   }
 

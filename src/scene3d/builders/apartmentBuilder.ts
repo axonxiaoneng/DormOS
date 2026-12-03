@@ -715,7 +715,8 @@ export function buildProceduralApartment(
   sunLight.shadow.mapSize.height = 1024;
   sunLight.shadow.camera.near = 2;
   sunLight.shadow.camera.far = 58;
-  sunLight.shadow.bias = -0.0005;
+  sunLight.shadow.bias = -0.0008;
+  sunLight.shadow.normalBias = 0.035;
   const shadowExtent = 13.5;
   sunLight.shadow.camera.left = -shadowExtent;
   sunLight.shadow.camera.right = shadowExtent;
@@ -1088,8 +1089,8 @@ export function buildProceduralApartment(
 
     const mat = new MeshStandardMaterial({
       color: baseColor.clone(),
-      roughness: 0.44,
-      metalness: 0.04,
+      roughness: 0.56,
+      metalness: 0.02,
     });
     const mesh = new Mesh(geo, mat);
     mesh.position.set(cx, 0.01, cz);

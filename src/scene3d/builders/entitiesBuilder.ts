@@ -39,6 +39,15 @@ import {
   type SpatialObstacle2D,
 } from './apartmentBuilder';
 import {
+  createSceneCollisionWorld,
+  isPointInsideCollider,
+  isSegmentClearOfColliders,
+  obstacle2DToCollider,
+  resolveStepAgainstColliders,
+  type FurnitureInteractionZone,
+  type SceneCollisionWorld,
+} from '../collision/furnitureCollisionSystem';
+import {
   createGlbAssetRegistry,
   loadGlbAssetWithAbort,
   type GlbAlignmentSpec,
@@ -64,6 +73,7 @@ export type CarAnimationPhase =
 export interface Waypoint2D {
   x: number;
   z: number;
+  transition?: 'walk' | 'mount' | 'dismount';
 }
 
 export interface HumanPoseTarget {
@@ -71,7 +81,45 @@ export interface HumanPoseTarget {
   y: number;
   z: number;
   facingYaw: number;
-  poseKind: 'standing' | 'sitting_study' | 'lying_bed' | 'in_car' | 'hidden';
+  poseKind:
+    | 'standing'
+    | 'sitting_study'
+    | 'sitting_sofa'
+    | 'lying_bed'
+    | 'in_car'
+    | 'hidden';
+}
+
+export interface SofaSittingPoseSpec {
+  x: number;
+  y: number;
+  z: number;
+  facingYaw: number;
+  pivotY: number;
+}
+
+export const LIVING_SOFA_SEAT_CENTER = { x: 5.58, y: 0.5, z: 7.18 } as const;
+export const LIVING_TV_LOOK_TARGET = { x: 9.91, z: 7.4 } as const;
+
+/**
+ * Computes seated living-room pose on the L-sofa chaise oriented directly toward
+ * the living-room TV display screen in world coordinates.
+ */
+export function resolveSofaSittingPose(
+  seatCenter: { x: number; y: number; z: number } = LIVING_SOFA_SEAT_CENTER,
+  tvTarget: { x: number; z: number } = LIVING_TV_LOOK_TARGET,
+): SofaSittingPoseSpec {
+  const facingYaw = Math.atan2(
+    tvTarget.x - seatCenter.x,
+    tvTarget.z - seatCenter.z,
+  );
+  return {
+    x: seatCenter.x,
+    y: seatCenter.y,
+    z: seatCenter.z,
+    facingYaw,
+    pivotY: -0.54,
+  };
 }
 
 export interface BedLyingPoseSpec {
@@ -337,24 +385,10 @@ export interface CarAnimationTransition {
   visible: boolean;
 }
 
-function pointInsideExpandedAABB(
-  x: number,
-  z: number,
-  obs: SpatialObstacle2D,
-  pad: number,
-): boolean {
-  return (
-    x >= obs.minX - pad &&
-    x <= obs.maxX + pad &&
-    z >= obs.minZ - pad &&
-    z <= obs.maxZ + pad
-  );
-}
-
 /**
  * Liang-Barsky 2D segment vs expanded-AABB obstacle clearance test (ADV-01).
- * Returns true iff the entire segment (x0,z0)->(x1,z1) clears every obstacle
- * expanded by `radius`.
+ * Delegates to the unified SceneCollisionWorld collider math so static & rotated
+ * furniture colliders share identical geometry checks.
  */
 export function isSegmentClearOfObstacles(
   x0: number,
@@ -364,61 +398,24 @@ export function isSegmentClearOfObstacles(
   obstacles: readonly SpatialObstacle2D[],
   radius = HUMAN_COLLISION_RADIUS,
 ): boolean {
-  const dx = x1 - x0;
-  const dz = z1 - z0;
-  for (const obs of obstacles) {
-    const minX = obs.minX - radius;
-    const maxX = obs.maxX + radius;
-    const minZ = obs.minZ - radius;
-    const maxZ = obs.maxZ + radius;
-
-    let t0 = 0;
-    let t1 = 1;
-    const p = [-dx, dx, -dz, dz];
-    const q = [x0 - minX, maxX - x0, z0 - minZ, maxZ - z0];
-    let intersects = true;
-
-    for (let i = 0; i < 4; i += 1) {
-      if (Math.abs(p[i]) < 1e-9) {
-        if (q[i] < 0) {
-          intersects = false;
-          break;
-        }
-      } else {
-        const r = q[i] / p[i];
-        if (p[i] < 0) {
-          if (r > t1) {
-            intersects = false;
-            break;
-          }
-          if (r > t0) t0 = r;
-        } else {
-          if (r < t0) {
-            intersects = false;
-            break;
-          }
-          if (r < t1) t1 = r;
-        }
-      }
-    }
-
-    if (intersects && t0 <= t1) {
-      return false;
-    }
-  }
-  return true;
+  return isSegmentClearOfColliders(
+    x0,
+    z0,
+    x1,
+    z1,
+    obstacles.map((obs) => obstacle2DToCollider(obs)),
+    radius,
+  );
 }
 
 /**
- * Pure collision-validated doorway & obstacle-aware waypoint replanner (ADV-01).
+ * Pure collision-validated doorway & obstacle-aware waypoint replanner (ADV-01 + Day 6).
  *
  * Guarantees:
- * - Validates EVERY segment (including `currentPos -> first transition node` and
- *   every intermediate/final segment) against all real walls, furniture, and parked EV.
- * - Exempts start/end seat furniture (`furniture_bed` / `furniture_study_chair`) ONLY
- *   on the first step-off or final sit/lie segment; NEVER exempts walls or other furniture.
- * - Never teleports around obstacles: if no collision-free path exists, returns
- *   `{ waypoints: [], blocked: true }` so the caller holds the human safely in place.
+ * - Routes via `SceneCollisionWorld` covering walls, all furniture, parked EV, and extra obstacles.
+ * - Uses explicit staging anchors outside `furniture_bed`, `furniture_sofa_chaise`, and
+ *   `furniture_study_chair` so walking segments have ZERO furniture exemption and never clip bed/sofa corners.
+ * - Rejects illegal start/target embeddings strictly (`blocked: true`) without teleporting.
  */
 export function planValidatedWaypointsFromPosition(
   currentPos: Waypoint2D,
@@ -438,148 +435,254 @@ export function planValidatedWaypointsFromPosition(
     return { waypoints: [], blocked: true };
   }
 
-  const baseObstacles: SpatialObstacle2D[] = [
-    ...APARTMENT_WALL_OBSTACLES,
-    ...APARTMENT_FURNITURE_OBSTACLES,
-    ...(options?.carAtHome !== false ? [PARKED_CAR_OBSTACLE_2D] : []),
-    ...(options?.extraObstacles ?? []),
-  ];
+  const world = createSceneCollisionWorld({
+    walls: APARTMENT_WALL_OBSTACLES,
+    furniture: APARTMENT_FURNITURE_OBSTACLES,
+    parkedCar: options?.carAtHome !== false ? PARKED_CAR_OBSTACLE_2D : null,
+    extraObstacles: options?.extraObstacles,
+    collisionRadius: HUMAN_COLLISION_RADIUS,
+  });
 
-  // Seat/bed furniture exemption ONLY on first step-off segment or final sit/lie segment
-  const startSeatExemptIds = new Set<string>();
-  for (const obs of APARTMENT_FURNITURE_OBSTACLES) {
+  // Detect interactive furniture start/end zones (only explicit interactable pieces can host seated/lying poses)
+  let startZone: FurnitureInteractionZone | null = null;
+  for (const zone of world.interactionZones) {
+    const col = world.colliders.find((c) => c.id === zone.colliderId);
     if (
-      (obs.id === 'furniture_bed' || obs.id === 'furniture_study_chair') &&
-      pointInsideExpandedAABB(currentPos.x, currentPos.z, obs, HUMAN_COLLISION_RADIUS)
+      col &&
+      isPointInsideCollider(
+        currentPos.x,
+        currentPos.z,
+        col,
+        HUMAN_COLLISION_RADIUS,
+      )
     ) {
-      startSeatExemptIds.add(obs.id);
+      startZone = zone;
+      break;
     }
   }
-  const endSeatExemptId =
-    targetPose.poseKind === 'lying_bed'
-      ? 'furniture_bed'
-      : targetPose.poseKind === 'sitting_study'
-        ? 'furniture_study_chair'
-        : null;
+  const endZone: FurnitureInteractionZone | null =
+    world.interactionZones.find((z) => z.poseKind === targetPose.poseKind) ??
+    null;
 
-  const filterObstacles = (exemptStart: boolean, exemptEnd: boolean): SpatialObstacle2D[] =>
-    baseObstacles.filter((obs) => {
-      if (obs.category === 'wall') return true;
-      if (exemptStart && startSeatExemptIds.has(obs.id)) return false;
-      if (exemptEnd && endSeatExemptId !== null && obs.id === endSeatExemptId) return false;
-      return true;
-    });
+  const filterColliders = (exemptId: string | null) =>
+    exemptId
+      ? world.colliders.filter(
+          (col) => col.category === 'wall' || col.id !== exemptId,
+        )
+      : world.colliders;
 
   // QA-04: Validate start AND target legality BEFORE any near-distance fast return so embedded positions
   // inside walls or non-exempt furniture never falsely report `blocked: false`.
-  const strictStartObstacles = filterObstacles(true, false);
-  for (const obs of strictStartObstacles) {
-    if (pointInsideExpandedAABB(currentPos.x, currentPos.z, obs, HUMAN_COLLISION_RADIUS * 0.85)) {
+  const strictStartColliders = filterColliders(startZone?.colliderId ?? null);
+  for (const col of strictStartColliders) {
+    if (
+      isPointInsideCollider(
+        currentPos.x,
+        currentPos.z,
+        col,
+        HUMAN_COLLISION_RADIUS * 0.85,
+      )
+    ) {
       return { waypoints: [], blocked: true };
     }
   }
-  const strictEndObstacles = filterObstacles(false, true);
-  for (const obs of strictEndObstacles) {
-    if (pointInsideExpandedAABB(targetPoint.x, targetPoint.z, obs, HUMAN_COLLISION_RADIUS * 0.85)) {
+  const strictEndColliders = filterColliders(endZone?.colliderId ?? null);
+  for (const col of strictEndColliders) {
+    if (
+      isPointInsideCollider(
+        targetPoint.x,
+        targetPoint.z,
+        col,
+        HUMAN_COLLISION_RADIUS * 0.85,
+      )
+    ) {
       return { waypoints: [], blocked: true };
     }
   }
 
-  if (Math.hypot(currentPos.x - targetPoint.x, currentPos.z - targetPoint.z) <= 0.04) {
+  // Same interactive furniture re-sync (e.g., sitting on sofa or resting on bed)
+  if (
+    startZone !== null &&
+    endZone !== null &&
+    startZone.colliderId === endZone.colliderId
+  ) {
+    if (
+      Math.hypot(currentPos.x - targetPoint.x, currentPos.z - targetPoint.z) <=
+      0.04
+    ) {
+      return { waypoints: [], blocked: false };
+    }
+    if (
+      isSegmentClearOfColliders(
+        currentPos.x,
+        currentPos.z,
+        targetPoint.x,
+        targetPoint.z,
+        strictEndColliders,
+        HUMAN_COLLISION_RADIUS,
+      )
+    ) {
+      return {
+        waypoints: [
+          { x: targetPoint.x, z: targetPoint.z, transition: 'mount' },
+        ],
+        blocked: false,
+      };
+    }
+  }
+
+  if (
+    startZone === null &&
+    endZone === null &&
+    Math.hypot(currentPos.x - targetPoint.x, currentPos.z - targetPoint.z) <=
+      0.04
+  ) {
     return { waypoints: [], blocked: false };
   }
 
-  const nodes: Waypoint2D[] = [
-    { x: currentPos.x, z: currentPos.z }, // 0: start
-    ...CORRIDOR_SPINE.map((p) => ({ x: p.x, z: p.z })), // 1..9: doorway/aisle spine
-    { x: ROOM_STAND_ANCHORS.bedroom.x, z: ROOM_STAND_ANCHORS.bedroom.z }, // 10
-    { x: ROOM_STAND_ANCHORS.study.x, z: ROOM_STAND_ANCHORS.study.z }, // 11
-    { x: ROOM_STAND_ANCHORS.entryway.x, z: ROOM_STAND_ANCHORS.entryway.z }, // 12
-    { x: ROOM_STAND_ANCHORS.living.x, z: ROOM_STAND_ANCHORS.living.z }, // 13
-    { x: ROOM_STAND_ANCHORS.garage.x, z: ROOM_STAND_ANCHORS.garage.z }, // 14
-    targetPoint, // 15: target
-  ];
-  const startIdx = 0;
-  const targetIdx = nodes.length - 1;
-
-  // Build exact collision-verified adjacency via Dijkstra over the 16-node visibility graph
-  const n = nodes.length;
-  const dist = new Array<number>(n).fill(Number.POSITIVE_INFINITY);
-  const prev = new Array<number>(n).fill(-1);
-  const visited = new Array<boolean>(n).fill(false);
-  dist[startIdx] = 0;
-
-  const segObsStart = filterObstacles(true, false);
-  const segObsEnd = filterObstacles(false, true);
-  const segObsStartEnd = filterObstacles(true, true);
-  const segObsMid = baseObstacles;
-
-  for (let iter = 0; iter < n; iter += 1) {
-    let u = -1;
-    let bestD = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < n; i += 1) {
-      if (!visited[i] && dist[i] < bestD) {
-        bestD = dist[i];
-        u = i;
-      }
+  // Two-phase safe staging:
+  // 1) Dismount cleanly from any start furniture zone to its external aisle staging point
+  let walkStart: Waypoint2D = { x: currentPos.x, z: currentPos.z };
+  if (startZone !== null) {
+    if (
+      !isSegmentClearOfColliders(
+        currentPos.x,
+        currentPos.z,
+        startZone.stagingPoint.x,
+        startZone.stagingPoint.z,
+        strictStartColliders,
+        HUMAN_COLLISION_RADIUS,
+      )
+    ) {
+      return { waypoints: [], blocked: true };
     }
-    if (u === -1 || u === targetIdx) {
-      break;
-    }
-    visited[u] = true;
-
-    for (let v = 0; v < n; v += 1) {
-      if (visited[v] || v === u) continue;
-      const edgeLen = Math.hypot(nodes[v].x - nodes[u].x, nodes[v].z - nodes[u].z);
-      if (dist[u] + edgeLen >= dist[v]) continue;
-
-      const obsForEdge =
-        u === startIdx && v === targetIdx
-          ? segObsStartEnd
-          : u === startIdx
-            ? segObsStart
-            : v === targetIdx
-              ? segObsEnd
-              : segObsMid;
-
-      if (
-        isSegmentClearOfObstacles(
-          nodes[u].x,
-          nodes[u].z,
-          nodes[v].x,
-          nodes[v].z,
-          obsForEdge,
-          HUMAN_COLLISION_RADIUS,
-        )
-      ) {
-        dist[v] = dist[u] + edgeLen;
-        prev[v] = u;
-      }
-    }
+    walkStart = { ...startZone.stagingPoint };
   }
 
-  if (!Number.isFinite(dist[targetIdx])) {
-    return { waypoints: [], blocked: true };
+  // 2) Stage outside any end interactive furniture so walking segments stay 100% furniture-free
+  let walkEnd: Waypoint2D = { x: targetPoint.x, z: targetPoint.z };
+  if (endZone !== null) {
+    if (
+      !isSegmentClearOfColliders(
+        endZone.stagingPoint.x,
+        endZone.stagingPoint.z,
+        targetPoint.x,
+        targetPoint.z,
+        strictEndColliders,
+        HUMAN_COLLISION_RADIUS,
+      )
+    ) {
+      return { waypoints: [], blocked: true };
+    }
+    walkEnd = { ...endZone.stagingPoint };
   }
 
-  // Reconstruct verified collision-free polyline (excluding start node 0)
-  const rawChain: Waypoint2D[] = [];
-  let cursor = targetIdx;
-  while (cursor !== -1 && cursor !== startIdx) {
-    rawChain.push(nodes[cursor]);
-    cursor = prev[cursor];
-  }
-  rawChain.reverse();
-
-  // Deduplicate near-identical points while always preserving final targetPoint
   const waypoints: Waypoint2D[] = [];
-  for (let i = 0; i < rawChain.length; i += 1) {
-    const pt = rawChain[i];
-    const isLast = i === rawChain.length - 1;
-    const prevPt = waypoints.length > 0 ? waypoints[waypoints.length - 1] : currentPos;
-    if (isLast || Math.hypot(pt.x - prevPt.x, pt.z - prevPt.z) > 0.08) {
-      waypoints.push({ x: pt.x, z: pt.z });
+  if (
+    startZone !== null &&
+    Math.hypot(
+      walkStart.x - currentPos.x,
+      walkStart.z - currentPos.z,
+    ) > 0.04
+  ) {
+    waypoints.push({
+      x: walkStart.x,
+      z: walkStart.z,
+      transition: 'dismount',
+    });
+  }
+
+  const walkDist = Math.hypot(walkEnd.x - walkStart.x, walkEnd.z - walkStart.z);
+  if (walkDist > 0.04) {
+    const nodes: Array<{ x: number; z: number }> = [
+      walkStart,
+      ...CORRIDOR_SPINE.map((p) => ({ x: p.x, z: p.z })),
+      { x: ROOM_STAND_ANCHORS.bedroom.x, z: ROOM_STAND_ANCHORS.bedroom.z },
+      { x: ROOM_STAND_ANCHORS.study.x, z: ROOM_STAND_ANCHORS.study.z },
+      { x: ROOM_STAND_ANCHORS.entryway.x, z: ROOM_STAND_ANCHORS.entryway.z },
+      { x: ROOM_STAND_ANCHORS.living.x, z: ROOM_STAND_ANCHORS.living.z },
+      { x: ROOM_STAND_ANCHORS.garage.x, z: ROOM_STAND_ANCHORS.garage.z },
+      ...world.helperWaypoints,
+      walkEnd,
+    ];
+    const startIdx = 0;
+    const targetIdx = nodes.length - 1;
+    const n = nodes.length;
+    const dist = new Array<number>(n).fill(Number.POSITIVE_INFINITY);
+    const prev = new Array<number>(n).fill(-1);
+    const visited = new Array<boolean>(n).fill(false);
+    dist[startIdx] = 0;
+
+    for (let iter = 0; iter < n; iter += 1) {
+      let u = -1;
+      let bestD = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < n; i += 1) {
+        if (!visited[i] && dist[i] < bestD) {
+          bestD = dist[i];
+          u = i;
+        }
+      }
+      if (u === -1 || u === targetIdx) {
+        break;
+      }
+      visited[u] = true;
+
+      for (let v = 0; v < n; v += 1) {
+        if (visited[v] || v === u) continue;
+        const edgeLen = Math.hypot(
+          nodes[v].x - nodes[u].x,
+          nodes[v].z - nodes[u].z,
+        );
+        if (dist[u] + edgeLen >= dist[v]) continue;
+
+        if (
+          isSegmentClearOfColliders(
+            nodes[u].x,
+            nodes[u].z,
+            nodes[v].x,
+            nodes[v].z,
+            world.colliders,
+            HUMAN_COLLISION_RADIUS,
+          )
+        ) {
+          dist[v] = dist[u] + edgeLen;
+          prev[v] = u;
+        }
+      }
     }
+
+    if (!Number.isFinite(dist[targetIdx])) {
+      return { waypoints: [], blocked: true };
+    }
+
+    const rawChain: Array<{ x: number; z: number }> = [];
+    let cursor = targetIdx;
+    while (cursor !== -1 && cursor !== startIdx) {
+      rawChain.push(nodes[cursor]);
+      cursor = prev[cursor];
+    }
+    rawChain.reverse();
+
+    for (let i = 0; i < rawChain.length; i += 1) {
+      const pt = rawChain[i];
+      const isLastWalk = i === rawChain.length - 1;
+      const prevPt =
+        waypoints.length > 0 ? waypoints[waypoints.length - 1] : walkStart;
+      if (
+        (isLastWalk && endZone === null) ||
+        Math.hypot(pt.x - prevPt.x, pt.z - prevPt.z) > 0.08
+      ) {
+        waypoints.push({ x: pt.x, z: pt.z, transition: 'walk' });
+      }
+    }
+  }
+
+  if (endZone !== null) {
+    waypoints.push({
+      x: targetPoint.x,
+      z: targetPoint.z,
+      transition: 'mount',
+    });
   }
 
   return { waypoints, blocked: false };
@@ -702,6 +805,21 @@ export function resolveHumanPoseTarget(
       z: 2.88,
       facingYaw: Math.PI,
       poseKind: 'sitting_study',
+    };
+  }
+
+  // Living room L-sofa chaise lounge facing the living-room TV display screen
+  if (
+    room === 'living' &&
+    (human.activity === 'idle' || human.activity === 'walking')
+  ) {
+    const sofaPose = resolveSofaSittingPose();
+    return {
+      x: sofaPose.x,
+      y: sofaPose.y,
+      z: sofaPose.z,
+      facingYaw: sofaPose.facingYaw,
+      poseKind: 'sitting_sofa',
     };
   }
 
@@ -1125,20 +1243,27 @@ export function buildProceduralEntities(
     { location: 'home', tripStatus: 'parked' },
   );
 
-  // Human movement & pose interpolation state
+  // Human movement & pose interpolation state (start seated on living-room sofa facing TV)
+  const initialSofaPose = resolveSofaSittingPose();
   let humanPos = new Vector3(
-    ROOM_STAND_ANCHORS.living.x,
-    0.05,
-    ROOM_STAND_ANCHORS.living.z,
+    initialSofaPose.x,
+    initialSofaPose.y,
+    initialSofaPose.z,
   );
-  let humanYaw = ROOM_STAND_ANCHORS.living.yaw;
+  let humanYaw = initialSofaPose.facingYaw;
   let targetPose: HumanPoseTarget = {
-    x: ROOM_STAND_ANCHORS.living.x,
-    y: 0.05,
-    z: ROOM_STAND_ANCHORS.living.z,
-    facingYaw: ROOM_STAND_ANCHORS.living.yaw,
-    poseKind: 'standing',
+    x: initialSofaPose.x,
+    y: initialSofaPose.y,
+    z: initialSofaPose.z,
+    facingYaw: initialSofaPose.facingYaw,
+    poseKind: 'sitting_sofa',
   };
+  let runtimeCollisionWorld: SceneCollisionWorld = createSceneCollisionWorld({
+    walls: APARTMENT_WALL_OBSTACLES,
+    furniture: APARTMENT_FURNITURE_OBSTACLES,
+    parkedCar: PARKED_CAR_OBSTACLE_2D,
+    collisionRadius: HUMAN_COLLISION_RADIUS,
+  });
   let waypointQueue: Waypoint2D[] = [];
   let activePlannedTargetKey = '';
   let pathBlocked = false;
@@ -1178,6 +1303,20 @@ export function buildProceduralEntities(
       leftArm.rotation.x = -stride * 0.72;
       rightArm.rotation.x = stride * 0.72;
       humanRing.visible = true;
+      return;
+    }
+
+    if (poseKind === 'sitting_sofa') {
+      // Relaxed seating on living-room sofa chaise facing TV screen
+      const sofaPose = resolveSofaSittingPose();
+      const breath = Math.sin(elapsedSeconds * 1.9) * 0.012;
+      humanBodyPivot.position.set(0, sofaPose.pivotY + breath, 0);
+      humanBodyPivot.rotation.set(-0.08, 0, 0);
+      leftLeg.rotation.x = -1.32;
+      rightLeg.rotation.x = -1.32;
+      leftArm.rotation.x = -0.58 + Math.sin(elapsedSeconds * 1.3) * 0.04;
+      rightArm.rotation.x = -0.58 - Math.sin(elapsedSeconds * 1.3) * 0.04;
+      humanRing.visible = false;
       return;
     }
 
@@ -1336,6 +1475,12 @@ export function buildProceduralEntities(
 
       // ADV-01 idempotency guard: if target intent hasn't changed and human didn't just appear,
       // preserve the active doorway waypoint queue without interrupting or collapsing it.
+      runtimeCollisionWorld = createSceneCollisionWorld({
+        walls: APARTMENT_WALL_OBSTACLES,
+        furniture: APARTMENT_FURNITURE_OBSTACLES,
+        parkedCar: car.location !== 'away' ? PARKED_CAR_OBSTACLE_2D : null,
+        collisionRadius: HUMAN_COLLISION_RADIUS,
+      });
       if (justExitedCarOrHidden || nextTargetKey !== activePlannedTargetKey) {
         activePlannedTargetKey = nextTargetKey;
         const validated = planValidatedWaypointsFromPosition(
@@ -1376,28 +1521,62 @@ export function buildProceduralEntities(
         ? Math.min(dtSeconds, 0.25)
         : 0;
 
-    // 1. Update Standing Human Walking Interpolation & Pose Animation
+    // 1. Update Standing Human Walking Interpolation, Runtime Collision Guard & Pose Animation
     if (humanRoot.visible) {
       let isWalking = false;
+      let activeTransition: Waypoint2D['transition'] = 'walk';
       if (waypointQueue.length > 0 && safeDt > 0) {
         const walkSpeed = 3.4; // grid units / sec
         let remainingMove = walkSpeed * safeDt;
 
         while (waypointQueue.length > 0 && remainingMove > 0) {
           const next = waypointQueue[0];
+          activeTransition = next.transition ?? 'walk';
           const dx = next.x - humanPos.x;
           const dz = next.z - humanPos.z;
           const dist = Math.hypot(dx, dz);
 
           if (dist <= remainingMove) {
-            humanPos.x = next.x;
-            humanPos.z = next.z;
+            if (activeTransition === 'walk') {
+              const guarded = resolveStepAgainstColliders(
+                humanPos.x,
+                humanPos.z,
+                next.x,
+                next.z,
+                runtimeCollisionWorld.colliders,
+                HUMAN_COLLISION_RADIUS * 0.9,
+              );
+              humanPos.x = guarded.x;
+              humanPos.z = guarded.z;
+              if (guarded.collided) {
+                remainingMove = 0;
+                break;
+              }
+            } else {
+              humanPos.x = next.x;
+              humanPos.z = next.z;
+            }
             remainingMove -= dist;
             waypointQueue.shift();
           } else {
             const ratio = remainingMove / dist;
-            humanPos.x += dx * ratio;
-            humanPos.z += dz * ratio;
+            const candX = humanPos.x + dx * ratio;
+            const candZ = humanPos.z + dz * ratio;
+            if (activeTransition === 'walk') {
+              const guarded = resolveStepAgainstColliders(
+                humanPos.x,
+                humanPos.z,
+                candX,
+                candZ,
+                runtimeCollisionWorld.colliders,
+                HUMAN_COLLISION_RADIUS * 0.9,
+              );
+              humanPos.x = guarded.x;
+              humanPos.z = guarded.z;
+            } else {
+              humanPos.x = candX;
+              humanPos.z = candZ;
+            }
             const desiredYaw = Math.atan2(dx, dz);
             humanYaw += normalizeAngleDelta(desiredYaw - humanYaw) * Math.min(1, safeDt * 12);
             remainingMove = 0;
@@ -1409,7 +1588,9 @@ export function buildProceduralEntities(
       if (waypointQueue.length > 0) {
         isWalking = true;
         walkCyclePhase += safeDt * 10.5;
-        humanPos.y = 0.05;
+        const stepGoalY =
+          activeTransition === 'mount' ? targetPose.y : 0.05;
+        humanPos.y += (stepGoalY - humanPos.y) * Math.min(1, safeDt * 12 || 1);
       } else {
         humanPos.y += (targetPose.y - humanPos.y) * Math.min(1, safeDt * 12 || 1);
         humanYaw +=
@@ -1484,7 +1665,14 @@ export function buildProceduralEntities(
 
     // Update label anchors cleanly
     if (humanRoot.visible) {
-      humanLabelAnchor.set(humanPos.x, humanPos.y + 1.85, humanPos.z);
+      const labelHeadOffset =
+        targetPose.poseKind === 'sitting_sofa' ||
+        targetPose.poseKind === 'sitting_study'
+          ? 1.38
+          : targetPose.poseKind === 'lying_bed'
+            ? 0.95
+            : 1.85;
+      humanLabelAnchor.set(humanPos.x, humanPos.y + labelHeadOffset, humanPos.z);
     } else if (seatedOccupantGroup.visible) {
       humanLabelAnchor.set(carX, 1.65, PARKED_CAR_Z);
     }

@@ -15,6 +15,7 @@ import {
 
 export const DEFAULT_CAMERA_FOV_DEG = 34;
 export const BASE_CAMERA_DISTANCE = 25;
+export const REFERENCE_FIT_ASPECT = 1.33;
 export const DEFAULT_CAMERA_TARGET_Y = 0.6;
 export const DEFAULT_CAMERA_YAW_DEG = 45;
 export const DEFAULT_CAMERA_PITCH_DEG = 45;
@@ -44,6 +45,7 @@ export interface Camera3DBounds {
   minZoom?: number;
   maxZoom?: number;
   baseDistance?: number;
+  viewportAspect?: number;
 }
 
 export interface Camera3DPose {
@@ -59,6 +61,25 @@ export interface Camera3DPose {
 }
 
 const DEG_TO_RAD = Math.PI / 180;
+
+/**
+ * Keeps full 3D apartment width visible on narrow portrait viewports (e.g. 320x568, 390x844)
+ * by scaling camera baseDistance inversely when viewportAspect < REFERENCE_FIT_ASPECT.
+ * Landscape / PC viewports (>= REFERENCE_FIT_ASPECT) and omitted aspect stay at 1.0x.
+ */
+export function computeAspectFitDistanceMultiplier(viewportAspect?: number): number {
+  if (
+    typeof viewportAspect !== 'number' ||
+    !Number.isFinite(viewportAspect) ||
+    viewportAspect <= 0
+  ) {
+    return 1;
+  }
+  if (viewportAspect >= REFERENCE_FIT_ASPECT) {
+    return 1;
+  }
+  return Math.min(2.85, REFERENCE_FIT_ASPECT / viewportAspect);
+}
 
 function sanitizeZoomBounds(bounds?: Camera3DBounds): {
   minZoom: number;
@@ -77,12 +98,14 @@ function sanitizeZoomBounds(bounds?: Camera3DBounds): {
     bounds.maxZoom >= minZoom
       ? bounds.maxZoom
       : Math.max(minZoom, 2.4);
-  const baseDistance =
+  const rawBaseDistance =
     typeof bounds?.baseDistance === 'number' &&
     Number.isFinite(bounds.baseDistance) &&
     bounds.baseDistance > 0
       ? bounds.baseDistance
       : BASE_CAMERA_DISTANCE;
+  const baseDistance =
+    rawBaseDistance * computeAspectFitDistanceMultiplier(bounds?.viewportAspect);
   return { minZoom, maxZoom, baseDistance };
 }
 
