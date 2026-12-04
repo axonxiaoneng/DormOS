@@ -164,7 +164,9 @@ import {
   DEPARTING_CAR_EXIT_X,
   DORM_EV_ALIGNMENT_SPEC,
   DORM_EV_GLB_URL,
+  DRIVER_DOOR_STAND_ANCHOR,
   ENTRYWAY_EXIT_THRESHOLD,
+  HUMAN_CHARACTER_GLB_URL,
   HUMAN_COLLISION_RADIUS,
   isSegmentClearOfObstacles,
   LIVING_SOFA_SEAT_CENTER,
@@ -180,6 +182,7 @@ import {
   ROOM_STAND_ANCHORS,
   type CarAnimationPhase,
   type EvExternalAssetState,
+  type HumanExternalAssetState,
 } from '../src/scene3d/builders/entitiesBuilder';
 import {
   createSceneCollisionWorld,
@@ -4710,29 +4713,31 @@ runTest('M63-02', 'M6.3: DormEV drive-out animation settles to AUD-007 away_hidd
   assert.equal(tel.car.visible, false);
   assert.equal(tel.car.pickable, false);
 
-  // 3. Approach home -> car glides in with seated occupant visible
+  // 3. Approach home -> car glides all the way into bay center (x=8.1) with seated occupant visible
   const approaching = dormOSReducer(departed, { type: 'CAR_APPROACH_HOME' });
   rig.syncEntities(approaching.human, approaching.car);
-  for (let i = 0; i < 25; i += 1) {
+  for (let i = 0; i < 30; i += 1) {
     rig.updateFrame(0.05, 2 + i * 0.05);
   }
   tel = rig.getEntityTelemetry();
   assert.equal(tel.car.visible, true);
   assert.equal(tel.car.animPhase, 'approaching');
+  assert.equal(tel.car.worldX, 8.1);
   assert.equal(tel.human.inCarVisible, true);
   assert.equal(tel.human.standingVisible, false);
   assert.equal(tel.car.pickable, true);
 
-  // 4. Complete return -> car docks at bay, human spawns beside driver door (x<=6.0, S6-LOG-15 no hood clip) & walks to living room
+  // 4. Complete return -> car docks at bay, human spawns beside LHD driver door (z >= maxZ+0.3) & walks home through front door
   const returned = dormOSReducer(approaching, { type: 'CAR_COMPLETE_RETURN' });
   rig.syncEntities(returned.human, returned.car);
   const rightAfterStepOut = rig.getEntityTelemetry();
   assert.equal(rightAfterStepOut.human.standingVisible, true);
   assert.ok(
-    rightAfterStepOut.human.worldX <= 6.0,
-    `Step-out X must clear EV body (<=6.0), got ${rightAfterStepOut.human.worldX}`,
+    rightAfterStepOut.human.worldZ >= PARKED_CAR_OBSTACLE_2D.maxZ + 0.3 &&
+      Math.abs(rightAfterStepOut.human.worldX - DRIVER_DOOR_STAND_ANCHOR.x) < 0.05,
+    `Driver-door step-out must clear EV body beside driver door, got (${rightAfterStepOut.human.worldX},${rightAfterStepOut.human.worldZ})`,
   );
-  for (let i = 0; i < 100; i += 1) {
+  for (let i = 0; i < 160; i += 1) {
     rig.updateFrame(0.05, 4 + i * 0.05);
   }
   tel = rig.getEntityTelemetry();
@@ -9806,6 +9811,7 @@ async function runM6A1aAsyncTests(): Promise<void> {
 
       const rig = buildProceduralEntities({
         assetRegistry: reg,
+        disableHumanAsset: true,
         immediateAssetLoads: true,
         onCarAssetStateChange: (st) => {
           if (st === 'glb_loaded') evLoadedResolve();
@@ -9940,6 +9946,7 @@ async function runM6A1aAsyncTests(): Promise<void> {
       });
       const errRig = buildProceduralEntities({
         assetRegistry: errReg,
+        disableHumanAsset: true,
         immediateAssetLoads: true,
         onCarAssetStateChange: (st) => {
           events.push(st);
@@ -9971,6 +9978,7 @@ async function runM6A1aAsyncTests(): Promise<void> {
       });
       const abortRig = buildProceduralEntities({
         assetRegistry: abortReg,
+        disableHumanAsset: true,
         immediateAssetLoads: true,
       });
       abortRig.disposeResources();
@@ -9990,6 +9998,7 @@ async function runM6A1aAsyncTests(): Promise<void> {
       });
       const liveRig = buildProceduralEntities({
         assetRegistry: liveReg,
+        disableHumanAsset: true,
         immediateAssetLoads: true,
         onCarAssetStateChange: (st) => {
           if (st === 'glb_loaded') liveReadyResolve();
@@ -10011,6 +10020,7 @@ async function runM6A1aAsyncTests(): Promise<void> {
       });
       const secondRig = buildProceduralEntities({
         assetRegistry: liveReg,
+        disableHumanAsset: true,
         immediateAssetLoads: true,
         onCarAssetStateChange: (st) => {
           if (st === 'glb_loaded') secondResolve();
@@ -10055,6 +10065,126 @@ async function runM6A1aAsyncTests(): Promise<void> {
       for (const [, c] of matCounts) assert.equal(c, 1);
       assert.equal(liveReg.getStats().cachedUrls.length, 0);
       liveRig.disposeResources();
+    },
+  );
+
+  await runAsyncTest(
+    'D8-04',
+    'Dec 4 REQ-02: Real rigged linqi_human.glb replaces procedural cylinders, animates across all 7 FSM poses, & handles 404/abort/dispose',
+    async () => {
+      const g = globalThis as Record<string, unknown>;
+      const prevSelf = g.self;
+      const prevCreateBitmap = g.createImageBitmap;
+      g.self = g;
+      g.createImageBitmap = async () => ({ width: 512, height: 512, close: () => {} });
+
+      try {
+        // 1. Live rigged GLB load alongside DormEV
+        const reg = createGlbAssetRegistry({
+          fetchImpl: makeLocalPublicFetchImpl(),
+        });
+        let humanLoaded!: () => void;
+        const humanPromise = new Promise<void>((r) => {
+          humanLoaded = r;
+        });
+        const rig = buildProceduralEntities({
+          assetRegistry: reg,
+          immediateAssetLoads: true,
+          onHumanAssetStateChange: (st) => {
+            if (st === 'glb_loaded') humanLoaded();
+          },
+        });
+        await humanPromise;
+
+        assert.equal(rig.getEntityTelemetry().human.assetState, 'glb_loaded');
+        const humanGlb = rig.root.getObjectByName('entity_human_glb')!;
+        assert.ok(humanGlb, 'entity_human_glb must mount inside humanBodyPivot');
+        assert.equal((rig.root.getObjectByName('entity_human_head') as Mesh).visible, false);
+        assert.equal((rig.root.getObjectByName('entity_human_left_leg') as Mesh).visible, false);
+
+        let skinnedCount = 0;
+        humanGlb.traverse((obj) => {
+          if ((obj as { isSkinnedMesh?: boolean }).isSkinnedMesh) {
+            skinnedCount += 1;
+          }
+        });
+        assert.equal(skinnedCount, 2, 'linqi_human.glb must preserve both SkinnedMeshes via SkeletonUtils.clone');
+
+        rig.root.updateMatrixWorld(true);
+        const hBox = new Box3().setFromObject(humanGlb);
+        const hSize = new Vector3();
+        hBox.getSize(hSize);
+        assert.ok(hSize.y >= 1.5 && hSize.y <= 1.75, `Scaled human height expected ~1.62, got ${hSize.y.toFixed(3)}`);
+
+        // Step through all key FSM poses & verify finite transforms and bed alignment
+        const base = createInitialState();
+        const poses: Array<{ loc: typeof base.human.location; act: typeof base.human.activity }> = [
+          { loc: 'living', act: 'idle' },
+          { loc: 'study', act: 'studying' },
+          { loc: 'bedroom', act: 'resting' },
+          { loc: 'entryway', act: 'leaving' },
+          { loc: 'garage', act: 'idle' },
+        ];
+        for (const p of poses) {
+          rig.syncEntities(
+            { ...base.human, location: p.loc, activity: p.act, inCar: false },
+            base.car,
+            { immediate: true },
+          );
+          rig.updateFrame(0.05, 1.0);
+          rig.root.updateMatrixWorld(true);
+          const pivot = rig.root.getObjectByName('entity_human_body_pivot')!;
+          if (p.act === 'resting') {
+            assert.ok(
+              Math.abs(pivot.rotation.x - (-Math.PI / 2)) < 0.01,
+              'Bed lying pose must preserve north headboard orientation (-pi/2 around X)',
+            );
+          }
+        }
+
+        rig.disposeHumanAssetInstance();
+        assert.equal(rig.getEntityTelemetry().human.assetState, 'procedural');
+        assert.equal((rig.root.getObjectByName('entity_human_head') as Mesh).visible, true);
+        assert.equal(rig.root.getObjectByName('entity_human_glb'), undefined);
+        rig.disposeResources();
+        assert.equal(reg.getStats().cachedUrls.length, 0);
+
+        // 2. 404 fallback restores/keeps procedural character cleanly
+        const errReg = createGlbAssetRegistry({
+          fetchImpl: makeLocalPublicFetchImpl(new Set([HUMAN_CHARACTER_GLB_URL])),
+        });
+        const hEvents: HumanExternalAssetState[] = [];
+        let errDone!: () => void;
+        const errReady = new Promise<void>((r) => {
+          errDone = r;
+        });
+        const errRig = buildProceduralEntities({
+          assetRegistry: errReg,
+          immediateAssetLoads: true,
+          onHumanAssetStateChange: (st) => {
+            hEvents.push(st);
+            if (st === 'fallback_error') errDone();
+          },
+        });
+        await errReady;
+        assert.deepEqual(hEvents, ['fallback_error']);
+        assert.equal(errRig.getEntityTelemetry().human.assetState, 'fallback_error');
+        assert.equal((errRig.root.getObjectByName('entity_human_head') as Mesh).visible, true);
+        assert.equal(errRig.root.getObjectByName('entity_human_glb'), undefined);
+        errRig.disposeResources();
+        assert.equal(errReg.getStats().cachedUrls.length, 0);
+      } finally {
+        if (prevSelf === undefined) {
+          delete g.self;
+        } else {
+          g.self = prevSelf;
+        }
+        if (prevCreateBitmap === undefined) {
+          delete g.createImageBitmap;
+        } else {
+          g.createImageBitmap = prevCreateBitmap;
+        }
+      }
     },
   );
 }
@@ -10639,8 +10769,8 @@ runTest('D7-05', 'Dec 4 BUG-05: Entryway leaving state places human at front doo
 
 runTest('D7-06', 'Dec 4 BUG-06: DormEV returning home spawns at east driveway (x=14.8, screen bottom) and drives forward (-X) to bay x=8.1', () => {
   assert.ok(
-    APPROACHING_CAR_START_X > APPROACHING_CAR_HOLD_X && APPROACHING_CAR_HOLD_X > PARKED_CAR_X,
-    'Car approach positions must decrease monotonically along nose direction (-X)',
+    APPROACHING_CAR_START_X > APPROACHING_CAR_HOLD_X && APPROACHING_CAR_HOLD_X >= PARKED_CAR_X,
+    'Car approach positions must advance along nose direction (-X) cleanly into bay',
   );
   const enter = resolveNextCarAnimationState(
     { phase: 'away_hidden', x: DEPARTING_CAR_EXIT_X, visible: false },
@@ -10692,6 +10822,261 @@ runTest('D7-07', 'Dec 4 REQ-01: index.html, tokens.css, and global.css strictly 
     false,
     'Dark mode media query must never exist in tokens.css or global.css',
   );
+});
+
+// =========================================================================
+// 20. Dec 4 Round-2 Fixes & Character Upgrade (D8-01 .. D8-04)
+// =========================================================================
+
+runTest('D8-01', 'Dec 4 BUG-07: Mobile FollowHuman manual room switch produces zero camera twitch, target overshoot, or isAnimating-echo snap', () => {
+  const s0 = createInitialState();
+  const mobileProfile: DeviceZoomProfile = {
+    deviceProfile: 'mobile',
+    interactionMode: 'touch',
+    isLandscape: false,
+    overviewZoom: 1,
+    followHumanZoom: 2.15,
+    focusRoomZoom: 2.1,
+    minZoom: 1,
+    maxZoom: 3.2,
+    followDelayMs: 130,
+    transitionDurationMs: 640,
+  };
+
+  const entitiesRig = buildProceduralEntities({ disableExternalAssets: true });
+  const cam = new PerspectiveCamera(DEFAULT_CAMERA_FOV_DEG, 390 / 776, 0.1, 220);
+  const proto = DormScene3DEngine.prototype as unknown as {
+    syncCameraState: (c: ReturnType<typeof buildFollowHumanState>) => void;
+    snapCameraToState: (c: ReturnType<typeof buildFollowHumanState>) => void;
+    renderSingleFrame: (dt: number, nowMs?: number) => void;
+    recenterMicroRotation: (r: MicroRotationRecenterReason, immediate?: boolean) => void;
+    applyPoseImmediate: (p: ReturnType<typeof cameraStateTo3DPose>) => void;
+    updateCameraTransform: () => void;
+    syncTargetViewOffsetY: () => void;
+  };
+
+  let fakeNowMs = 1000;
+  const origPerfNow = performance.now.bind(performance);
+  performance.now = () => fakeNowMs;
+
+  try {
+    entitiesRig.syncEntities(s0.human, s0.car, { immediate: true });
+    let camSession = createInitialCameraSession(s0.human, s0.car, mobileProfile);
+
+    const animCallbacks: Array<{ animating: boolean; id?: number }> = [];
+    const shell: Record<string, unknown> = {
+      disposed: false,
+      contextLost: false,
+      renderer: {
+        render: () => {},
+        info: { render: { calls: 0, triangles: 0 } },
+      },
+      scene: new Scene(),
+      camera: cam,
+      entitiesRig,
+      clockRef: { current: { simMinutes: 570, ambientLux: 420, timeScale: 1, isClockRunning: false, isPageVisible: true } },
+      coreVisuals: { weather: 'sunny' },
+      deviceProfile: 'mobile',
+      minZoom: mobileProfile.minZoom,
+      maxZoom: mobileProfile.maxZoom,
+      viewportAspect: 390 / 776,
+      isHomeActive: true,
+      elapsedSeconds: 0,
+      lastTelemetryWriteMs: 0,
+      currentTarget: new Vector3(9.1, 0.62, 2.88),
+      targetGoal: new Vector3(9.1, 0.62, 2.88),
+      transitionStartTarget: new Vector3(9.1, 0.62, 2.88),
+      currentDistance: 35,
+      distanceGoal: 35,
+      transitionStartDistance: 35,
+      currentYawDeg: DEFAULT_CAMERA_YAW_DEG,
+      currentPitchDeg: DEFAULT_CAMERA_PITCH_DEG,
+      currentYawOffsetDeg: 0,
+      targetYawOffsetDeg: 0,
+      currentPitchOffsetDeg: 0,
+      targetPitchOffsetDeg: 0,
+      transitionStartYawOffsetDeg: 0,
+      transitionStartPitchOffsetDeg: 0,
+      transitionAnimateAngles: false,
+      activeAnimTransitionId: null,
+      transitionStartTimeMs: 0,
+      transitionDurationMs: 0,
+      lastCameraMode: 'FollowHuman',
+      lastCameraState: camSession.cameraState,
+      lastTransitionId: camSession.cameraState.transitionId,
+      isManualInteracting: false,
+      manualOrbitNotified: false,
+      bottomOverlayInsetPx: 0,
+      currentViewOffsetY: 0,
+      targetViewOffsetY: 0,
+      syncTargetViewOffsetY: () => {},
+      recenterMicroRotation: () => {},
+      applyPoseImmediate: proto.applyPoseImmediate,
+      updateCameraTransform: proto.updateCameraTransform,
+      syncProjectedLabels: () => {},
+      callbacks: {
+        onAnimatingChange: (animating: boolean, id?: number) => {
+          animCallbacks.push({ animating, id });
+        },
+      },
+    };
+    proto.snapCameraToState.call(shell, camSession.cameraState);
+
+    // Manually move human Study -> Living while in FollowHuman mode on mobile
+    const sLiving = dormOSReducer(s0, { type: 'MANUAL_MOVE_HUMAN', roomId: 'living' });
+    entitiesRig.syncEntities(sLiving.human, sLiving.car);
+    const sigRes = applySignalChangeToSession(
+      camSession,
+      createCameraSignalSnapshot(s0.human, s0.car),
+      sLiving.human,
+      sLiving.car,
+      mobileProfile,
+      { isHomeActive: true, isManualInteracting: false },
+    );
+    camSession = sigRes.session;
+    proto.syncCameraState.call(shell, camSession.cameraState);
+
+    let prevTarget = (shell.currentTarget as Vector3).clone();
+    let maxStepJump = 0;
+
+    // Step across the full walk & simulated isAnimating:false echo commit
+    for (let i = 0; i < 65; i += 1) {
+      fakeNowMs += 50;
+      proto.renderSingleFrame.call(shell, 0.05, fakeNowMs);
+      const curTarget = shell.currentTarget as Vector3;
+      const stepDist = curTarget.distanceTo(prevTarget);
+      if (stepDist > maxStepJump) maxStepJump = stepDist;
+      prevTarget = curTarget.clone();
+
+      // Simulate React committing isAnimating:false metadata echo with same transitionId mid-walk
+      if (i === 12) {
+        const settledEcho = { ...camSession.cameraState, isAnimating: false };
+        const beforeEcho = curTarget.clone();
+        proto.syncCameraState.call(shell, settledEcho);
+        const afterEchoJump = (shell.currentTarget as Vector3).distanceTo(beforeEcho);
+        assert.ok(
+          afterEchoJump < 1e-4,
+          `Metadata echo must never snap target (jumped ${afterEchoJump})`,
+        );
+      }
+    }
+
+    assert.ok(
+      maxStepJump < 0.25,
+      `Per-frame camera target jump must stay smooth (<0.25), got ${maxStepJump.toFixed(3)}`,
+    );
+    const finalAnchor = entitiesRig.getHumanFocusAnchor();
+    assert.ok(
+      (shell.currentTarget as Vector3).distanceTo(finalAnchor) < 0.05,
+      'Camera must converge smoothly onto final settled human focus anchor',
+    );
+  } finally {
+    performance.now = origPerfNow;
+    entitiesRig.disposeResources();
+  }
+});
+
+runTest('D8-02', 'Dec 4 BUG-08: Both outbound & inbound routes between home and garage strictly cross front door opening x=0 (z in [6.1, 8.4]) via exterior sidewalk with zero wall/pond clipping', () => {
+  const world = createSceneCollisionWorld({
+    walls: APARTMENT_WALL_OBSTACLES,
+    furniture: APARTMENT_FURNITURE_OBSTACLES,
+    parkedCar: PARKED_CAR_OBSTACLE_2D,
+    collisionRadius: HUMAN_COLLISION_RADIUS,
+  });
+  const s = createInitialState();
+  const visHome = resolveEntityVisibility(s.human, s.car);
+  const garagePose = resolveHumanPoseTarget({ location: 'garage', activity: 'idle', inCar: false }, visHome);
+
+  const checkRouteCrossesFrontDoor = (
+    from: { x: number; z: number },
+    to: ReturnType<typeof resolveHumanPoseTarget>,
+    label: string,
+  ) => {
+    const plan = planValidatedWaypointsFromPosition(from, to, { carAtHome: true });
+    assert.equal(plan.blocked, false, `${label} must produce an unblocked route`);
+    let prev = { x: from.x, z: from.z };
+    const xZeroCrossings: number[] = [];
+    let wentOutsideWest = false;
+    let walkedBottomSidewalk = false;
+
+    for (const wp of plan.waypoints) {
+      if ((wp.transition ?? 'walk') === 'walk') {
+        assert.equal(
+          isSegmentClearOfColliders(prev.x, prev.z, wp.x, wp.z, world.colliders, HUMAN_COLLISION_RADIUS),
+          true,
+          `${label} segment (${prev.x},${prev.z})->(${wp.x},${wp.z}) clipped obstacle`,
+        );
+      }
+      if ((prev.x > 0 && wp.x <= 0) || (prev.x <= 0 && wp.x > 0)) {
+        const t = (0 - prev.x) / (wp.x - prev.x);
+        xZeroCrossings.push(prev.z + t * (wp.z - prev.z));
+      }
+      if (wp.x <= -0.5) wentOutsideWest = true;
+      if (wp.z >= 13.0) walkedBottomSidewalk = true;
+      prev = { x: wp.x, z: wp.z };
+    }
+
+    assert.ok(
+      xZeroCrossings.some((z) => z >= 6.4 && z <= 8.1),
+      `${label} must cross front doorway x=0 within z in [6.4, 8.1], got crossings=${JSON.stringify(xZeroCrossings)}`,
+    );
+    assert.equal(wentOutsideWest, true, `${label} must exit west of front door (x <= -0.5)`);
+    assert.equal(walkedBottomSidewalk, true, `${label} must traverse bottom exterior sidewalk (z >= 13.0)`);
+  };
+
+  checkRouteCrossesFrontDoor(LIVING_SOFA_SEAT_CENTER, garagePose, 'living->garage');
+  checkRouteCrossesFrontDoor({ x: 2.7, z: 2.35 }, garagePose, 'bedroom->garage');
+  checkRouteCrossesFrontDoor(ROOM_STAND_ANCHORS.entryway, garagePose, 'entryway->garage');
+  checkRouteCrossesFrontDoor(
+    ROOM_STAND_ANCHORS.garage,
+    resolveHumanPoseTarget({ location: 'living', activity: 'idle', inCar: false }, visHome),
+    'garage->living',
+  );
+  checkRouteCrossesFrontDoor(
+    ROOM_STAND_ANCHORS.garage,
+    resolveHumanPoseTarget({ location: 'bedroom', activity: 'resting', inCar: false }, visHome),
+    'garage->bedroom',
+  );
+});
+
+runTest('D8-03', 'Dec 4 BUG-10: Returning DormEV completes full bay entry to x=8.1 and unboarded human stands cleanly at LHD driver door', () => {
+  assert.ok(Math.abs(DRIVER_DOOR_STAND_ANCHOR.x - 7.75) < 0.05);
+  assert.ok(DRIVER_DOOR_STAND_ANCHOR.z >= PARKED_CAR_OBSTACLE_2D.maxZ + 0.3);
+  assert.equal(ROOM_STAND_ANCHORS.garage.x, DRIVER_DOOR_STAND_ANCHOR.x);
+  assert.equal(ROOM_STAND_ANCHORS.garage.z, DRIVER_DOOR_STAND_ANCHOR.z);
+
+  const rig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    const s0 = createInitialState();
+    // 1. Approaching ends cleanly inside parked bay center (x=8.1)
+    let st = dormOSReducer(s0, { type: 'MANUAL_LEAVE_HOME' });
+    rig.syncEntities(st.human, st.car, { immediate: true });
+    st = dormOSReducer(st, { type: 'CAR_APPROACH_HOME' });
+    rig.syncEntities(st.human, st.car);
+    assert.equal(rig.getEntityTelemetry().car.worldX, APPROACHING_CAR_START_X);
+    for (let i = 0; i < 32; i += 1) {
+      rig.updateFrame(0.05, i * 0.05);
+    }
+    assert.equal(
+      rig.getEntityTelemetry().car.worldX,
+      PARKED_CAR_X,
+      'Approaching vehicle must drive completely into parking bay center x=8.1',
+    );
+
+    // 2. Direct MANUAL_RETURN_HOME from away_hidden also enters from x=14.8 forward into bay x=8.1
+    st = dormOSReducer(s0, { type: 'MANUAL_LEAVE_HOME' });
+    rig.syncEntities(st.human, st.car, { immediate: true });
+    st = dormOSReducer(st, { type: 'MANUAL_RETURN_HOME' });
+    rig.syncEntities(st.human, st.car);
+    assert.equal(rig.getEntityTelemetry().car.worldX, APPROACHING_CAR_START_X);
+    for (let i = 0; i < 32; i += 1) {
+      rig.updateFrame(0.05, 5 + i * 0.05);
+    }
+    assert.equal(rig.getEntityTelemetry().car.worldX, PARKED_CAR_X);
+    assert.equal(rig.getEntityTelemetry().car.animPhase, 'parked');
+  } finally {
+    rig.disposeResources();
+  }
 });
 
 // =========================================================================

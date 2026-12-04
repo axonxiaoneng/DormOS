@@ -1,4 +1,8 @@
 import {
+  AnimationAction,
+  AnimationClip,
+  AnimationMixer,
+  Box3,
   BoxGeometry,
   BufferGeometry,
   CatmullRomCurve3,
@@ -7,6 +11,8 @@ import {
   Group,
   InstancedMesh,
   Light,
+  LoopOnce,
+  LoopRepeat,
   Material,
   Matrix4,
   Mesh,
@@ -151,7 +157,14 @@ export type EvExternalAssetState =
   | 'glb_loaded'
   | 'fallback_error';
 
+export type HumanExternalAssetState =
+  | 'procedural'
+  | 'loading'
+  | 'glb_loaded'
+  | 'fallback_error';
+
 export const DORM_EV_GLB_URL = './models/vehicles/dorm_ev_aero.glb';
+export const HUMAN_CHARACTER_GLB_URL = './models/characters/linqi_human.glb';
 
 export const DORM_EV_ALIGNMENT_SPEC: GlbAlignmentSpec = {
   maxSize: [3.56, 1.28, 1.54],
@@ -179,10 +192,14 @@ export interface EntitiesBuilderOptions extends ProceduralBuilderOptions {
   ) => Promise<LoadGlbResult>;
   /** Disable automatic browser GLB upgrade (procedural-only fallback) */
   disableExternalAssets?: boolean;
+  /** Disable only the external human character GLB (used by single-asset car isolation tests) */
+  disableHumanAsset?: boolean;
   /** Execute GLB load immediately without staggered delay */
   immediateAssetLoads?: boolean;
   /** Invoked whenever DormEV GLB transitions state */
   onCarAssetStateChange?: (state: EvExternalAssetState) => void;
+  /** Invoked whenever virtual human character GLB transitions state */
+  onHumanAssetStateChange?: (state: HumanExternalAssetState) => void;
 }
 
 export interface EntityVisualTelemetry {
@@ -200,6 +217,7 @@ export interface EntityVisualTelemetry {
     worldZ: number;
     remainingWaypoints: number;
     pathBlocked: boolean;
+    assetState: HumanExternalAssetState;
   };
   car: {
     location: CarState['location'];
@@ -235,6 +253,7 @@ export interface ProceduralEntitiesRig {
   getHumanTargetFocusAnchor: () => Vector3;
   getCarLabelAnchor: () => Vector3;
   disposeCarAssetInstance: () => void;
+  disposeHumanAssetInstance: () => void;
   disposeResources: (
     seenMaterials?: Set<Material>,
     seenTextures?: Set<Texture>,
@@ -251,8 +270,14 @@ export interface ProceduralEntitiesRig {
 export const PARKED_CAR_X = 8.1;
 export const PARKED_CAR_Z = 11.2;
 export const APPROACHING_CAR_START_X = 14.8;
-export const APPROACHING_CAR_HOLD_X = 9.85;
+export const APPROACHING_CAR_HOLD_X = PARKED_CAR_X;
 export const DEPARTING_CAR_EXIT_X = -2.4;
+
+export const DRIVER_DOOR_STAND_ANCHOR = {
+  x: 7.75,
+  z: 12.5,
+  yaw: Math.PI,
+} as const;
 
 export const ENTRYWAY_EXIT_THRESHOLD = {
   x: 0.52,
@@ -260,8 +285,14 @@ export const ENTRYWAY_EXIT_THRESHOLD = {
   z: 7.25,
   yaw: -Math.PI / 2,
 } as const;
-export const ENTRYWAY_TRANSIT_NODE: Waypoint2D = { x: 1.55, z: 7.55 };
-export const ENTRYWAY_EXIT_WALKWAY: Waypoint2D = { x: 1.85, z: 9.45 };
+export const ENTRYWAY_TRANSIT_NODE: Waypoint2D = { x: 1.55, z: 7.45 };
+export const ENTRYWAY_DOOR_INSIDE: Waypoint2D = { x: 0.85, z: 7.45 };
+export const ENTRYWAY_DOOR_THRESHOLD: Waypoint2D = { x: 0.0, z: 7.45 };
+export const ENTRYWAY_DOOR_OUTSIDE: Waypoint2D = { x: -0.85, z: 7.45 };
+export const EXTERIOR_SW_CORNER: Waypoint2D = { x: -0.85, z: 13.45 };
+export const EXTERIOR_SOUTH_MID: Waypoint2D = { x: 5.55, z: 13.45 };
+export const EXTERIOR_GARAGE_WALKWAY: Waypoint2D = { x: 7.75, z: 13.45 };
+export const ENTRYWAY_EXIT_WALKWAY: Waypoint2D = { x: -0.85, z: 13.45 };
 
 // Stylized human torso/shoulder half-width ~0.28 grid units (plus safety clearance checked in M63-01)
 export const HUMAN_COLLISION_RADIUS = 0.28;
@@ -280,7 +311,11 @@ export const ROOM_STAND_ANCHORS: Record<RoomId, { x: number; z: number; yaw: num
   bedroom: { x: 3.1, z: 4.15, yaw: 0 },
   study: { x: 9.1, z: 3.95, yaw: Math.PI },
   entryway: { x: 2.05, z: 7.25, yaw: -Math.PI / 2 },
-  garage: { x: 5.55, z: 11.05, yaw: Math.PI / 2 },
+  garage: {
+    x: DRIVER_DOOR_STAND_ANCHOR.x,
+    z: DRIVER_DOOR_STAND_ANCHOR.z,
+    yaw: DRIVER_DOOR_STAND_ANCHOR.yaw,
+  },
 };
 
 // Doorway & furniture-free circulation spine aligned 1:1 with apartmentBuilder.ts geometry:
@@ -326,15 +361,20 @@ function normalizeRoomId(loc: HumanLocationId): RoomId {
 }
 
 export function isGarageZonePoint(p: Pick<Waypoint2D, 'x' | 'z'>): boolean {
-  return p.z >= 9.65 && p.x >= 4.5;
+  return p.x < -0.11 || p.z >= 10.0;
 }
 
 export function isIndoorNonEntrywayPoint(p: Pick<Waypoint2D, 'x' | 'z'>): boolean {
-  return p.z < 5.0 || (p.z < 9.15 && p.x >= 4.02);
+  return p.x >= 0.11 && p.z < 10.0;
 }
 
-function isIndoorNonEntrywayRoom(room: RoomId): boolean {
-  return room === 'living' || room === 'bedroom' || room === 'study';
+function isIndoorRoom(room: RoomId): boolean {
+  return (
+    room === 'living' ||
+    room === 'bedroom' ||
+    room === 'study' ||
+    room === 'entryway'
+  );
 }
 
 /**
@@ -378,47 +418,54 @@ export function planHumanWaypoints(
     return pts;
   }
 
-  // BUG-04: Indoor rooms <-> Garage MUST walk through Entryway & front exit walkway
-  if (isIndoorNonEntrywayRoom(from) && to === 'garage') {
+  // BUG-08: Any indoor room <-> Garage MUST pass physically through the front Entryway door (x=0, z=7.45)
+  // and walk along the exterior front garden sidewalk around eco terrace to the EV!
+  if (isIndoorRoom(from) && to === 'garage') {
     if (from === 'study') {
       push(STUDY_DOOR);
       push(EAST_AISLE_NORTH);
       push(EAST_AISLE_SOUTH);
       push(SOUTH_HUB);
       push(SW_CORNER);
+      push(ENTRYWAY_DOOR);
     } else if (from === 'bedroom') {
       push(BEDROOM_INSIDE);
       push(BEDROOM_DOOR);
       push(WEST_AISLE_MID);
-    } else {
+      push(ENTRYWAY_DOOR);
+    } else if (from === 'living') {
       push(SOUTH_HUB);
       push(SW_CORNER);
+      push(ENTRYWAY_DOOR);
     }
-    push(ENTRYWAY_DOOR);
-    push(ENTRYWAY_TRANSIT_NODE);
-    push(ENTRYWAY_EXIT_WALKWAY);
-    push(SW_CORNER);
-    push(SOUTH_HUB);
+    push(ENTRYWAY_DOOR_INSIDE);
+    push(ENTRYWAY_DOOR_THRESHOLD);
+    push(ENTRYWAY_DOOR_OUTSIDE);
+    push(EXTERIOR_SW_CORNER);
+    push(EXTERIOR_SOUTH_MID);
     push(targetPoint);
     return pts;
   }
-  if (from === 'garage' && isIndoorNonEntrywayRoom(to)) {
-    push(SOUTH_HUB);
-    push(SW_CORNER);
-    push(ENTRYWAY_EXIT_WALKWAY);
-    push(ENTRYWAY_TRANSIT_NODE);
-    push(ENTRYWAY_DOOR);
+  if (from === 'garage' && isIndoorRoom(to)) {
+    push(EXTERIOR_SOUTH_MID);
+    push(EXTERIOR_SW_CORNER);
+    push(ENTRYWAY_DOOR_OUTSIDE);
+    push(ENTRYWAY_DOOR_THRESHOLD);
+    push(ENTRYWAY_DOOR_INSIDE);
     if (to === 'bedroom') {
+      push(ENTRYWAY_DOOR);
       push(WEST_AISLE_MID);
       push(BEDROOM_DOOR);
       push(BEDROOM_INSIDE);
     } else if (to === 'study') {
+      push(ENTRYWAY_DOOR);
       push(SW_CORNER);
       push(SOUTH_HUB);
       push(EAST_AISLE_SOUTH);
       push(EAST_AISLE_NORTH);
       push(STUDY_DOOR);
-    } else {
+    } else if (to === 'living') {
+      push(ENTRYWAY_DOOR);
       push(SW_CORNER);
       push(SOUTH_HUB);
     }
@@ -667,20 +714,36 @@ function findShortestCollisionFreePath(
   fromPt: Waypoint2D,
   toPt: Waypoint2D,
   world: SceneCollisionWorld,
+  opts?: { exteriorOnly?: boolean },
 ): Array<{ x: number; z: number }> | null {
-  const nodes: Array<{ x: number; z: number }> = [
-    fromPt,
-    ...CORRIDOR_SPINE.map((p) => ({ x: p.x, z: p.z })),
-    ENTRYWAY_TRANSIT_NODE,
-    ENTRYWAY_EXIT_WALKWAY,
-    { x: ROOM_STAND_ANCHORS.bedroom.x, z: ROOM_STAND_ANCHORS.bedroom.z },
-    { x: ROOM_STAND_ANCHORS.study.x, z: ROOM_STAND_ANCHORS.study.z },
-    { x: ROOM_STAND_ANCHORS.entryway.x, z: ROOM_STAND_ANCHORS.entryway.z },
-    { x: ROOM_STAND_ANCHORS.living.x, z: ROOM_STAND_ANCHORS.living.z },
-    { x: ROOM_STAND_ANCHORS.garage.x, z: ROOM_STAND_ANCHORS.garage.z },
-    ...world.helperWaypoints,
-    toPt,
-  ];
+  const nodes: Array<{ x: number; z: number }> = opts?.exteriorOnly
+    ? [
+        fromPt,
+        ENTRYWAY_DOOR_OUTSIDE,
+        EXTERIOR_SW_CORNER,
+        EXTERIOR_SOUTH_MID,
+        EXTERIOR_GARAGE_WALKWAY,
+        { x: ROOM_STAND_ANCHORS.garage.x, z: ROOM_STAND_ANCHORS.garage.z },
+        toPt,
+      ]
+    : [
+        fromPt,
+        ...CORRIDOR_SPINE.map((p) => ({ x: p.x, z: p.z })),
+        ENTRYWAY_TRANSIT_NODE,
+        ENTRYWAY_DOOR_INSIDE,
+        ENTRYWAY_DOOR_THRESHOLD,
+        ENTRYWAY_DOOR_OUTSIDE,
+        EXTERIOR_SW_CORNER,
+        EXTERIOR_SOUTH_MID,
+        EXTERIOR_GARAGE_WALKWAY,
+        { x: ROOM_STAND_ANCHORS.bedroom.x, z: ROOM_STAND_ANCHORS.bedroom.z },
+        { x: ROOM_STAND_ANCHORS.study.x, z: ROOM_STAND_ANCHORS.study.z },
+        { x: ROOM_STAND_ANCHORS.entryway.x, z: ROOM_STAND_ANCHORS.entryway.z },
+        { x: ROOM_STAND_ANCHORS.living.x, z: ROOM_STAND_ANCHORS.living.z },
+        { x: ROOM_STAND_ANCHORS.garage.x, z: ROOM_STAND_ANCHORS.garage.z },
+        ...world.helperWaypoints,
+        toPt,
+      ];
   const startIdx = 0;
   const targetIdx = nodes.length - 1;
   const n = nodes.length;
@@ -743,25 +806,52 @@ function findShortestCollisionFreePath(
 
   const walkDist = Math.hypot(walkEnd.x - walkStart.x, walkEnd.z - walkStart.z);
   if (walkDist > 0.04) {
-    // BUG-04: Moving between indoor rooms and garage MUST transit through entryway
-    const needsEntrywayTransit =
-      (isIndoorNonEntrywayPoint(currentPos) && isGarageZonePoint(targetPoint)) ||
-      (isGarageZonePoint(currentPos) && isIndoorNonEntrywayPoint(targetPoint));
+    // BUG-08: Moving between inside apartment and exterior/garage MUST cross through front door x=0, z=7.45
+    const goingOutDoor =
+      isIndoorNonEntrywayPoint(currentPos) && isGarageZonePoint(targetPoint);
+    const comingInDoor =
+      isGarageZonePoint(currentPos) && isIndoorNonEntrywayPoint(targetPoint);
 
     let rawChain: Array<{ x: number; z: number }> | null = null;
-    if (needsEntrywayTransit) {
+    if (goingOutDoor) {
       const leg1 = findShortestCollisionFreePath(
         walkStart,
-        ENTRYWAY_TRANSIT_NODE,
+        ENTRYWAY_DOOR_INSIDE,
         world,
       );
       const leg2 = findShortestCollisionFreePath(
-        ENTRYWAY_TRANSIT_NODE,
+        ENTRYWAY_DOOR_OUTSIDE,
+        walkEnd,
+        world,
+        { exteriorOnly: true },
+      );
+      if (leg1 && leg2) {
+        rawChain = [
+          ...leg1,
+          ENTRYWAY_DOOR_THRESHOLD,
+          ENTRYWAY_DOOR_OUTSIDE,
+          ...leg2,
+        ];
+      }
+    } else if (comingInDoor) {
+      const leg1 = findShortestCollisionFreePath(
+        walkStart,
+        ENTRYWAY_DOOR_OUTSIDE,
+        world,
+        { exteriorOnly: true },
+      );
+      const leg2 = findShortestCollisionFreePath(
+        ENTRYWAY_DOOR_INSIDE,
         walkEnd,
         world,
       );
       if (leg1 && leg2) {
-        rawChain = [...leg1, ...leg2];
+        rawChain = [
+          ...leg1,
+          ENTRYWAY_DOOR_THRESHOLD,
+          ENTRYWAY_DOOR_INSIDE,
+          ...leg2,
+        ];
       }
     } else {
       rawChain = findShortestCollisionFreePath(walkStart, walkEnd, world);
@@ -864,7 +954,7 @@ export function resolveNextCarAnimationState(
 
   // nextLocation === 'home'
   const startX =
-    current.phase === 'away_hidden' ? APPROACHING_CAR_HOLD_X : current.x;
+    current.phase === 'away_hidden' ? APPROACHING_CAR_START_X : current.x;
   const isAtBay = Math.abs(startX - PARKED_CAR_X) <= 0.05;
   return {
     phase: isAtBay ? 'parked' : 'approaching',
@@ -994,6 +1084,43 @@ export function buildProceduralEntities(
     wheels: Mesh[];
   } | null = null;
 
+  let humanAbortController: AbortController | null = null;
+  let humanAssetHandle: OwnedGlbAssetHandle | null = null;
+  let humanAssetState: HumanExternalAssetState = 'procedural';
+  let humanMixer: AnimationMixer | null = null;
+  const humanClipsByName = new Map<string, AnimationClip>();
+  let activeHumanClipName: string | null = null;
+  let activeHumanAction: AnimationAction | null = null;
+  let humanProceduralParts: Mesh[] = [];
+
+  const stopHumanMixer = () => {
+    if (humanMixer) {
+      humanMixer.stopAllAction();
+      humanMixer = null;
+    }
+    humanClipsByName.clear();
+    activeHumanClipName = null;
+    activeHumanAction = null;
+  };
+
+  const disposeHumanAssetInstance = () => {
+    if (humanAbortController) {
+      humanAbortController.abort();
+      humanAbortController = null;
+    }
+    stopHumanMixer();
+    if (humanAssetHandle) {
+      humanAssetHandle.dispose();
+      humanAssetHandle = null;
+    }
+    humanAssetState = 'procedural';
+    if (!resourcesDisposed) {
+      for (const m of humanProceduralParts) {
+        m.visible = true;
+      }
+    }
+  };
+
   let resourcesDisposed = false;
   const disposeCarAssetInstance = () => {
     if (evAbortController) {
@@ -1042,7 +1169,22 @@ export function buildProceduralEntities(
     const lights = seenLights ?? new Set<Light>();
     const instanced = seenInstancedMeshes ?? new Set<InstancedMesh>();
 
-    // Dispose GLB handle FIRST so shared blueprint refCount decrements before tree traversal
+    // Dispose GLB handles FIRST so shared blueprint refCount decrements before tree traversal
+    stopHumanMixer();
+    if (humanAbortController) {
+      humanAbortController.abort();
+      humanAbortController = null;
+    }
+    if (humanAssetHandle) {
+      humanAssetHandle.dispose({
+        geometries: geos,
+        materials: mats,
+        textures: texs,
+        lights,
+        instancedMeshes: instanced,
+      });
+      humanAssetHandle = null;
+    }
     if (evAssetHandle) {
       evAssetHandle.dispose({
         geometries: geos,
@@ -1146,6 +1288,14 @@ export function buildProceduralEntities(
   rightLeg.name = 'entity_human_right_leg';
   rightLeg.position.set(0.1, 0.64, 0);
   humanBodyPivot.add(leftLeg, rightLeg);
+  humanProceduralParts = [
+    torsoMesh,
+    headMesh,
+    leftArm,
+    rightArm,
+    leftLeg,
+    rightLeg,
+  ];
 
   // Ground Status Halo Ring (emerald in autonomous mode, sky blue in manual mode)
   const humanRingMat = new MeshBasicMaterial({
@@ -1405,19 +1555,66 @@ export function buildProceduralEntities(
   const humanTargetFocusAnchor = new Vector3(humanPos.x, 0.72, humanPos.z);
   const carLabelAnchor = new Vector3(PARKED_CAR_X, 1.65, PARKED_CAR_Z);
 
+  const syncHumanSkeletalClip = (
+    clipName: string,
+    timeScale: number,
+    loopOnce: boolean,
+    advanceZeroStep: boolean,
+  ) => {
+    if (!humanMixer || humanClipsByName.size === 0) {
+      return;
+    }
+    const clip =
+      humanClipsByName.get(clipName) ??
+      humanClipsByName.get('idle') ??
+      humanClipsByName.values().next().value;
+    if (!clip) {
+      return;
+    }
+    if (activeHumanClipName !== clip.name) {
+      const prevAction = activeHumanAction;
+      const nextAction = humanMixer.clipAction(clip);
+      nextAction.enabled = true;
+      nextAction.setLoop(loopOnce ? LoopOnce : LoopRepeat, Infinity);
+      nextAction.clampWhenFinished = loopOnce;
+      nextAction.reset();
+      nextAction.setEffectiveTimeScale(timeScale);
+      nextAction.setEffectiveWeight(1);
+      if (prevAction && prevAction !== nextAction) {
+        prevAction.crossFadeTo(nextAction, 0.16, false);
+      }
+      nextAction.play();
+      activeHumanClipName = clip.name;
+      activeHumanAction = nextAction;
+      if (advanceZeroStep) {
+        humanMixer.update(0.05);
+      }
+    } else if (activeHumanAction) {
+      activeHumanAction.setEffectiveTimeScale(timeScale);
+    }
+  };
+
   const applyHumanStaticPose = (
     poseKind: HumanPoseTarget['poseKind'],
     elapsedSeconds: number,
     isWalking: boolean,
   ) => {
+    const hasGlbCharacter = humanAssetState === 'glb_loaded' && humanMixer !== null;
+
     if (isWalking) {
-      humanBodyPivot.position.set(0, Math.abs(Math.sin(walkCyclePhase)) * 0.045, 0);
-      humanBodyPivot.rotation.set(0.08, 0, 0);
-      const stride = Math.sin(walkCyclePhase) * 0.58;
-      leftLeg.rotation.x = stride;
-      rightLeg.rotation.x = -stride;
-      leftArm.rotation.x = -stride * 0.72;
-      rightArm.rotation.x = stride * 0.72;
+      if (hasGlbCharacter) {
+        humanBodyPivot.position.set(0, 0, 0);
+        humanBodyPivot.rotation.set(0.05, 0, 0);
+        syncHumanSkeletalClip('walk', 1.55, false, false);
+      } else {
+        humanBodyPivot.position.set(0, Math.abs(Math.sin(walkCyclePhase)) * 0.045, 0);
+        humanBodyPivot.rotation.set(0.08, 0, 0);
+        const stride = Math.sin(walkCyclePhase) * 0.58;
+        leftLeg.rotation.x = stride;
+        rightLeg.rotation.x = -stride;
+        leftArm.rotation.x = -stride * 0.72;
+        rightArm.rotation.x = stride * 0.72;
+      }
       humanRing.visible = true;
       return;
     }
@@ -1425,26 +1622,38 @@ export function buildProceduralEntities(
     if (poseKind === 'sitting_sofa') {
       // Relaxed seating on living-room sofa chaise facing TV screen
       const sofaPose = resolveSofaSittingPose();
-      const breath = Math.sin(elapsedSeconds * 1.9) * 0.012;
-      humanBodyPivot.position.set(0, sofaPose.pivotY + breath, 0);
-      humanBodyPivot.rotation.set(-0.08, 0, 0);
-      leftLeg.rotation.x = -1.32;
-      rightLeg.rotation.x = -1.32;
-      leftArm.rotation.x = -0.58 + Math.sin(elapsedSeconds * 1.3) * 0.04;
-      rightArm.rotation.x = -0.58 - Math.sin(elapsedSeconds * 1.3) * 0.04;
+      const breath = Math.sin(elapsedSeconds * 1.9) * 0.01;
+      if (hasGlbCharacter) {
+        humanBodyPivot.position.set(0, -0.04 + breath, 0);
+        humanBodyPivot.rotation.set(-0.06, 0, 0);
+        syncHumanSkeletalClip('sit', 1.0, true, elapsedSeconds === 0);
+      } else {
+        humanBodyPivot.position.set(0, sofaPose.pivotY + breath, 0);
+        humanBodyPivot.rotation.set(-0.08, 0, 0);
+        leftLeg.rotation.x = -1.32;
+        rightLeg.rotation.x = -1.32;
+        leftArm.rotation.x = -0.58 + Math.sin(elapsedSeconds * 1.3) * 0.04;
+        rightArm.rotation.x = -0.58 - Math.sin(elapsedSeconds * 1.3) * 0.04;
+      }
       humanRing.visible = false;
       return;
     }
 
     if (poseKind === 'sitting_study') {
       // Seated on ergonomic chair facing monitor (-Z), subtle typing motion
-      humanBodyPivot.position.set(0, -0.32, 0);
-      humanBodyPivot.rotation.set(0.06, 0, 0);
-      leftLeg.rotation.x = -1.35;
-      rightLeg.rotation.x = -1.35;
-      const typeWave = Math.sin(elapsedSeconds * 6.5) * 0.1;
-      leftArm.rotation.x = -0.95 + typeWave;
-      rightArm.rotation.x = -0.95 - typeWave;
+      if (hasGlbCharacter) {
+        humanBodyPivot.position.set(0, -0.07, 0);
+        humanBodyPivot.rotation.set(0.05, 0, 0);
+        syncHumanSkeletalClip('sit', 1.0, true, elapsedSeconds === 0);
+      } else {
+        humanBodyPivot.position.set(0, -0.32, 0);
+        humanBodyPivot.rotation.set(0.06, 0, 0);
+        leftLeg.rotation.x = -1.35;
+        rightLeg.rotation.x = -1.35;
+        const typeWave = Math.sin(elapsedSeconds * 6.5) * 0.1;
+        leftArm.rotation.x = -0.95 + typeWave;
+        rightArm.rotation.x = -0.95 - typeWave;
+      }
       humanRing.visible = true;
       return;
     }
@@ -1455,36 +1664,52 @@ export function buildProceduralEntities(
       const breath = Math.sin(elapsedSeconds * 1.6) * 0.012;
       humanBodyPivot.position.set(0, bedPose.pivotY + breath, bedPose.pivotZ);
       humanBodyPivot.rotation.set(bedPose.pivotRotationX, 0, 0);
-      leftLeg.rotation.x = 0.04;
-      rightLeg.rotation.x = -0.04;
-      leftArm.rotation.x = 0.08;
-      rightArm.rotation.x = 0.08;
+      if (hasGlbCharacter) {
+        syncHumanSkeletalClip('static', 1.0, true, elapsedSeconds === 0);
+      } else {
+        leftLeg.rotation.x = 0.04;
+        rightLeg.rotation.x = -0.04;
+        leftArm.rotation.x = 0.08;
+        rightArm.rotation.x = 0.08;
+      }
       humanRing.visible = false;
       return;
     }
 
     // Active stepping-out doorway stride animation when "出门中" at front door (BUG-05)
     if (lastHumanLocation === 'entryway' && lastHumanActivity === 'leaving') {
-      const stridePhase = elapsedSeconds * 4.2;
-      const stepSwing = Math.sin(stridePhase) * 0.34;
-      humanBodyPivot.position.set(0, Math.abs(Math.sin(stridePhase)) * 0.032, 0);
-      humanBodyPivot.rotation.set(0.12, 0, 0);
-      leftLeg.rotation.x = stepSwing;
-      rightLeg.rotation.x = -stepSwing;
-      leftArm.rotation.x = -stepSwing * 0.7;
-      rightArm.rotation.x = stepSwing * 0.7;
+      if (hasGlbCharacter) {
+        humanBodyPivot.position.set(0, 0, 0);
+        humanBodyPivot.rotation.set(0.08, 0, 0);
+        syncHumanSkeletalClip('walk', 0.85, false, elapsedSeconds === 0);
+      } else {
+        const stridePhase = elapsedSeconds * 4.2;
+        const stepSwing = Math.sin(stridePhase) * 0.34;
+        humanBodyPivot.position.set(0, Math.abs(Math.sin(stridePhase)) * 0.032, 0);
+        humanBodyPivot.rotation.set(0.12, 0, 0);
+        leftLeg.rotation.x = stepSwing;
+        rightLeg.rotation.x = -stepSwing;
+        leftArm.rotation.x = -stepSwing * 0.7;
+        rightArm.rotation.x = stepSwing * 0.7;
+      }
       humanRing.visible = true;
       return;
     }
 
     // Default upright idle pose with gentle breathing
-    const breath = Math.sin(elapsedSeconds * 2.2) * 0.015;
-    humanBodyPivot.position.set(0, breath, 0);
-    humanBodyPivot.rotation.set(0, 0, 0);
-    leftLeg.rotation.x = 0;
-    rightLeg.rotation.x = 0;
-    leftArm.rotation.x = Math.sin(elapsedSeconds * 1.6) * 0.06;
-    rightArm.rotation.x = -Math.sin(elapsedSeconds * 1.6) * 0.06;
+    if (hasGlbCharacter) {
+      humanBodyPivot.position.set(0, 0, 0);
+      humanBodyPivot.rotation.set(0, 0, 0);
+      syncHumanSkeletalClip('idle', 0.9, false, elapsedSeconds === 0);
+    } else {
+      const breath = Math.sin(elapsedSeconds * 2.2) * 0.015;
+      humanBodyPivot.position.set(0, breath, 0);
+      humanBodyPivot.rotation.set(0, 0, 0);
+      leftLeg.rotation.x = 0;
+      rightLeg.rotation.x = 0;
+      leftArm.rotation.x = Math.sin(elapsedSeconds * 1.6) * 0.06;
+      rightArm.rotation.x = -Math.sin(elapsedSeconds * 1.6) * 0.06;
+    }
     humanRing.visible = true;
   };
 
@@ -1731,6 +1956,9 @@ export function buildProceduralEntities(
       humanRoot.position.copy(humanPos);
       humanRoot.rotation.y = humanYaw;
       applyHumanStaticPose(targetPose.poseKind, elapsedSeconds, isWalking);
+      if (humanMixer && safeDt > 0) {
+        humanMixer.update(safeDt);
+      }
 
       // Pulse status ring gently
       if (humanRing.visible) {
@@ -1836,6 +2064,7 @@ export function buildProceduralEntities(
       worldZ: Number(humanPos.z.toFixed(2)),
       remainingWaypoints: waypointQueue.length,
       pathBlocked,
+      assetState: humanAssetState,
     },
     car: {
       location: lastCarLocation,
@@ -1875,29 +2104,29 @@ export function buildProceduralEntities(
       typeof options?.loadGlbAsset === 'function' ||
       isBrowserRuntime);
 
+  const localReg =
+    shouldLoadCarGlb && !options?.assetRegistry && !options?.loadGlbAsset
+      ? createGlbAssetRegistry()
+      : null;
+  const acquireGlbAsset = (url: string, loadOpts: LoadGlbOptions) => {
+    if (options?.loadGlbAsset) {
+      return options.loadGlbAsset(url, loadOpts);
+    }
+    if (options?.assetRegistry) {
+      return options.assetRegistry.acquireInstance(url, loadOpts);
+    }
+    if (localReg) {
+      return localReg.acquireInstance(url, loadOpts);
+    }
+    return loadGlbAssetWithAbort(url, loadOpts);
+  };
+
   if (shouldLoadCarGlb) {
     const controller = new AbortController();
     evAbortController = controller;
     carAssetState = 'loading';
 
-    const localReg =
-      !options?.assetRegistry && !options?.loadGlbAsset
-        ? createGlbAssetRegistry()
-        : null;
-    const acquireCarGlb = (url: string, loadOpts: LoadGlbOptions) => {
-      if (options?.loadGlbAsset) {
-        return options.loadGlbAsset(url, loadOpts);
-      }
-      if (options?.assetRegistry) {
-        return options.assetRegistry.acquireInstance(url, loadOpts);
-      }
-      if (localReg) {
-        return localReg.acquireInstance(url, loadOpts);
-      }
-      return loadGlbAssetWithAbort(url, loadOpts);
-    };
-
-    void acquireCarGlb(DORM_EV_GLB_URL, {
+    void acquireGlbAsset(DORM_EV_GLB_URL, {
       signal: controller.signal,
       alignment: DORM_EV_ALIGNMENT_SPEC,
     })
@@ -1983,6 +2212,98 @@ export function buildProceduralEntities(
       });
   }
 
+  // Wire asynchronous skinned GLB character upgrade for "林栖" (REQ-02: preserves t=0 procedural fallback)
+  if (shouldLoadCarGlb && !options?.disableHumanAsset) {
+    const hController = new AbortController();
+    humanAbortController = hController;
+    humanAssetState = 'loading';
+
+    void acquireGlbAsset(HUMAN_CHARACTER_GLB_URL, {
+      signal: hController.signal,
+    })
+      .then((result) => {
+        if (result.status !== 'loaded') {
+          if (
+            !resourcesDisposed &&
+            !hController.signal.aborted &&
+            result.status === 'error'
+          ) {
+            humanAssetState = 'fallback_error';
+            options?.onHumanAssetStateChange?.('fallback_error');
+          }
+          return;
+        }
+
+        if (resourcesDisposed || hController.signal.aborted) {
+          result.handle.dispose();
+          return;
+        }
+
+        const glbScene = result.handle.root;
+        glbScene.name = 'entity_human_glb';
+        glbScene.updateMatrixWorld(true);
+        const rawBox = new Box3().setFromObject(glbScene);
+        const rawSize = new Vector3();
+        rawBox.getSize(rawSize);
+        const rawCenter = new Vector3();
+        rawBox.getCenter(rawCenter);
+        const safeHeight = rawSize.y > 1e-4 ? rawSize.y : 0.7755;
+        const scale = 1.62 / safeHeight;
+
+        glbScene.scale.setScalar(scale);
+        glbScene.position.set(
+          -rawCenter.x * scale,
+          -rawBox.min.y * scale,
+          -rawCenter.z * scale,
+        );
+        glbScene.traverse((obj) => {
+          if (obj instanceof Mesh) {
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+            const mats = Array.isArray(obj.material)
+              ? obj.material
+              : [obj.material];
+            for (const m of mats) {
+              if (m instanceof MeshStandardMaterial) {
+                m.roughness = Math.max(m.roughness, 0.56);
+                m.metalness = 0;
+              }
+            }
+          }
+        });
+
+        humanAssetHandle = result.handle;
+        humanBodyPivot.add(glbScene);
+
+        humanClipsByName.clear();
+        for (const clip of result.handle.animations ?? []) {
+          humanClipsByName.set(clip.name, clip);
+        }
+        humanMixer = new AnimationMixer(glbScene);
+
+        // Hide procedural geometric cylinders/spheres cleanly once real rigged human mounts
+        for (const m of humanProceduralParts) {
+          m.visible = false;
+        }
+
+        humanAssetState = 'glb_loaded';
+        activeHumanClipName = null;
+        activeHumanAction = null;
+        applyHumanStaticPose(
+          targetPose.poseKind,
+          0,
+          waypointQueue.length > 0,
+        );
+        options?.onHumanAssetStateChange?.('glb_loaded');
+      })
+      .catch(() => {
+        if (!resourcesDisposed && !hController.signal.aborted) {
+          humanAssetState = 'fallback_error';
+          options?.onHumanAssetStateChange?.('fallback_error');
+        }
+      });
+  }
+
   options?.onBeforeFinalize?.(root);
 
   const resolvePoseFocusHeight = (
@@ -2044,6 +2365,7 @@ export function buildProceduralEntities(
     getHumanTargetFocusAnchor,
     getCarLabelAnchor: () => carLabelAnchor,
     disposeCarAssetInstance,
+    disposeHumanAssetInstance,
     disposeResources,
   };
   } catch (err) {

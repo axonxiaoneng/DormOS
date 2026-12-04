@@ -217,7 +217,7 @@ export function getHumanFocusGridPoint(
       : { x: 2.05, y: 7.25 };
   }
   if (human.location === 'garage') {
-    return { x: 5.55, y: 11.05 };
+    return { x: 7.75, y: 12.5 };
   }
   return getPositionForLocation(human.location);
 }

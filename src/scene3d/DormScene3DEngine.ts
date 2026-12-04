@@ -164,9 +164,10 @@ function shouldOpenEntrywayDoorForTelemetry(
   return (
     telemetry.human.standingVisible &&
     telemetry.human.isWalking &&
-    telemetry.human.worldX < 3.4 &&
-    telemetry.human.worldZ >= 5.2 &&
-    telemetry.human.worldZ <= 9.6
+    telemetry.human.worldX <= 2.4 &&
+    telemetry.human.worldX >= -1.2 &&
+    telemetry.human.worldZ >= 5.6 &&
+    telemetry.human.worldZ <= 9.2
   );
 }
 
@@ -438,6 +439,7 @@ export class DormScene3DEngine {
         : buildProceduralEntities({
             assetRegistry: this.assetRegistry,
             onCarAssetStateChange: refreshAssetTelemetryAndRender,
+            onHumanAssetStateChange: refreshAssetTelemetryAndRender,
           });
       this.scene.add(this.entitiesRig.root);
 
@@ -938,6 +940,23 @@ export class DormScene3DEngine {
       this.syncTargetViewOffsetY();
     }
 
+    const prevMode = this.lastCameraMode;
+    const prevCameraState = this.lastCameraState;
+    const transitionChanged = cameraState.transitionId !== this.lastTransitionId;
+    const modeChanged = cameraState.mode !== prevMode;
+    const isMetadataOnlyEcho =
+      !transitionChanged &&
+      !modeChanged &&
+      prevProfile === cameraState.deviceProfile &&
+      Boolean(prevCameraState) &&
+      Math.abs(prevCameraState.zoom - cameraState.zoom) < 1e-4 &&
+      Math.abs(prevCameraState.centerX - cameraState.centerX) < 1e-3 &&
+      Math.abs(prevCameraState.centerY - cameraState.centerY) < 1e-3;
+    if (isMetadataOnlyEcho) {
+      this.lastCameraState = cameraState;
+      return;
+    }
+
     // Q-2: Narrowing viewport into mobile strictly disables and resets micro-rotation
     if (cameraState.deviceProfile === 'mobile') {
       this.recenterMicroRotation(
@@ -946,8 +965,6 @@ export class DormScene3DEngine {
       );
     }
 
-    const transitionChanged = cameraState.transitionId !== this.lastTransitionId;
-    const modeChanged = cameraState.mode !== this.lastCameraMode;
     this.lastCameraMode = cameraState.mode;
     if (
       cameraState.mode === 'FollowHuman' ||
@@ -1020,7 +1037,8 @@ export class DormScene3DEngine {
       { allowFullYawOrbit: true },
     );
     if (cameraState.mode === 'FollowHuman' && this.entitiesRig) {
-      const focusAnchor = this.entitiesRig.getHumanTargetFocusAnchor();
+      // BUG-07: Track the LIVE 3D human anchor (never pre-snap ahead to future destination room!)
+      const focusAnchor = this.entitiesRig.getHumanFocusAnchor();
       pose.target.x = focusAnchor.x;
       pose.target.y = focusAnchor.y;
       pose.target.z = focusAnchor.z;
@@ -1028,6 +1046,26 @@ export class DormScene3DEngine {
 
     this.lastCameraState = cameraState;
     this.lastTransitionId = cameraState.transitionId;
+
+    // BUG-07: Already smoothly following human at matching distance & orientation -> keep continuous tracking
+    if (
+      !isImmediate &&
+      !modeChanged &&
+      prevMode === 'FollowHuman' &&
+      cameraState.mode === 'FollowHuman' &&
+      this.entitiesRig &&
+      Math.abs(pose.distance - this.currentDistance) < 0.08 &&
+      Math.abs(this.targetYawOffsetDeg - this.currentYawOffsetDeg) < 0.25 &&
+      Math.abs(this.targetPitchOffsetDeg - this.currentPitchOffsetDeg) < 0.25
+    ) {
+      this.targetGoal.set(pose.target.x, pose.target.y, pose.target.z);
+      this.distanceGoal = pose.distance;
+      this.transitionDurationMs = 0;
+      this.activeAnimTransitionId = null;
+      this.transitionAnimateAngles = false;
+      this.callbacks.onAnimatingChange?.(false, cameraState.transitionId);
+      return;
+    }
 
     if (isImmediate) {
       if (recenterReason !== null) {
@@ -1274,11 +1312,13 @@ export class DormScene3DEngine {
         this.transitionStartTimeMs,
         this.transitionDurationMs,
       );
-      this.currentTarget.lerpVectors(
-        this.transitionStartTarget,
-        this.targetGoal,
-        eased,
-      );
+      if (this.lastCameraMode !== 'FollowHuman' || !this.entitiesRig) {
+        this.currentTarget.lerpVectors(
+          this.transitionStartTarget,
+          this.targetGoal,
+          eased,
+        );
+      }
       this.currentDistance =
         this.transitionStartDistance +
         (this.distanceGoal - this.transitionStartDistance) * eased;
@@ -1336,11 +1376,9 @@ export class DormScene3DEngine {
       );
       if (this.lastCameraMode === 'FollowHuman' && !this.isManualInteracting) {
         const liveFocus = this.entitiesRig.getHumanFocusAnchor();
-        if (this.transitionDurationMs > 0) {
-          this.targetGoal.copy(liveFocus);
-        } else if (this.currentTarget.distanceTo(liveFocus) > 0.004) {
+        if (this.currentTarget.distanceTo(liveFocus) > 0.004) {
           const trackDamp =
-            dtSeconds > 0 ? 1 - Math.exp(-dtSeconds * 10) : 1;
+            dtSeconds > 0 ? 1 - Math.exp(-dtSeconds * 7.5) : 1;
           this.currentTarget.lerp(liveFocus, trackDamp);
           if (this.currentTarget.distanceTo(liveFocus) <= 0.005) {
             this.currentTarget.copy(liveFocus);
@@ -1359,7 +1397,7 @@ export class DormScene3DEngine {
     ) {
       const viewDiff = this.targetViewOffsetY - this.currentViewOffsetY;
       if (Math.abs(viewDiff) > 0.1) {
-        const viewDamp = dtSeconds > 0 ? 1 - Math.exp(-dtSeconds * 14) : 1;
+        const viewDamp = dtSeconds > 0 ? 1 - Math.exp(-dtSeconds * 8.5) : 1;
         this.currentViewOffsetY += viewDiff * viewDamp;
         if (Math.abs(this.targetViewOffsetY - this.currentViewOffsetY) <= 0.35) {
           this.currentViewOffsetY = this.targetViewOffsetY;

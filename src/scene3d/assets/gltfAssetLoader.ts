@@ -1,4 +1,5 @@
 import {
+  AnimationClip,
   Box3,
   BufferAttribute,
   BufferGeometry,
@@ -11,6 +12,7 @@ import {
   Texture,
   Vector3,
 } from 'three';
+import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import {
   disposeGeometryOnce,
   disposeMaterialOnce,
@@ -120,6 +122,8 @@ export function collectAssetResources(root: Object3D): AssetDisposalSets {
 export interface OwnedGlbAssetHandle {
   /** Wrapper group positioned/scaled/aligned in scene coordinates */
   root: Group;
+  /** Animation clips parsed directly from GLTF/GLB (when rigged/animated) */
+  animations?: readonly AnimationClip[];
   /** Unique GPU resources owned exclusively by this loaded asset instance */
   ownedResources: AssetDisposalSets;
   /** Shared GPU resources (geometries/textures) backed by a ref-counted blueprint when multi-instanced */
@@ -206,6 +210,7 @@ function disposeResourceSubset(
 export function createOwnedGlbAssetHandle(
   root: Group,
   protectedOnAcquire?: Partial<AssetDisposalSets>,
+  animations?: readonly AnimationClip[],
 ): OwnedGlbAssetHandle {
   const owned = collectAssetResources(root);
 
@@ -249,6 +254,7 @@ export function createOwnedGlbAssetHandle(
 
   return {
     root,
+    animations: animations && animations.length > 0 ? animations : undefined,
     ownedResources: owned,
     isDisposed: () => disposed,
     dispose,
@@ -258,6 +264,7 @@ export function createOwnedGlbAssetHandle(
 /**
  * Clones a parsed GLB blueprint into an independent scene instance:
  * - Shares immutable GPU `BufferGeometry` & `Texture` buffers (zero duplicate VRAM).
+ * - Uses `SkeletonUtils.clone` whenever any `SkinnedMesh` is present so skeleton bones stay bound per instance.
  * - Clones every `Material` uniquely per instance (preserving intra-instance sharing),
  *   so per-device emissive/color/opacity state never bleeds across sibling instances.
  */
@@ -265,7 +272,15 @@ function cloneSceneWithIndependentMaterials(blueprint: Group): {
   instanceScene: Group;
   instanceOwned: AssetDisposalSets;
 } {
-  const instanceScene = blueprint.clone(true);
+  let hasSkinnedMesh = false;
+  blueprint.traverse((obj) => {
+    if ((obj as { isSkinnedMesh?: boolean }).isSkinnedMesh) {
+      hasSkinnedMesh = true;
+    }
+  });
+  const instanceScene = hasSkinnedMesh
+    ? (cloneSkeleton(blueprint) as Group)
+    : blueprint.clone(true);
   const materialCloneMap = new Map<Material, Material>();
   const instanceOwned = createEmptyAssetDisposalSets();
 
@@ -724,7 +739,7 @@ function isAbortError(err: unknown): boolean {
 }
 
 type RawBlueprintLoadOutcome =
-  | { status: 'loaded'; scene: Group }
+  | { status: 'loaded'; scene: Group; animations: readonly AnimationClip[] }
   | { status: 'aborted' }
   | {
       status: 'error';
@@ -778,10 +793,15 @@ async function fetchAndParseGlbRaw(
   }
 
   let parsedScene: Group;
+  let parsedAnimations: AnimationClip[] = [];
   try {
     if (options?.parseGlbAsync) {
-      const gltf = await options.parseGlbAsync(arrayBuffer);
+      const gltf = (await options.parseGlbAsync(arrayBuffer)) as {
+        scene: Group;
+        animations?: AnimationClip[];
+      };
       parsedScene = gltf.scene;
+      parsedAnimations = gltf.animations ?? [];
     } else {
       const GLTFLoaderCtor = await loadGltfLoaderClass();
       if (signal?.aborted) {
@@ -789,6 +809,7 @@ async function fetchAndParseGlbRaw(
       }
       const gltf = await new GLTFLoaderCtor().parseAsync(arrayBuffer, '');
       parsedScene = gltf.scene;
+      parsedAnimations = gltf.animations ?? [];
     }
   } catch (err) {
     if (signal?.aborted || isAbortError(err)) {
@@ -804,7 +825,7 @@ async function fetchAndParseGlbRaw(
     return { status: 'aborted' };
   }
 
-  return { status: 'loaded', scene: parsedScene };
+  return { status: 'loaded', scene: parsedScene, animations: parsedAnimations };
 }
 
 /**
@@ -851,7 +872,7 @@ export async function loadGlbAssetWithAbort(
     return { status: 'aborted' };
   }
 
-  const handle = createOwnedGlbAssetHandle(rootGroup);
+  const handle = createOwnedGlbAssetHandle(rootGroup, undefined, raw.animations);
   return {
     status: 'loaded',
     handle,
@@ -862,6 +883,7 @@ export async function loadGlbAssetWithAbort(
 interface BlueprintCacheEntry {
   url: string;
   scene: Group;
+  animations: readonly AnimationClip[];
   sharedResources: AssetDisposalSets;
   refCount: number;
   disposed: boolean;
@@ -990,6 +1012,7 @@ export function createGlbAssetRegistry(defaultOptions?: {
 
     const handle: OwnedGlbAssetHandle = {
       root: rootGroup,
+      animations: entry.animations.length > 0 ? entry.animations : undefined,
       ownedResources: instanceOwned,
       sharedResources: entry.sharedResources,
       isDisposed: () => instanceDisposed,
@@ -1088,6 +1111,7 @@ export function createGlbAssetRegistry(defaultOptions?: {
         const entry: BlueprintCacheEntry = {
           url,
           scene: raw.scene,
+          animations: raw.animations,
           sharedResources: collectAssetResources(raw.scene),
           refCount: 0,
           disposed: false,

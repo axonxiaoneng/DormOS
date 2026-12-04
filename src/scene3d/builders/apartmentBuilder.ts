@@ -78,9 +78,10 @@ export interface RoomFloorBound2D {
 // Single-source-of-truth architectural wall, furniture, and doorway specs aligned 1:1
 // with the exact `boxPart`/`cylinderPart`/`spherePart` geometry built below.
 export const APARTMENT_WALL_OBSTACLES: readonly SpatialObstacle2D[] = [
-  // Perimeter walls (real thickness included)
+  // Perimeter walls (real thickness included; West wall splits cleanly around Entryway front door z=6.1..8.4)
   { id: 'wall_north', category: 'wall', minX: -0.02, maxX: 12.02, minZ: -0.11, maxZ: 0.11 },
-  { id: 'wall_west', category: 'wall', minX: -0.11, maxX: 0.11, minZ: 0.0, maxZ: 10.1 },
+  { id: 'wall_west_north', category: 'wall', minX: -0.11, maxX: 0.11, minZ: 0.0, maxZ: 6.1 },
+  { id: 'wall_west_south', category: 'wall', minX: -0.11, maxX: 0.11, minZ: 8.4, maxZ: 10.1 },
   { id: 'wall_east', category: 'wall', minX: 11.91, maxX: 12.09, minZ: 0.0, maxZ: 9.16 },
   // Interior walls (exact thickness: 0.16 partitions, 0.08 frosted glass divider)
   { id: 'wall_bedroom_entryway', category: 'wall', minX: 0.0, maxX: 3.6, minZ: 4.92, maxZ: 5.08 },
@@ -811,7 +812,7 @@ export function buildProceduralApartment(
     targetDoorOpen = open;
     if (opts?.immediate) {
       doorOpenRatio = open ? 1 : 0;
-      entrywayDoorPivot.rotation.y = -doorOpenRatio * 1.15;
+      entrywayDoorPivot.rotation.y = -doorOpenRatio * 1.45;
     }
   };
 
@@ -844,8 +845,6 @@ export function buildProceduralApartment(
     boxPart(0.06, 2.68, 3.85, 12.0, 1.62, 7.02, 0x8dd9ff),
     // Interior frosted glass divider between Bedroom & Study (x=6, z=0.15..4.85)
     boxPart(0.08, 1.9, 4.65, 6.0, 0.98, 2.5, 0xdff5ff),
-    // Entryway smart door upper glass inset
-    boxPart(0.16, 1.15, 1.25, 0.04, 1.8, 7.25, 0x7dd3fc),
   ];
 
   const glassGeo = mergeColoredGeometries(glassParts);
@@ -863,6 +862,15 @@ export function buildProceduralApartment(
   glassMesh.name = 'apartment_glass_panels';
   root.add(glassMesh);
 
+  // Hinged door upper glass panel swings cleanly with entrywayDoorPivot (BUG-08)
+  const entrywayDoorGlassGeo = mergeColoredGeometries([
+    boxPart(0.16, 1.15, 1.25, 0, 1.8, 1.0, 0x7dd3fc),
+  ]);
+  const entrywayDoorGlassMesh = new Mesh(entrywayDoorGlassGeo, glassMat);
+  entrywayDoorGlassMesh.renderOrder = 5;
+  entrywayDoorGlassMesh.name = 'entryway_front_door_glass';
+  entrywayDoorPivot.add(entrywayDoorGlassMesh);
+
   // === 4. Procedural Frutiger Aero Non-GLB Furnishings & Eco Terrace (Merged: 1 draw call + shadow) ===
   const furnitureMat = new MeshStandardMaterial({
     vertexColors: true,
@@ -873,6 +881,11 @@ export function buildProceduralApartment(
   const staticFurnitureParts: ColoredGeometryPart[] = [
     // Eco terrace lawn pad (x=0.1..4.75, z=10.1..12.85)
     boxPart(4.65, 0.14, 2.75, 2.42, 0.08, 11.48, 0x86efac),
+    // Exterior Frutiger Aero walkway from Entryway front door (x=-1.45..-0.10) to South garage front (BUG-08)
+    boxPart(1.35, 0.12, 7.85, -0.775, -0.03, 10.025, 0xe8f7ff),
+    boxPart(1.35, 0.56, 7.85, -0.775, -0.32, 10.025, 0x8bd8fd),
+    boxPart(9.3, 0.12, 0.85, 4.55, -0.03, 13.525, 0xe8f7ff),
+    boxPart(9.3, 0.56, 0.85, 4.55, -0.32, 13.525, 0x6ee7b7),
   ];
 
   const furnitureGeo = mergeColoredGeometries(staticFurnitureParts);
@@ -1310,7 +1323,7 @@ export function buildProceduralApartment(
       if (Math.abs(desiredDoorRatio - doorOpenRatio) <= 0.005) {
         doorOpenRatio = desiredDoorRatio;
       }
-      entrywayDoorPivot.rotation.y = -doorOpenRatio * 1.15;
+      entrywayDoorPivot.rotation.y = -doorOpenRatio * 1.45;
     }
 
     // Subtle animated shimmer on eco reflection pond
