@@ -205,6 +205,41 @@
   1. 在真实 iPad Safari 下开启客厅、书房、玄关及卧室灯光，拖动缩放观察地板与地毯光斑；
   2. 确认灯光柔和无异常彩色小点噪点，同时不破坏原有日夜光照与阴影层次。
 
+### BV-27 · 12 月 4 日 BUG-01：手机端镜头聚焦倍率充足
+- **关联项**：`D7-01`、`VQ-14`
+- **当前状态**：DevTools `390×844` 模拟 **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：手机进入全屋页面并处于 `FollowHuman`（`2.15×`），确认人物及当前房间家具尺度清晰、不过远。
+
+### BV-28 · 12 月 4 日 BUG-02：手机端控制面板展开后人物保持居中可见
+- **关联项**：`D7-02`、`VQ-14`
+- **当前状态**：DevTools `390×844` 模拟 **`PASS`**（`viewOffsetY=164.0`, `resizeDelta=0`, `146px` 余量）；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：手机端在 `FollowHuman` 聚焦下点击/拖动展开 Bottom Sheet 至 `440px`，确认场景向上平顺避让且无 WebGL Resize 闪烁，人物始终清晰位于面板上方可视区域，收起后平滑复位。
+
+### BV-29 · 12 月 4 日 BUG-03：镜头聚焦以实时 3D 人物为视觉中心
+- **关联项**：`D7-03`、`VQ-14`
+- **当前状态**：PC Chrome & DevTools `390×844` 模拟 **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：切换客厅/书房/卧室/玄关/车位等房间聚焦跟随，确认 3D 人物实际所在工位/沙发/门口处于视口或未遮挡区域视觉中心。
+
+### BV-30 · 12 月 4 日 BUG-04：客厅/室内前往车位经玄关路径行走
+- **关联项**：`D7-04`、`VQ-14`
+- **当前状态**：自动化 + PC Chrome 实测 **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：人物位于客厅沙发时点击前往专属车位，确认人物先走南走廊经玄关中转（`minX < 2.2`）再步出玄关前往车位，不从客厅南缘直穿。
+
+### BV-31 · 12 月 4 日 BUG-05：“出门中”状态与玄关开门门口位置一致
+- **关联项**：`D7-05`、`VQ-14`
+- **当前状态**：自动化 + PC Chrome 实测 **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：进入 `15:05 出门`（自主日程 `entryway / leaving`）状态，确认玄关可动门扇向外打开、人物位于大门门槛 `(0.52, 7.25)` 呈向外跨步姿态。
+
+### BV-32 · 12 月 4 日 BUG-06：车辆返程自画面底部正向前行入库
+- **关联项**：`D7-06`、`VQ-14`
+- **当前状态**：自动化 + PC Chrome 实测 **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：车辆外出后点击“返程”→“归家”，确认 DormEV 从画面右下方车行道出现（`x=14.8`）沿车头 `-X` 方向正向前行进入车位（`14.8→9.85→8.1`），而非从上方水池处倒车入库。
+
+### BV-33 · 12 月 4 日 REQ-01：强制锁定亮色模式并保留日夜光效
+- **关联项**：`D7-07`、`VQ-14`
+- **当前状态**：自动化 + DevTools 深色系统模拟 **`PASS`**；**真实 iOS / Android 深色模式真机 `PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：将系统/浏览器外观切至深色模式（Dark Mode），验证 DormOS 页面仍强制渲染 Frutiger Aero 亮色主题（`color-scheme: light only`），同时 `18:10`/`09:00` 日夜动态光照系统完整可用。
+
 ---
 
 ## 三、Batch D 实机验收签核总表（2026-11-29 PC 浏览器与 DevTools 实测回填）
@@ -244,3 +279,10 @@
 | **BV-24** | `D6-04`, `VQ-13` | **`PASS`** | **`PASS`（`1024×768`）** | **`PENDING_DEVICE_VERIFICATION`** | Chrome 实测客厅沙发 → 卧室睡眠（`resting / lying_bed (2.7, 0.78, 2.35)`）→ 返回客厅沙发全路径 `remainingWaypoints=0` / `pathBlocked=false`，绕行床边过道 `(4.72, 2.65)` 全程零穿模 |
 | **BV-25** | `D6-05`, `VQ-13` | **`PASS`** | **`PASS`（`1024×768`）** | **`PENDING_DEVICE_VERIFICATION`** | Chrome 实测首屏静置 5s 正常入自主跟随；进 `手动` 并移动至客厅后静置 `6.2s` 保持 `手动` 不回切；点击 `自主中` 后右键拖动自由视角 `yaw=-25.6°`，静置 `5.8s` 再次稳定恢复 `FollowHuman / yaw=0.0° / pitch=0.0°` |
 | **BV-26** | `D6-06`, `VQ-13` | **`PASS`** | **`PASS`（`1024×768`）** | **`PENDING_DEVICE_VERIFICATION`（真机 iPad Safari 需复测）** | PC `1440×900`（`dc=77–85`）与 PAD `1024×768`（`dc=81`、`tri=48986`、Console 0 消息）开启全屋灯光地面光斑均平滑柔和；底层改用 `NeutralToneMapping` + `precision:highp` + 无 Mipmap 线性 `DataTexture` 光斑（边缘 Alpha 0）+ `normalBias=0.035`，物理 iPad Safari 待真机复核；证据见 `docs/audit/screenshots/day6_pad_lights_1024x768.png` |
+| **BV-27** | `D7-01`, `VQ-14` | — | **`PASS`（`390×844`）** | **`PENDING_DEVICE_VERIFICATION`** | DevTools `390×844` 实测移动端 `followHumanZoom=2.15`（`focusRoomZoom=2.10`、`maxZoom=3.2`），人物与工位家具占据视口中央清晰可见，`dc=66`；证据见 `docs/audit/screenshots/dec4_mobile_focus_collapsed.png` |
+| **BV-28** | `D7-02`, `VQ-14` | — | **`PASS`（`390×844`）** | **`PENDING_DEVICE_VERIFICATION`** | DevTools `390×844` 展开 Bottom Sheet 至 `440px`（`sheetRect.top=320`）：`viewOffsetY=164.0`、`resizeDelta=0`（零闪烁），`林栖 · 学习中` 标签距面板顶边 **`146px`**，收起平滑复位至 `0.0`、`dc=62`；证据见 `docs/audit/screenshots/dec4_mobile_focus_expanded.png` |
+| **BV-29** | `D7-03`, `VQ-14` | **`PASS`** | **`PASS`（`390×844`）** | **`PENDING_DEVICE_VERIFICATION`** | `getHumanFocusGridPoint`（`z=0.6`）+ 实时 3D `getHumanFocusAnchor()` 全房间误差 `<0.05`；`390×844` 实测 `humanLabelRect=(157.5, 320, w=75.6)` 居中于 `370px` 画布正中 |
+| **BV-30** | `D7-04`, `VQ-14` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 客厅沙发 `(5.58, 7.18)` → 点击车位轨迹经南走廊入玄关 (`minX=2.16`, `worldZ=8.05`) 再行至 `(5.55, 11.05)`，全程零穿墙穿模；证据见 `docs/audit/screenshots/dec4_pc_living_to_garage_entryway.png` |
+| **BV-31** | `D7-05`, `VQ-14` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome `15:05 出门`（`entryway / leaving`）实测：玄关合页门外推打开、人物停驻 `(0.52, 7.25)` 跨步出门、`dc=81`；证据见 `docs/audit/screenshots/dec4_pc_leaving_open_door.png` |
+| **BV-32** | `D7-06`, `VQ-14` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 外出→“返程”→“归家”实测：`worldX` 自 `14.8→13.62→12.38→9.85→8.1` 沿画面右下底部车行道正向前行入库，头灯 `#fef08a` 点亮；证据见 `docs/audit/screenshots/dec4_pc_car_return_forward.png` |
+| **BV-33** | `D7-07`, `VQ-14` | **`PASS`** | **`PASS`（`colorScheme: dark` 模拟）** | **`PENDING_DEVICE_VERIFICATION`** | DevTools 开启系统深色模拟（`prefers-color-scheme: dark` 为 `true`）下实测 `meta[name="color-scheme"]="light only"`、根计算属性 `light only`、Frutiger Aero 亮色不变；`18:10` 动态日夜光照 `daylight=0.75/0.82`、`dc=61–87`、Console `0` 错 `0` 警；证据见 `docs/audit/screenshots/dec4_mobile_light_locked_under_os_dark.png` |
