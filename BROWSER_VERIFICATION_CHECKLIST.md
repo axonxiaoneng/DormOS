@@ -240,6 +240,26 @@
 - **当前状态**：自动化 + DevTools 深色系统模拟 **`PASS`**；**真实 iOS / Android 深色模式真机 `PENDING_DEVICE_VERIFICATION`**
 - **操作步骤**：将系统/浏览器外观切至深色模式（Dark Mode），验证 DormOS 页面仍强制渲染 Frutiger Aero 亮色主题（`color-scheme: light only`），同时 `18:10`/`09:00` 日夜动态光照系统完整可用。
 
+### BV-34 · 12 月 4 日 BUG-07：手机端 FollowHuman 手动切换房间平滑过渡不抽动
+- **关联项**：`D8-01`、`VQ-15`
+- **当前状态**：自动化 + DevTools `390×844` **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：手机竖屏下处于 `跟随 · 林栖` 状态并展开面板，点击切换房间（如 `书房 -> 客厅`），确认相机平滑跟随过渡（无先跳向终点房间或 `isAnimating` 回声瞬拉回），`resizeDelta=0`。
+
+### BV-35 · 12 月 4 日 BUG-08：出门与返程沿真实玄关开口穿门往返
+- **关联项**：`D8-02`、`VQ-15`
+- **当前状态**：自动化 + PC Chrome 实测 **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：从客厅点击前往车位，再出门返程点击归家；确认玄关门及门上玻璃同步外摆开启，人物去程经 `x=0, z∈[6.1, 8.4]` 真正穿过玄关门洞再沿室外步道抵达车位、返程同样经室外步道穿玄关门洞回到室内。
+
+### BV-36 · 12 月 4 日 BUG-10：DormEV 返程直入车位中心且未上车人物立于主驾驶门旁
+- **关联项**：`D8-03`、`VQ-15`
+- **当前状态**：自动化 + PC Chrome 实测 **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：车辆外出后点击“返程”→“归家”，确认 DormEV 从画面右下方正向前行直达车位中心 `x=8.1` 停靠（不停留于车位外），且未上车前往车位时人物停站于左舵主驾驶门旁 `(7.75, 12.5)` 面向车身。
+
+### BV-37 · 12 月 4 日 REQ-02：骨骼绑定 3D 人物 GLB 替换与全状态动画适配
+- **关联项**：`D8-04`、`VQ-15`
+- **当前状态**：自动化 + PC Chrome + DevTools `390×844` **`PASS`**；物理手机真机 **`PENDING_DEVICE_VERIFICATION`**
+- **操作步骤**：加载 `public/models/characters/linqi_human.glb`（Kenney CC0 1.0），依次切换站立、行走、客厅沙发坐姿、书房椅办公、卧室躺床休息（头枕北侧枕头）、玄关出门与车位交互；确认无穿模或程序化圆柱残留，全库 `18 GLB / 21 实例` 正常、Draw Calls `< 90`、Console `0` 报错。
+
 ---
 
 ## 三、Batch D 实机验收签核总表（2026-11-29 PC 浏览器与 DevTools 实测回填）
@@ -286,3 +306,7 @@
 | **BV-31** | `D7-05`, `VQ-14` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome `15:05 出门`（`entryway / leaving`）实测：玄关合页门外推打开、人物停驻 `(0.52, 7.25)` 跨步出门、`dc=81`；证据见 `docs/audit/screenshots/dec4_pc_leaving_open_door.png` |
 | **BV-32** | `D7-06`, `VQ-14` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 外出→“返程”→“归家”实测：`worldX` 自 `14.8→13.62→12.38→9.85→8.1` 沿画面右下底部车行道正向前行入库，头灯 `#fef08a` 点亮；证据见 `docs/audit/screenshots/dec4_pc_car_return_forward.png` |
 | **BV-33** | `D7-07`, `VQ-14` | **`PASS`** | **`PASS`（`colorScheme: dark` 模拟）** | **`PENDING_DEVICE_VERIFICATION`** | DevTools 开启系统深色模拟（`prefers-color-scheme: dark` 为 `true`）下实测 `meta[name="color-scheme"]="light only"`、根计算属性 `light only`、Frutiger Aero 亮色不变；`18:10` 动态日夜光照 `daylight=0.75/0.82`、`dc=61–87`、Console `0` 错 `0` 警；证据见 `docs/audit/screenshots/dec4_mobile_light_locked_under_os_dark.png` |
+| **BV-34** | `D8-01`, `VQ-15` | — | **`PASS`（`390×844`）** | **`PENDING_DEVICE_VERIFICATION`** | DevTools `390×844` 展开面板下 `书房→客厅` 连续切换，`FollowHuman` 维持 `7.5/s` 平滑阻尼追踪且 `viewOffsetY=164.0`、`resizeDelta=0`、无抽动回拉（`dc=68–69`）；证据见 `docs/audit/screenshots/dec4_r2_mobile_character_follow.png` |
+| **BV-35** | `D8-02`, `VQ-15` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测：客厅→车位经 `x=1.55→0.84→-0.04→-0.85`（`z=7.45`）穿过打开的玄关门洞再沿 `x=-0.85, z=13.45` 室外人行道抵达驾驶位；归家返程同样经室外人行道穿 `x=-0.14→0.73` 门洞回到室内客厅，全程 `pathBlocked=false` |
+| **BV-36** | `D8-03`, `VQ-15` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 外出→“返程”实测：DormEV 自 `x=14.8` 正向前行经 `10.6` 直入车位中心 `x=8.1`（`animPhase=approaching`, `inCarVis=true`），未上车时人物停驻左舵主驾驶门旁 `(7.75, 12.5)`；证据见 `docs/audit/screenshots/dec4_r2_pc_{door_crossing_and_driver_door,car_parked_and_driver_stand}.png` |
+| **BV-37** | `D8-04`, `VQ-15` | **`PASS`** | **`PASS`（`390×844`）** | **`PENDING_DEVICE_VERIFICATION`** | `linqi_human.glb`（258,532 B，732 tris，CC0 1.0）全 18 GLB / 21 实例均 `glb_loaded`；书房座椅、客厅沙发、卧室睡床（头枕北侧枕头）、玄关与车位站姿均正常无拐杖/穿模，PC `dc=76–84 < 90`、Console `0` 消息、`18:10` 动态光效正常（`daylight=0.25`, `sunElevation=13.6`）；证据见 `docs/audit/screenshots/dec4_r2_{mobile_character_follow,pc_character_sofa,pc_character_bed}.png` |
