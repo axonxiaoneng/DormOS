@@ -9,9 +9,14 @@ import {
 import { ACTIVITY_META } from '../core/humanEngine';
 import { formatSimTime } from '../core/initialState';
 import { useDormOSActions, useDormOSClock, useDormOSCore } from '../core/store';
-import type { SheetDragMetrics } from '../pages/HomePage';
 import type { RoomId } from '../types/dormos';
 import { DeviceControlCard } from './DeviceControlCard';
+
+export interface SheetDragMetrics {
+  active: boolean;
+  heightPx: number;
+  progress: number; // 0 (collapsed) -> 1 (expanded)
+}
 
 /** AUD-011: Isolated 1Hz clock/lux leaf subscribers so the parent panel & device cards stay at 0 renders/sec. */
 function PanelClockText() {
@@ -393,6 +398,7 @@ export function FloatingSmartControlPanel({
     toggleCarLock,
     toggleCarCharging,
     boardCar,
+    exitCar,
     approachHomeInCar,
     completeCarReturn,
   } = useDormOSActions();
@@ -816,7 +822,10 @@ export function FloatingSmartControlPanel({
                     <span>车辆页</span>
                   </button>
                 </div>
-                <div className="compact-seg-group compact-seg-group--stretch">
+                <div
+                  className="compact-seg-group compact-seg-group--stretch"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <button
                     type="button"
                     className={`aqua-chip-btn${state.car.locked ? ' is-active-green' : ''}`}
@@ -847,13 +856,22 @@ export function FloatingSmartControlPanel({
                     </button>
                   )}
                   {state.car.location === 'home' && state.human.inCar && (
-                    <button
-                      type="button"
-                      className="aqua-chip-btn is-active"
-                      onClick={sendHumanOut}
-                    >
-                      出发
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="aqua-chip-btn"
+                        onClick={exitCar}
+                      >
+                        下车
+                      </button>
+                      <button
+                        type="button"
+                        className="aqua-chip-btn is-active"
+                        onClick={sendHumanOut}
+                      >
+                        出发
+                      </button>
+                    </>
                   )}
                   {state.car.location === 'away' && (
                     <button

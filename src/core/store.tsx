@@ -154,6 +154,8 @@ export function resolveManualHoldForAction(
   switch (action.type) {
     case 'SET_HUMAN_MODE':
       return action.mode === 'manual';
+    case 'SET_HUMAN_PAUSED':
+      return action.paused;
     case 'RESET_STATE':
       return false;
     case 'MANUAL_MOVE_HUMAN':
@@ -366,6 +368,7 @@ function preparePhysicalArrival(state: DormOSState): DormOSState {
       location: 'home',
       tripStatus: 'parked',
       locked: true,
+      cabinAcOn: false,
     },
   };
 }
@@ -895,6 +898,7 @@ export function reduceDormOSActionWithEvents(
       const roomLabel = ROOM_ISO_ANCHORS[action.roomId].label;
       const wasAway =
         state.human.location === 'outside' || state.car.location !== 'home';
+      const wasSleeping = state.human.activity === 'resting';
 
       let baseState: DormOSState = {
         ...state,
@@ -927,6 +931,27 @@ export function reduceDormOSActionWithEvents(
         );
       }
       baseState = settleParkedCarIfExited(state.human, state.car, baseState);
+      if (wasSleeping) {
+        return runActionPipeline(
+          baseState,
+          [
+            {
+              type: 'Human.WokeUp',
+              source: 'user',
+              bypassCooldown: true,
+              payload: { roomId: action.roomId, wokeFromSleep: true },
+              evaluateRules: true,
+            },
+            {
+              type: 'Human.MovedRoom',
+              source: 'user',
+              payload: { roomId: action.roomId },
+              evaluateRules: false,
+            },
+          ],
+          ctx,
+        );
+      }
       return runActionPipeline(
         baseState,
         [
@@ -978,6 +1003,10 @@ export function reduceDormOSActionWithEvents(
       if (action.activity === 'returning' && !canApproachHomeInCar(state.car)) {
         return noChange();
       }
+
+      const wasAway =
+        state.human.location === 'outside' || state.car.location !== 'home';
+      const wasSleeping = state.human.activity === 'resting';
 
       const walkingLeaveEvents =
         action.activity === 'leaving'
@@ -1038,32 +1067,36 @@ export function reduceDormOSActionWithEvents(
       }
 
       if (action.activity === 'resting') {
+        const restingEvents = wasAway
+          ? (['Human.ArrivedHome', 'Human.EnteredBedroomSleep'] as const)
+          : (['Human.EnteredBedroomSleep'] as const);
         return runActionPipeline(
           baseState,
-          [
-            {
-              type: 'Human.EnteredBedroomSleep',
-              source: 'user',
-              bypassCooldown: true,
-              payload: { activity: action.activity },
-              evaluateRules: true,
-            },
-          ],
+          restingEvents.map((evt) => ({
+            type: evt,
+            source: 'user',
+            bypassCooldown: true,
+            payload: { activity: action.activity },
+            evaluateRules: true,
+          })),
           ctx,
         );
       }
       if (action.activity === 'studying') {
+        const studyingEvents = wasAway
+          ? (['Human.ArrivedHome', 'Human.StartedStudying'] as const)
+          : wasSleeping
+            ? (['Human.WokeUp', 'Human.StartedStudying'] as const)
+            : (['Human.StartedStudying'] as const);
         return runActionPipeline(
           baseState,
-          [
-            {
-              type: 'Human.StartedStudying',
-              source: 'user',
-              bypassCooldown: true,
-              payload: { activity: action.activity },
-              evaluateRules: true,
-            },
-          ],
+          studyingEvents.map((evt) => ({
+            type: evt,
+            source: 'user',
+            bypassCooldown: true,
+            payload: { activity: action.activity },
+            evaluateRules: true,
+          })),
           ctx,
         );
       }
@@ -1086,10 +1119,7 @@ export function reduceDormOSActionWithEvents(
           ctx,
         );
       }
-      if (
-        action.activity === 'idle' &&
-        (state.human.location === 'outside' || state.car.location !== 'home')
-      ) {
+      if (wasAway) {
         return runActionPipeline(
           baseState,
           [
@@ -1099,6 +1129,27 @@ export function reduceDormOSActionWithEvents(
               bypassCooldown: true,
               payload: { activity: action.activity },
               evaluateRules: true,
+            },
+          ],
+          ctx,
+        );
+      }
+      if (wasSleeping) {
+        return runActionPipeline(
+          baseState,
+          [
+            {
+              type: 'Human.WokeUp',
+              source: 'user',
+              bypassCooldown: true,
+              payload: { activity: action.activity, wokeFromSleep: true },
+              evaluateRules: true,
+            },
+            {
+              type: 'Human.ActivityChanged',
+              source: 'user',
+              payload: { activity: action.activity },
+              evaluateRules: false,
             },
           ],
           ctx,
@@ -1470,19 +1521,33 @@ export function reduceDormOSActionWithEvents(
         emittedEvents: [],
       };
 
-    case 'AUTO_SET_RULE_PRIORITY':
+    case 'AUTO_SET_RULE_PRIORITY': {
+      if (!Number.isFinite(action.priority)) {
+        return noChange();
+      }
+      const clampedPriority = Math.min(
+        100,
+        Math.max(1, Math.round(action.priority)),
+      );
+      const targetRule = state.automation.rules.find(
+        (r) => r.id === action.ruleId,
+      );
+      if (!targetRule || targetRule.priority === clampedPriority) {
+        return noChange();
+      }
       return {
         nextState: {
           ...state,
           automation: {
             ...state.automation,
             rules: state.automation.rules.map((r) =>
-              r.id === action.ruleId ? { ...r, priority: action.priority } : r,
+              r.id === action.ruleId ? { ...r, priority: clampedPriority } : r,
             ),
           },
         },
         emittedEvents: [],
       };
+    }
 
     case 'AUTO_CLEAR_LOGS':
       return {
@@ -2081,6 +2146,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
     if (
       accepted ||
       action.type === 'SET_HUMAN_MODE' ||
+      action.type === 'SET_HUMAN_PAUSED' ||
       action.type === 'ACTIVATE_SCENE' ||
       action.type === 'RESET_STATE'
     ) {
@@ -2381,26 +2447,21 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // Gentle home EV charging tick
+  const canChargeTick =
+    isPageVisible &&
+    state.car.location === 'home' &&
+    state.car.charging &&
+    state.car.batteryPercent < 100;
+
   useEffect(() => {
-    if (
-      !isPageVisible ||
-      state.car.location !== 'home' ||
-      !state.car.charging ||
-      state.car.batteryPercent >= 100
-    ) {
+    if (!canChargeTick) {
       return;
     }
     const timer = window.setInterval(() => {
       dispatchAction({ type: 'CAR_CHARGE_TICK' });
     }, 3500);
     return () => window.clearInterval(timer);
-  }, [
-    isPageVisible,
-    state.car.location,
-    state.car.charging,
-    state.car.batteryPercent,
-    dispatchAction,
-  ]);
+  }, [canChargeTick, dispatchAction]);
 
   // Simulation clock loop (single source of truth: isSimulationClockActive; AUD-003)
   useEffect(() => {
@@ -2473,9 +2534,9 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
     (roomId: RoomId) => {
       stopTripDemo();
       dispatchAction({ type: 'MANUAL_MOVE_HUMAN', roomId });
-      setSelectedRoomIdState(roomId);
+      setSelectedRoomId(roomId);
     },
-    [dispatchAction, stopTripDemo],
+    [dispatchAction, setSelectedRoomId, stopTripDemo],
   );
 
   const setHumanActivity = useCallback(

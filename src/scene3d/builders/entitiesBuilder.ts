@@ -1574,13 +1574,27 @@ export function buildProceduralEntities(
     if (activeHumanClipName !== clip.name) {
       const prevAction = activeHumanAction;
       const nextAction = humanMixer.clipAction(clip);
+      if (advanceZeroStep || !prevAction || prevAction === nextAction) {
+        humanMixer.stopAllAction();
+      } else {
+        // Keep only prevAction for smooth 0.16s crossfade; stop any older rapid-switch actions
+        for (const candidateClip of humanClipsByName.values()) {
+          if (candidateClip === clip) {
+            continue;
+          }
+          const candidateAction = humanMixer.existingAction(candidateClip);
+          if (candidateAction && candidateAction !== prevAction) {
+            candidateAction.stop();
+          }
+        }
+      }
       nextAction.enabled = true;
-      nextAction.setLoop(loopOnce ? LoopOnce : LoopRepeat, Infinity);
+      nextAction.setLoop(loopOnce ? LoopOnce : LoopRepeat, loopOnce ? 1 : Infinity);
       nextAction.clampWhenFinished = loopOnce;
       nextAction.reset();
       nextAction.setEffectiveTimeScale(timeScale);
       nextAction.setEffectiveWeight(1);
-      if (prevAction && prevAction !== nextAction) {
+      if (!advanceZeroStep && prevAction && prevAction !== nextAction) {
         prevAction.crossFadeTo(nextAction, 0.16, false);
       }
       nextAction.play();
@@ -1820,6 +1834,12 @@ export function buildProceduralEntities(
       // S6-LOG-15: When stepping out of the car (or returning from outside), spawn at
       // the driver-side bay step-out anchor beside the EV so walking never clips the hood!
       if (justExitedCarOrHidden) {
+        // Clear any stale clip state after being hidden (inCar / outside) so next pose plays cleanly
+        if (!prevStandingVisible && humanMixer) {
+          humanMixer.stopAllAction();
+          activeHumanClipName = null;
+          activeHumanAction = null;
+        }
         humanPos.set(
           ROOM_STAND_ANCHORS.garage.x,
           0.05,

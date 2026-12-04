@@ -8,7 +8,10 @@ import {
   type CSSProperties,
 } from 'react';
 import { ApartmentIsoSvg } from '../components/ApartmentIsoSvg';
-import { FloatingSmartControlPanel } from '../components/FloatingSmartControlPanel';
+import {
+  FloatingSmartControlPanel,
+  type SheetDragMetrics,
+} from '../components/FloatingSmartControlPanel';
 import { HomeIcon } from '../components/Icons';
 import { useCamera } from '../core/cameraContext';
 import {
@@ -30,11 +33,7 @@ const Apartment3DViewport = lazy(() =>
   })),
 );
 
-export interface SheetDragMetrics {
-  active: boolean;
-  heightPx: number;
-  progress: number; // 0 (collapsed) -> 1 (expanded)
-}
+export type { SheetDragMetrics };
 
 export interface HomePageProps {
   isHomeActive?: boolean;

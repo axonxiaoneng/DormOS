@@ -1210,6 +1210,14 @@ export class DormScene3DEngine {
         clampedMicro,
         { allowFullYawOrbit: true },
       );
+      if (this.lastCameraState.mode === 'FollowHuman' && this.entitiesRig) {
+        const liveTarget = this.entitiesRig.getHumanFocusAnchor();
+        refitPose.target = {
+          x: liveTarget.x,
+          y: liveTarget.y,
+          z: liveTarget.z,
+        };
+      }
       this.distanceGoal = refitPose.distance;
       this.targetGoal.set(
         refitPose.target.x,

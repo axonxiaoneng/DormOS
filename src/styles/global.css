@@ -2250,6 +2250,83 @@ body {
   }
 }
 
+/* === Short Landscape Mobile / Handheld Viewports (e.g. 844x390, 812x375, 932x430) === */
+@media (min-width: 761px) and (max-height: 500px) {
+  .app-shell.is-home-locked .nav-bar {
+    top: 8px;
+    left: 8px;
+    width: 144px;
+    padding: 7px 8px;
+    gap: 3px;
+    border-radius: 18px;
+  }
+
+  .nav-desktop-header {
+    padding: 2px 4px 6px;
+    margin-bottom: 2px;
+    gap: 7px;
+  }
+
+  .nav-desktop-header .aero-orb {
+    width: 24px;
+    height: 24px;
+  }
+
+  .nav-desktop-sub {
+    display: none;
+  }
+
+  .nav-desktop-title {
+    font-size: 13px;
+  }
+
+  .nav-item {
+    min-height: 34px;
+    padding: 5px 9px;
+    font-size: 12px;
+    gap: 7px;
+  }
+
+  .home-brand-bar {
+    top: 8px;
+    left: 160px;
+  }
+
+  .home-brand-sub {
+    display: none;
+  }
+
+  .camera-hud-pill {
+    bottom: 8px;
+    left: 8px;
+    padding: 3px 6px 3px 8px;
+    gap: 5px;
+    font-size: 10.5px;
+  }
+
+  .camera-zoom-slider {
+    width: 54px;
+  }
+
+  .floating-control-panel,
+  .floating-control-panel.is-collapsed {
+    top: 8px;
+    right: 8px;
+    width: 288px;
+    max-height: calc(100dvh - 16px);
+    padding: 7px 9px;
+  }
+
+  .hero-hint-bar {
+    bottom: 46px;
+    left: 160px;
+    transform: none;
+    max-width: calc(100vw - 468px);
+    font-size: 11px;
+    padding: 4px 10px;
+  }
+}
+
 /* === Accessibility: Reduced Motion === */
 @media (prefers-reduced-motion: reduce) {
   *,

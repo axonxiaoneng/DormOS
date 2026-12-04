@@ -10187,6 +10187,70 @@ async function runM6A1aAsyncTests(): Promise<void> {
       }
     },
   );
+
+  await runAsyncTest(
+    'FA-06',
+    'Final audit: createGlbAssetRegistry clears aborted in-flight entry immediately so same-tick Caller B starts fresh load instead of joining aborted fetch',
+    async () => {
+      const deferreds: Array<{
+        resolveFetch: () => void;
+        signalAborted: () => boolean;
+      }> = [];
+
+      const registry = createGlbAssetRegistry({
+        fetchImpl: (_url, init) =>
+          new Promise((resolve, reject) => {
+            const sig = init?.signal;
+            if (sig?.aborted) {
+              reject(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            sig?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+            deferreds.push({
+              resolveFetch: () =>
+                resolve({
+                  ok: true,
+                  status: 200,
+                  arrayBuffer: async () => new ArrayBuffer(16),
+                }),
+              signalAborted: () => Boolean(sig?.aborted),
+            });
+          }),
+        parseGlbAsync: async () => {
+          const scene = new Group();
+          scene.add(new Mesh(new BoxGeometry(1, 1, 1), new MeshStandardMaterial()));
+          return { scene, animations: [] };
+        },
+      });
+
+      const acA = new AbortController();
+      const promiseA = registry.acquireInstance('/models/fa_race.glb', {
+        signal: acA.signal,
+      });
+      assert.equal(deferreds.length, 1);
+
+      // Abort the only waiter, then IMMEDIATELY acquire again in the same tick before promiseA settles
+      acA.abort();
+      const promiseB = registry.acquireInstance('/models/fa_race.glb');
+
+      assert.equal(deferreds.length, 2, 'Caller B must initiate a fresh fetch instead of joining aborted waiter entry');
+      assert.equal(deferreds[0].signalAborted(), true);
+      assert.equal(deferreds[1].signalAborted(), false);
+
+      deferreds[1].resolveFetch();
+
+      const [resA, resB] = await Promise.all([promiseA, promiseB]);
+      assert.equal(resA.status, 'aborted');
+      assert.equal(resB.status, 'loaded');
+      if (resB.status === 'loaded') {
+        resB.handle.dispose();
+      }
+      assert.equal(registry.getStats().totalFetches, 2);
+      registry.pruneUnused();
+    },
+  );
 }
 
 // =========================================================================
@@ -11077,6 +11141,374 @@ runTest('D8-03', 'Dec 4 BUG-10: Returning DormEV completes full bay entry to x=8
   } finally {
     rig.disposeResources();
   }
+});
+
+// =========================================================================
+// 9G. Final Full-Audit Regression Tests (FA-01 ~ FA-07)
+// =========================================================================
+
+runTest('FA-01', 'BUG-09: Manual room switch while sleeping emits Human.WokeUp, executes rule_morning_wakeup, respects disabled rules, & preserves awake bedroom boundary', () => {
+  const s0 = createInitialState();
+
+  // Put human into sleep mode (sleep scene, curtains shut, lights off)
+  const sleeping = reduceDormOSActionWithEvents(s0, {
+    type: 'MANUAL_SET_ACTIVITY',
+    activity: 'resting',
+  });
+  assert.equal(sleeping.nextState.human.activity, 'resting');
+  assert.equal(sleeping.nextState.home.activeScene, 'sleep');
+  assert.equal(
+    (sleeping.nextState.home.devices.curtain_bedroom as { openPercent: number }).openPercent,
+    0,
+  );
+
+  // 1. Manual move from bedroom sleep -> living: emits Human.WokeUp + Human.MovedRoom and runs rule_morning_wakeup
+  const wokeToLiving = reduceDormOSActionWithEvents(sleeping.nextState, {
+    type: 'MANUAL_MOVE_HUMAN',
+    roomId: 'living',
+  });
+  assert.deepEqual(
+    wokeToLiving.emittedEvents.filter((e) => e.depth === 0).map((e) => e.type),
+    ['Human.WokeUp', 'Human.MovedRoom'],
+  );
+  assert.ok(
+    wokeToLiving.emittedEvents.some((e) => e.type === 'Scene.Activated' && e.depth > 0),
+    'rule_morning_wakeup must cascade Scene.Activated downstream',
+  );
+  assert.equal(wokeToLiving.nextState.human.location, 'living');
+  assert.equal(wokeToLiving.nextState.human.activity, 'walking');
+  assert.equal(wokeToLiving.nextState.home.activeScene, 'morning');
+  assert.equal(
+    (wokeToLiving.nextState.home.devices.curtain_living as { openPercent: number }).openPercent,
+    85,
+  );
+  assert.equal(
+    (wokeToLiving.nextState.home.devices.curtain_bedroom as { openPercent: number }).openPercent,
+    75,
+  );
+  assert.equal(
+    wokeToLiving.nextState.automation.logs.some(
+      (l) => l.ruleId === 'rule_morning_wakeup' && l.outcome === 'executed',
+    ),
+    true,
+  );
+
+  // 2. Manual stand up in bedroom itself & manual move to garage while sleeping also emit Human.WokeUp
+  const wokeInBedroom = reduceDormOSActionWithEvents(sleeping.nextState, {
+    type: 'MANUAL_MOVE_HUMAN',
+    roomId: 'bedroom',
+  });
+  assert.deepEqual(
+    wokeInBedroom.emittedEvents.filter((e) => e.depth === 0).map((e) => e.type),
+    ['Human.WokeUp', 'Human.MovedRoom'],
+  );
+  assert.equal(wokeInBedroom.nextState.home.activeScene, 'morning');
+
+  const wokeToGarage = reduceDormOSActionWithEvents(sleeping.nextState, {
+    type: 'MANUAL_MOVE_HUMAN',
+    roomId: 'garage',
+  });
+  assert.deepEqual(
+    wokeToGarage.emittedEvents.filter((e) => e.depth === 0).map((e) => e.type),
+    ['Human.WokeUp', 'Human.MovedRoom'],
+  );
+  assert.equal(wokeToGarage.nextState.human.activity, 'leaving');
+  assert.equal(wokeToGarage.nextState.home.activeScene, 'morning');
+
+  // 3. Respects disabled engine / disabled rule_morning_wakeup
+  const disabledEngine = dormOSReducer(sleeping.nextState, {
+    type: 'AUTO_SET_ENGINE_ENABLED',
+    enabled: false,
+  });
+  const movedDisabled = reduceDormOSActionWithEvents(disabledEngine, {
+    type: 'MANUAL_MOVE_HUMAN',
+    roomId: 'living',
+  });
+  assert.equal(movedDisabled.nextState.home.activeScene, 'sleep');
+  assert.equal(
+    (movedDisabled.nextState.home.devices.curtain_bedroom as { openPercent: number }).openPercent,
+    0,
+  );
+
+  // 4. Existing rule boundary preserved: awake living -> bedroom must NOT emit WokeUp or EnteredBedroomSleep
+  const awakeLiving = reduceDormOSActionWithEvents(wokeToLiving.nextState, {
+    type: 'MANUAL_MOVE_HUMAN',
+    roomId: 'bedroom',
+  });
+  assert.deepEqual(
+    awakeLiving.emittedEvents.map((e) => e.type),
+    ['Human.MovedRoom'],
+  );
+  assert.equal(awakeLiving.nextState.human.location, 'bedroom');
+  assert.equal(awakeLiving.nextState.human.activity, 'walking');
+});
+
+runTest('FA-02', 'BUG-09: Manual activity switch from sleep emits Human.WokeUp for studying/walking/idle and matches autonomous parity', () => {
+  const s0 = createInitialState();
+  const sleeping = dormOSReducer(s0, {
+    type: 'MANUAL_SET_ACTIVITY',
+    activity: 'resting',
+  });
+  assert.equal(sleeping.home.activeScene, 'sleep');
+
+  // 1. Sleep -> studying emits Human.WokeUp + Human.StartedStudying
+  const studyTransition = reduceDormOSActionWithEvents(sleeping, {
+    type: 'MANUAL_SET_ACTIVITY',
+    activity: 'studying',
+  });
+  assert.deepEqual(
+    studyTransition.emittedEvents.filter((e) => e.depth === 0).map((e) => e.type),
+    ['Human.WokeUp', 'Human.StartedStudying'],
+  );
+  assert.equal(studyTransition.nextState.human.location, 'study');
+  assert.equal(studyTransition.nextState.human.activity, 'studying');
+  assert.equal(studyTransition.nextState.home.activeScene, 'morning');
+  assert.equal(
+    (studyTransition.nextState.home.devices.light_study as { on: boolean; colorTemp: number }).on,
+    true,
+  );
+  assert.equal(
+    (studyTransition.nextState.home.devices.light_study as { on: boolean; colorTemp: number }).colorTemp,
+    5400,
+  );
+  assert.equal(
+    (studyTransition.nextState.home.devices.plug_study as { on: boolean; powerWatts: number }).powerWatts,
+    42,
+  );
+
+  // 2. Sleep -> walking / idle emit Human.WokeUp + Human.ActivityChanged and exit sleep scene
+  const walkTransition = reduceDormOSActionWithEvents(sleeping, {
+    type: 'MANUAL_SET_ACTIVITY',
+    activity: 'walking',
+  });
+  assert.deepEqual(
+    walkTransition.emittedEvents.filter((e) => e.depth === 0).map((e) => e.type),
+    ['Human.WokeUp', 'Human.ActivityChanged'],
+  );
+  assert.equal(walkTransition.nextState.home.activeScene, 'morning');
+
+  const idleTransition = reduceDormOSActionWithEvents(sleeping, {
+    type: 'MANUAL_SET_ACTIVITY',
+    activity: 'idle',
+  });
+  assert.deepEqual(
+    idleTransition.emittedEvents.filter((e) => e.depth === 0).map((e) => e.type),
+    ['Human.WokeUp', 'Human.ActivityChanged'],
+  );
+  assert.equal(idleTransition.nextState.home.activeScene, 'morning');
+
+  // 3. Sleep -> resting (idempotent) must NOT emit Human.WokeUp
+  const stillSleeping = reduceDormOSActionWithEvents(sleeping, {
+    type: 'MANUAL_SET_ACTIVITY',
+    activity: 'resting',
+  });
+  assert.deepEqual(
+    stillSleeping.emittedEvents.filter((e) => e.depth === 0).map((e) => e.type),
+    ['Human.EnteredBedroomSleep'],
+  );
+  assert.equal(stillSleeping.nextState.home.activeScene, 'sleep');
+});
+
+runTest('FA-03', 'Vehicle-Human arrival parity shuts down cabin AC even with automation disabled & emits Human.ArrivedHome from away->activity', () => {
+  const s0 = createInitialState();
+
+  // Drive away & pre-heat cabin AC while outside
+  const awayWithAc = dormOSReducer(
+    dormOSReducer(s0, { type: 'MANUAL_LEAVE_HOME' }),
+    { type: 'CAR_UPDATE_CABIN_AC', on: true, targetTemp: 25 },
+  );
+  assert.equal(awayWithAc.car.location, 'away');
+  assert.equal(awayWithAc.car.cabinAcOn, true);
+
+  // 1. Even with automation engine OFF, preparePhysicalArrival turns cabinAcOn OFF on arrival
+  const awayDisabledEngine = dormOSReducer(awayWithAc, {
+    type: 'AUTO_SET_ENGINE_ENABLED',
+    enabled: false,
+  });
+  const returnedDisabled = dormOSReducer(awayDisabledEngine, {
+    type: 'MANUAL_RETURN_HOME',
+  });
+  assert.equal(returnedDisabled.car.location, 'home');
+  assert.equal(returnedDisabled.car.locked, true);
+  assert.equal(returnedDisabled.car.cabinAcOn, false);
+
+  const movedDisabled = dormOSReducer(awayDisabledEngine, {
+    type: 'MANUAL_MOVE_HUMAN',
+    roomId: 'living',
+  });
+  assert.equal(movedDisabled.car.location, 'home');
+  assert.equal(movedDisabled.car.locked, true);
+  assert.equal(movedDisabled.car.cabinAcOn, false);
+
+  // 2. With automation enabled & low battery while away, switching directly to studying/resting/walking emits Human.ArrivedHome first
+  const lowBatteryAway: DormOSState = {
+    ...awayWithAc,
+    car: {
+      ...awayWithAc.car,
+      batteryPercent: 70,
+    },
+  };
+
+  for (const [activity, expectedEvents] of [
+    ['studying', ['Human.ArrivedHome', 'Human.StartedStudying']],
+    ['resting', ['Human.ArrivedHome', 'Human.EnteredBedroomSleep']],
+    ['walking', ['Human.ArrivedHome']],
+    ['idle', ['Human.ArrivedHome']],
+  ] as const) {
+    const res = reduceDormOSActionWithEvents(lowBatteryAway, {
+      type: 'MANUAL_SET_ACTIVITY',
+      activity,
+    });
+    assert.deepEqual(
+      res.emittedEvents.filter((e) => e.depth === 0).map((e) => e.type),
+      expectedEvents,
+      `Away -> ${activity} must emit Human.ArrivedHome first`,
+    );
+    assert.equal(res.nextState.car.location, 'home');
+    assert.equal(res.nextState.car.locked, true);
+    assert.equal(res.nextState.car.cabinAcOn, false);
+    assert.equal(
+      res.nextState.car.charging,
+      true,
+      `Away -> ${activity} at 70% battery must trigger rule_arrive_charge`,
+    );
+  }
+});
+
+runTest('FA-04', 'SET_HUMAN_PAUSED updates manualHoldActive so 5s idle follow never silently unpauses user pause', () => {
+  const s0 = createInitialState();
+  const pausedState = dormOSReducer(s0, { type: 'SET_HUMAN_PAUSED', paused: true });
+  assert.equal(pausedState.human.isPaused, true);
+  assert.equal(
+    resolveManualHoldForAction(
+      false,
+      s0,
+      { type: 'SET_HUMAN_PAUSED', paused: true },
+      pausedState,
+    ),
+    true,
+  );
+
+  const resumedState = dormOSReducer(pausedState, {
+    type: 'SET_HUMAN_PAUSED',
+    paused: false,
+  });
+  assert.equal(resumedState.human.isPaused, false);
+  assert.equal(
+    resolveManualHoldForAction(
+      true,
+      pausedState,
+      { type: 'SET_HUMAN_PAUSED', paused: false },
+      resumedState,
+    ),
+    false,
+  );
+});
+
+runTest('FA-05', 'AUTO_SET_RULE_PRIORITY rejects NaN/Infinity/unknown rules and clamps priority to [1, 100]', () => {
+  const s0 = createInitialState();
+  const targetId = s0.automation.rules[0].id;
+  const origPriority = s0.automation.rules[0].priority;
+
+  const nanRes = reduceDormOSActionWithEvents(s0, {
+    type: 'AUTO_SET_RULE_PRIORITY',
+    ruleId: targetId,
+    priority: Number.NaN,
+  });
+  assert.equal(nanRes.nextState, s0);
+
+  const infRes = reduceDormOSActionWithEvents(s0, {
+    type: 'AUTO_SET_RULE_PRIORITY',
+    ruleId: targetId,
+    priority: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(infRes.nextState, s0);
+
+  const unknownRes = reduceDormOSActionWithEvents(s0, {
+    type: 'AUTO_SET_RULE_PRIORITY',
+    ruleId: 'rule_does_not_exist',
+    priority: 50,
+  });
+  assert.equal(unknownRes.nextState, s0);
+
+  const lowClamped = dormOSReducer(s0, {
+    type: 'AUTO_SET_RULE_PRIORITY',
+    ruleId: targetId,
+    priority: -20,
+  });
+  assert.equal(lowClamped.automation.rules[0].priority, 1);
+
+  const highClamped = dormOSReducer(lowClamped, {
+    type: 'AUTO_SET_RULE_PRIORITY',
+    ruleId: targetId,
+    priority: 999.4,
+  });
+  assert.equal(highClamped.automation.rules[0].priority, 100);
+
+  const restored = dormOSReducer(highClamped, {
+    type: 'AUTO_SET_RULE_PRIORITY',
+    ruleId: targetId,
+    priority: origPriority,
+  });
+  assert.equal(restored.automation.rules[0].priority, origPriority);
+});
+
+runTest('FA-07', 'Guards for 3D resize FollowHuman live anchor, AnimationClip loop/snap hygiene, GLTFLoader recovery, 844x390 landscape CSS, & Garage card bubbling', () => {
+  const engineSrc = readFileSync(
+    resolve(process.cwd(), 'src', 'scene3d', 'DormScene3DEngine.ts'),
+    'utf8',
+  );
+  const resizeIdx = engineSrc.indexOf('public resize(): void {');
+  assert.ok(resizeIdx > 0);
+  const resizeEndIdx = engineSrc.indexOf('private shouldRunLoop()', resizeIdx);
+  assert.ok(resizeEndIdx > resizeIdx);
+  const resizeSlice = engineSrc.slice(resizeIdx, resizeEndIdx);
+  assert.ok(
+    resizeSlice.includes("this.lastCameraState.mode === 'FollowHuman'") &&
+      resizeSlice.includes('getHumanFocusAnchor'),
+    'DormScene3DEngine.resize() must preserve live human focus anchor in FollowHuman mode',
+  );
+
+  const entitiesSrc = readFileSync(
+    resolve(process.cwd(), 'src', 'scene3d', 'builders', 'entitiesBuilder.ts'),
+    'utf8',
+  );
+  assert.ok(entitiesSrc.includes('loopOnce ? 1 : Infinity'));
+  assert.ok(entitiesSrc.includes('humanMixer.stopAllAction()'));
+
+  const loaderSrc = readFileSync(
+    resolve(process.cwd(), 'src', 'scene3d', 'assets', 'gltfAssetLoader.ts'),
+    'utf8',
+  );
+  assert.ok(loaderSrc.includes('gltfLoaderClassPromise = null'));
+
+  const globalCss = readFileSync(
+    resolve(process.cwd(), 'src', 'styles', 'global.css'),
+    'utf8',
+  );
+  assert.ok(
+    globalCss.includes('@media (min-width: 761px) and (max-height: 500px)'),
+    'global.css must handle short landscape viewports like 844x390 cleanly',
+  );
+
+  const sceneCss = readFileSync(
+    resolve(process.cwd(), 'src', 'styles', 'scene3d.css'),
+    'utf8',
+  );
+  assert.ok(
+    sceneCss.includes('@media (min-width: 761px) and (max-width: 1120px) and (max-height: 500px)'),
+    'scene3d.css must position fallback pill without overlapping compact landscape chrome',
+  );
+
+  const fcpSrc = readFileSync(
+    resolve(process.cwd(), 'src', 'components', 'FloatingSmartControlPanel.tsx'),
+    'utf8',
+  );
+  assert.ok(
+    fcpSrc.includes('onClick={(e) => e.stopPropagation()}') &&
+      fcpSrc.includes('onClick={exitCar}'),
+    'Garage EV card action strip must stop propagation and provide 下车 button',
+  );
 });
 
 // =========================================================================

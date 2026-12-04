@@ -33,7 +33,12 @@ export async function loadGltfLoaderClass(): Promise<GltfLoaderClass> {
   if (!gltfLoaderClassPromise) {
     gltfLoaderClassPromise = import(
       'three/examples/jsm/loaders/GLTFLoader.js'
-    ).then((mod) => mod.GLTFLoader);
+    )
+      .then((mod) => mod.GLTFLoader)
+      .catch((err) => {
+        gltfLoaderClassPromise = null;
+        throw err;
+      });
   }
   return gltfLoaderClassPromise;
 }
@@ -1086,6 +1091,9 @@ export function createGlbAssetRegistry(defaultOptions?: {
 
     // 2. Join existing in-flight fetch OR initiate a new deduplicated fetch
     let pending = inFlight.get(url);
+    if (pending && pending.controller.signal.aborted) {
+      pending = undefined;
+    }
     if (!pending) {
       const internalController = new AbortController();
       totalFetches += 1;
@@ -1138,6 +1146,9 @@ export function createGlbAssetRegistry(defaultOptions?: {
       activePending.activeWaiters = Math.max(0, activePending.activeWaiters - 1);
       // Cancel underlying fetch ONLY if ZERO callers still want this URL
       if (activePending.activeWaiters === 0) {
+        if (inFlight.get(url) === activePending) {
+          inFlight.delete(url);
+        }
         activePending.controller.abort();
       }
     };

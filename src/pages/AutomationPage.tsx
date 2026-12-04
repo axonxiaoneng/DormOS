@@ -268,7 +268,7 @@ export function AutomationPage() {
           {filteredLogs.length === 0 ? (
             <div className="metric-tile">
               <span className="metric-sub">
-                暂无匹配的自动化记录，可点击上方规则的「测试触发」或在全屋/车辆页操作人物行为观察实时联动。
+                暂无匹配的自动化记录，可点击上方规则的「模拟触发」或在全屋/车辆页操作人物行为观察实时联动。
               </span>
             </div>
           ) : (

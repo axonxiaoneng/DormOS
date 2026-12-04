@@ -310,3 +310,27 @@
 | **BV-35** | `D8-02`, `VQ-15` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 实测：客厅→车位经 `x=1.55→0.84→-0.04→-0.85`（`z=7.45`）穿过打开的玄关门洞再沿 `x=-0.85, z=13.45` 室外人行道抵达驾驶位；归家返程同样经室外人行道穿 `x=-0.14→0.73` 门洞回到室内客厅，全程 `pathBlocked=false` |
 | **BV-36** | `D8-03`, `VQ-15` | **`PASS`** | — | **`PENDING_DEVICE_VERIFICATION`** | `1440×900` Chrome 外出→“返程”实测：DormEV 自 `x=14.8` 正向前行经 `10.6` 直入车位中心 `x=8.1`（`animPhase=approaching`, `inCarVis=true`），未上车时人物停驻左舵主驾驶门旁 `(7.75, 12.5)`；证据见 `docs/audit/screenshots/dec4_r2_pc_{door_crossing_and_driver_door,car_parked_and_driver_stand}.png` |
 | **BV-37** | `D8-04`, `VQ-15` | **`PASS`** | **`PASS`（`390×844`）** | **`PENDING_DEVICE_VERIFICATION`** | `linqi_human.glb`（258,532 B，732 tris，CC0 1.0）全 18 GLB / 21 实例均 `glb_loaded`；书房座椅、客厅沙发、卧室睡床（头枕北侧枕头）、玄关与车位站姿均正常无拐杖/穿模，PC `dc=76–84 < 90`、Console `0` 消息、`18:10` 动态光效正常（`daylight=0.25`, `sunElevation=13.6`）；证据见 `docs/audit/screenshots/dec4_r2_{mobile_character_follow,pc_character_sofa,pc_character_bed}.png` |
+
+---
+
+## 四、Round 3 全量深度自检与修复签核（`2026-12-04`，基线 `b94aeaf` 之后）
+
+> **说明**：物理手机与物理 PAD 实机测试本轮按项目指令明确延期（仍保持 `PENDING_DEVICE_VERIFICATION`），不以 Chrome DevTools 视口模拟冒充真机验收。
+
+- **自动化检查**：
+  - `npm run typecheck` (`tsc --noEmit`)：通过（exit 0）
+  - `npm run test:core`：**`133 / 133` 全部通过（0 失败）**（含新增 `FA-01` ~ `FA-07`：BUG-09 睡眠切房/切活动唤醒联动、`preparePhysicalArrival` 熄火座舱空调与 `away→activity` 归家事件对齐、`SET_HUMAN_PAUSED` 手动保持、`AUTO_SET_RULE_PRIORITY` 边界校验、`createGlbAssetRegistry` 并发取消竞态、`resize()` FollowHuman 锚点与动画/布局静态防线）
+  - `npm run build` (`tsc -b && vite build`)：通过（`dist/assets/index-*.js` 418.86 kB、`Apartment3DViewport-*.js` 131.38 kB、`three-core-*.js` 613.42 kB、`three-gltf-loader-*.js` 45.59 kB、`index-*.css` 39.30 kB）
+  - 模块依赖循环扫描：`RUNTIME_CYCLES: []`，`ALL_IMPORT_CYCLES: []`（0 运行时循环，0 类型循环）
+
+- **PC Chrome（`1440×900`）与 DevTools 视口模拟（`vite preview` `http://127.0.0.1:4173/`）实测**：
+  - **资源与性能（`1440×900`）**：全部 18 个 GLB / 21 实例 `glb_loaded`（`totalFetches=18`，零外网应用请求）；日间 `drawCalls=82`（`< 90`）、`triangles=49174`、`jsHeapUsedMB=25.59 / 38.08 MB`；黄昏 `18:12` `daylight=0.23`、`sunElevation=12`、`skyTint=#d3d0b6`、`drawCalls=79`；Console 全程 `0` 报错/`0` 警告。
+  - **固定亮色模式验证**：`emulate({ colorScheme: 'dark' })` 下 `prefersDark=true`，根节点与 body `colorScheme="light only"`、Frutiger Aero 亮色不变。
+  - **BUG-09 E2E 实测**：进入睡眠（`睡眠总览`、`122 lux`、`卧室柔光窗帘 0%`）后点击 `客厅` 移动，立即触发 `Human.WokeUp` 退出睡眠（切换为 `跟随 · 林栖`、活跃设备 `9/10`、`客厅全景窗帘 85%`、`1185 lux`、人物平顺走出卧室）。
+  - **车位 EV 卡片交互实测**：展开 `专属车位` 点击 `上车` 后显示 `下车` 与 `出发` 按钮，摄像机保持 `跟随 · 林栖`（未再被冒泡劫持到车库聚焦）；点击 `下车` 正常退回玄关居家。
+  - **DevTools 横屏与竖屏视口实测**（仅布局与交互模拟，**非物理真机**）：
+    - `844×390` 横屏：`hudOverlapNav=false`（左侧紧凑导航 `bottom=244` 距相机 HUD `top=352` 保留 `108px` 间距；品牌条 `right=391` 距右侧面板 `left=548` 保留 `157px` 间距；重叠对 `[]`、`scrollWidth=844`、`drawCalls=80`）
+    - `812×375` 横屏：`hudOverlapNav=false`（`navToHudGapPx=93`，重叠对 `[]`，`scrollWidth=812`）
+    - `390×844` 竖屏：`overlappingPairs=[]`、`scrollWidth=390`、`deviceProfile=mobile`、`viewOffsetY=164.0`、`drawCalls=72`
+    - `320×568` 最小竖屏：`overlappingPairs=[]`、`scrollWidth=320`
+    - `1024×768` PAD 视口：`overlappingPairs=[]`、`scrollWidth=1024`、`deviceProfile=pad`、`drawCalls=76`

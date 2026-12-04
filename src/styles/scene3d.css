@@ -135,6 +135,18 @@
   }
 }
 
+/* Short Landscape Viewports (e.g. 844x390 / 812x375) — avoid brand pill & compact floating panel */
+@media (min-width: 761px) and (max-width: 1120px) and (max-height: 500px) {
+  .scene3d-fallback-pill {
+    top: 48px;
+    left: 160px;
+    transform: none;
+    max-width: calc(100% - 468px);
+    padding: 5px 10px;
+    font-size: 11px;
+  }
+}
+
 /* === Layer 1 Internal HTML 2D Projection Label Layer (D-5) === */
 .scene3d-label-layer {
   position: absolute;
