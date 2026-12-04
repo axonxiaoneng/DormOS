@@ -402,6 +402,8 @@ export interface ProceduralApartmentRig {
   roomFloorTargets: RoomFloorTarget[];
   roomPickMeshes: Object3D[];
   updateSelection: (selectedRoomId: RoomId, hoveredRoomId: RoomId | null) => void;
+  setEntrywayDoorOpen: (open: boolean, options?: { immediate?: boolean }) => void;
+  getEntrywayDoorOpenRatio: () => number;
   updateEnvironment: (
     simMinutes: number,
     weather: WeatherKind,
@@ -756,9 +758,6 @@ export function buildProceduralApartment(
     // Entryway smart door frame (x=0, z=6.1..8.4)
     boxPart(0.22, 0.6, 2.3, 0.0, 2.9, 7.25, 0xeef8ff),
     boxPart(0.22, 3.2, 1.7, 0.0, 1.6, 9.25, 0xeef8ff),
-    // Entryway smart door leaf
-    boxPart(0.14, 2.55, 2.0, 0.04, 1.28, 7.25, 0xffffff),
-    boxPart(0.18, 0.14, 0.34, 0.1, 1.22, 7.95, 0x38bdf8),
 
     // Low cutaway partition wall between Bedroom & Entryway (z=5, x=0..4.0, low height 1.55 for visibility)
     boxPart(3.6, 1.5, 0.16, 1.8, 0.75, 5.0, 0xf4faff),
@@ -786,6 +785,37 @@ export function buildProceduralApartment(
   archMesh.receiveShadow = true;
   archMesh.name = 'apartment_architecture_shell';
   root.add(archMesh);
+
+  // Hinged Entryway Smart Door Leaf (BUG-05: swings outward cleanly when leaving/entering)
+  const entrywayDoorPivot = new Group();
+  entrywayDoorPivot.name = 'entryway_door_pivot';
+  entrywayDoorPivot.position.set(0.04, 0, 6.25);
+  const entrywayDoorParts: ColoredGeometryPart[] = [
+    boxPart(0.14, 2.55, 2.0, 0, 1.28, 1.0, 0xffffff),
+    boxPart(0.18, 0.14, 0.34, 0.06, 1.22, 1.7, 0x38bdf8),
+  ];
+  const entrywayDoorGeo = mergeColoredGeometries(entrywayDoorParts);
+  const entrywayDoorMesh = new Mesh(entrywayDoorGeo, archMat);
+  entrywayDoorMesh.castShadow = true;
+  entrywayDoorMesh.receiveShadow = true;
+  entrywayDoorMesh.name = 'entryway_front_door_leaf';
+  entrywayDoorPivot.add(entrywayDoorMesh);
+  root.add(entrywayDoorPivot);
+  let targetDoorOpen = false;
+  let doorOpenRatio = 0;
+
+  const setEntrywayDoorOpen = (
+    open: boolean,
+    opts?: { immediate?: boolean },
+  ) => {
+    targetDoorOpen = open;
+    if (opts?.immediate) {
+      doorOpenRatio = open ? 1 : 0;
+      entrywayDoorPivot.rotation.y = -doorOpenRatio * 1.15;
+    }
+  };
+
+  const getEntrywayDoorOpenRatio = (): number => Number(doorOpenRatio.toFixed(3));
 
   // Subtle architectural edge accent on plinth
   const plinthEdgeSourceGeo = new BoxGeometry(12.52, 0.58, 13.52);
@@ -1271,6 +1301,18 @@ export function buildProceduralApartment(
     const safeDt =
       Number.isFinite(dtSeconds) && dtSeconds > 0 ? dtSeconds : 0;
 
+    // Smoothly swing hinged entryway door open/closed (BUG-05)
+    const desiredDoorRatio = targetDoorOpen ? 1 : 0;
+    if (Math.abs(desiredDoorRatio - doorOpenRatio) > 0.002) {
+      const doorStep =
+        safeDt > 0 ? 1 - Math.exp(-Math.min(safeDt, 0.25) * 7.5) : 1;
+      doorOpenRatio += (desiredDoorRatio - doorOpenRatio) * doorStep;
+      if (Math.abs(desiredDoorRatio - doorOpenRatio) <= 0.005) {
+        doorOpenRatio = desiredDoorRatio;
+      }
+      entrywayDoorPivot.rotation.y = -doorOpenRatio * 1.15;
+    }
+
     // Subtle animated shimmer on eco reflection pond
     pondClock += Math.min(safeDt, 0.25);
     pondMat.emissiveIntensity =
@@ -1308,6 +1350,8 @@ export function buildProceduralApartment(
     roomFloorTargets,
     roomPickMeshes,
     updateSelection,
+    setEntrywayDoorOpen,
+    getEntrywayDoorOpenRatio,
     updateEnvironment,
     getFurnitureAssetStates: () => ({ ...furnitureAssetStates }),
     disposeFurnitureAssetInstance,

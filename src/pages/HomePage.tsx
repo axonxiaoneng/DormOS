@@ -105,6 +105,22 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
   const camera = useCamera();
   const isDragging = Boolean(dragMetrics?.active);
   const isMobileViewport = camera.profile.deviceProfile === 'mobile';
+  const resolvedMobileSheetHeightPx = !isMobileViewport
+    ? 0
+    : dragMetrics?.active
+      ? dragMetrics.heightPx
+      : panelExpanded
+        ? Math.min(
+            (workspaceRef.current?.clientHeight ||
+              (typeof window !== 'undefined' ? window.innerHeight : 844)) *
+              0.6,
+            440,
+          )
+        : 60;
+  // On mobile, .home-hero-canvas ends 68px above workspace bottom; excess sheet height overlaps bottom canvas
+  const mobileBottomOverlayPx = isMobileViewport
+    ? Math.max(0, Math.round(resolvedMobileSheetHeightPx - 68))
+    : 0;
 
   const latestAutoFollowRef = useRef({
     humanControlMode: state.human.controlMode,
@@ -403,6 +419,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
                 minZoom={camera.profile.minZoom}
                 maxZoom={camera.profile.maxZoom}
                 zoomEnabled={sceneZoomEnabled}
+                bottomOverlayInsetPx={mobileBottomOverlayPx}
                 onLinearZoomChange={camera.applyLinearZoom}
                 onManualPanChange={camera.applyManualPan}
                 onManualInteractingChange={camera.setManualInteracting}

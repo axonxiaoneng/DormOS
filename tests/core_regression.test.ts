@@ -46,6 +46,7 @@ import {
   createInitialCameraSession,
   detectDeviceCameraProfile,
   evaluateForcedOverview,
+  isoToSvgPoint,
   RETURN_OVERVIEW_HOLD_MS,
   ROOM_CAMERA_META,
   type DeviceZoomProfile,
@@ -58,6 +59,7 @@ import {
 } from '../src/core/eventPipeline';
 import {
   DAILY_SCHEDULE,
+  getHumanFocusGridPoint,
   getPositionForLocation,
   planAutonomousTransition,
   planBoardCarEvents,
@@ -156,14 +158,19 @@ import {
   type FetchLike,
 } from '../src/scene3d/assets/gltfAssetLoader';
 import {
+  APPROACHING_CAR_HOLD_X,
+  APPROACHING_CAR_START_X,
   buildProceduralEntities,
+  DEPARTING_CAR_EXIT_X,
   DORM_EV_ALIGNMENT_SPEC,
   DORM_EV_GLB_URL,
+  ENTRYWAY_EXIT_THRESHOLD,
   HUMAN_COLLISION_RADIUS,
   isSegmentClearOfObstacles,
   LIVING_SOFA_SEAT_CENTER,
   LIVING_TV_LOOK_TARGET,
   PARKED_CAR_OBSTACLE_2D,
+  PARKED_CAR_X,
   planHumanWaypoints,
   planValidatedWaypointsFromPosition,
   resolveBedLyingPose,
@@ -185,6 +192,7 @@ import {
   mergeColoredGeometries,
 } from '../src/scene3d/builders/geometryUtils';
 import {
+  computeMobileBottomOverlayShiftPx,
   disposeObjectTree,
   DormScene3DEngine,
   shouldRecenterMicroRotationForCameraTransition,
@@ -4724,7 +4732,7 @@ runTest('M63-02', 'M6.3: DormEV drive-out animation settles to AUD-007 away_hidd
     rightAfterStepOut.human.worldX <= 6.0,
     `Step-out X must clear EV body (<=6.0), got ${rightAfterStepOut.human.worldX}`,
   );
-  for (let i = 0; i < 60; i += 1) {
+  for (let i = 0; i < 100; i += 1) {
     rig.updateFrame(0.05, 4 + i * 0.05);
   }
   tel = rig.getEntityTelemetry();
@@ -10437,6 +10445,252 @@ runTest('D6-06', 'Issue 6 regression: Safari iPad light artifacts mitigated via 
     engineSrc.includes('NeutralToneMapping') &&
       engineSrc.includes("precision: 'highp'"),
     'Renderer must configure NeutralToneMapping and highp precision',
+  );
+});
+
+// =========================================================================
+// 19. Dec 4 Acceptance Remediation & Product Lock (D7-01 .. D7-07)
+// =========================================================================
+
+runTest('D7-01', 'Dec 4 BUG-01: Mobile camera profile elevates FollowHuman/FocusRoom zoom & maxZoom so focused scenes stay crisp on portrait phones', () => {
+  const prevWin = (globalThis as Record<string, unknown>).window;
+  try {
+    (globalThis as Record<string, unknown>).window = {
+      innerWidth: 390,
+      innerHeight: 844,
+      matchMedia: (q: string) => ({ matches: q.includes('coarse') }),
+    };
+    const mobileProfile = detectDeviceCameraProfile();
+    assert.equal(mobileProfile.deviceProfile, 'mobile');
+    assert.ok(
+      mobileProfile.followHumanZoom >= 2.0,
+      `mobile followHumanZoom must be >= 2.0, got ${mobileProfile.followHumanZoom}`,
+    );
+    assert.ok(
+      mobileProfile.focusRoomZoom >= 2.0,
+      `mobile focusRoomZoom must be >= 2.0, got ${mobileProfile.focusRoomZoom}`,
+    );
+    assert.ok(
+      mobileProfile.maxZoom >= 3.0,
+      `mobile maxZoom must be >= 3.0, got ${mobileProfile.maxZoom}`,
+    );
+
+    const s = createInitialState();
+    const overviewPose = cameraStateTo3DPose(
+      buildOverviewState(mobileProfile, 'user', 1),
+      { minZoom: mobileProfile.minZoom, maxZoom: mobileProfile.maxZoom, viewportAspect: 390 / 776 },
+    );
+    const followPose = cameraStateTo3DPose(
+      buildFollowHumanState(s.human, mobileProfile, null, 2),
+      { minZoom: mobileProfile.minZoom, maxZoom: mobileProfile.maxZoom, viewportAspect: 390 / 776 },
+    );
+    assert.ok(
+      followPose.distance < overviewPose.distance * 0.5,
+      `Mobile FollowHuman distance (${followPose.distance.toFixed(2)}) must be < 50% of overview (${overviewPose.distance.toFixed(2)})`,
+    );
+  } finally {
+    if (prevWin === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWin;
+    }
+  }
+});
+
+runTest('D7-02', 'Dec 4 BUG-02: computeMobileBottomOverlayShiftPx centers unobstructed viewport cleanly with zero shift when collapsed', () => {
+  assert.equal(computeMobileBottomOverlayShiftPx(684, 0), 0);
+  assert.equal(computeMobileBottomOverlayShiftPx(684, 2), 0);
+
+  const shiftExpanded = computeMobileBottomOverlayShiftPx(684, 372, 44);
+  const unobstructedCenter = 684 / 2 - shiftExpanded;
+  const expectedVisibleMid = 44 + (684 - 372 - 44) / 2;
+  assert.ok(
+    shiftExpanded > 100 && Math.abs(unobstructedCenter - expectedVisibleMid) < 1e-6,
+    `Expected centered unobstructed Y=${expectedVisibleMid}, got ${unobstructedCenter} (shift=${shiftExpanded})`,
+  );
+
+  // Extreme inset stays cleanly bounded inside 36% of canvas height
+  assert.ok(computeMobileBottomOverlayShiftPx(684, 600, 44) <= 684 * 0.36 + 1e-6);
+});
+
+runTest('D7-03', 'Dec 4 BUG-03: getHumanFocusGridPoint + SVG/3D round-trip and live entitiesRig.getHumanFocusAnchor align across all rooms/poses', () => {
+  const s = createInitialState();
+  const scenarios: Array<{
+    loc: typeof s.human.location;
+    act: typeof s.human.activity;
+    inCar: boolean;
+  }> = [
+    { loc: 'living', act: 'idle', inCar: false },
+    { loc: 'study', act: 'studying', inCar: false },
+    { loc: 'bedroom', act: 'resting', inCar: false },
+    { loc: 'entryway', act: 'leaving', inCar: false },
+    { loc: 'garage', act: 'idle', inCar: false },
+  ];
+
+  const rig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    for (const sc of scenarios) {
+      const human = { ...s.human, location: sc.loc, activity: sc.act, inCar: sc.inCar };
+      const vis = resolveEntityVisibility(human, s.car);
+      const pose3d = resolveHumanPoseTarget(human, vis);
+      const grid = getHumanFocusGridPoint(human);
+      const [svgX, svgY] = isoToSvgPoint(grid.x, grid.y, 0.6);
+      const roundTrip = svgPointToIsoGrid(svgX, svgY, 0.6);
+      assert.ok(
+        Math.hypot(roundTrip.x - pose3d.x, roundTrip.y - pose3d.z) < 0.05,
+        `Scenario ${sc.loc}/${sc.act} grid focus (${roundTrip.x.toFixed(2)},${roundTrip.y.toFixed(2)}) drifted from 3D (${pose3d.x},${pose3d.z})`,
+      );
+
+      rig.syncEntities(human, s.car, { immediate: true });
+      const liveAnchor = rig.getHumanFocusAnchor();
+      assert.ok(
+        Math.hypot(liveAnchor.x - pose3d.x, liveAnchor.z - pose3d.z) < 0.02,
+        `Scenario ${sc.loc}/${sc.act} 3D focus anchor (${liveAnchor.x},${liveAnchor.z}) drifted from (${pose3d.x},${pose3d.z})`,
+      );
+    }
+  } finally {
+    rig.disposeResources();
+  }
+});
+
+runTest('D7-04', 'Dec 4 BUG-04: Living/Bedroom/Study <-> Garage routes must transit through Entryway with full collision clearance', () => {
+  const world = createSceneCollisionWorld({
+    walls: APARTMENT_WALL_OBSTACLES,
+    furniture: APARTMENT_FURNITURE_OBSTACLES,
+    parkedCar: PARKED_CAR_OBSTACLE_2D,
+    collisionRadius: HUMAN_COLLISION_RADIUS,
+  });
+  const s = createInitialState();
+  const visHome = resolveEntityVisibility(s.human, s.car);
+
+  const pairs: Array<{
+    from: { x: number; z: number };
+    to: ReturnType<typeof resolveHumanPoseTarget>;
+    label: string;
+  }> = [
+    {
+      from: LIVING_SOFA_SEAT_CENTER,
+      to: resolveHumanPoseTarget({ location: 'garage', activity: 'idle', inCar: false }, visHome),
+      label: 'living->garage',
+    },
+    {
+      from: ROOM_STAND_ANCHORS.garage,
+      to: resolveHumanPoseTarget({ location: 'living', activity: 'idle', inCar: false }, visHome),
+      label: 'garage->living',
+    },
+    {
+      from: { x: 2.7, z: 2.35 },
+      to: resolveHumanPoseTarget({ location: 'garage', activity: 'idle', inCar: false }, visHome),
+      label: 'bedroom->garage',
+    },
+  ];
+
+  for (const p of pairs) {
+    const plan = planValidatedWaypointsFromPosition(p.from, p.to, { carAtHome: true });
+    assert.equal(plan.blocked, false, `${p.label} should find a valid route`);
+    assert.ok(
+      plan.waypoints.some((wp) => wp.x < 2.2 && wp.z >= 5.5 && wp.z <= 9.6),
+      `${p.label} must transit through Entryway (expected x < 2.2), got ${JSON.stringify(plan.waypoints)}`,
+    );
+    let prev = { x: p.from.x, z: p.from.z };
+    for (const wp of plan.waypoints) {
+      if ((wp.transition ?? 'walk') === 'walk') {
+        assert.equal(
+          isSegmentClearOfColliders(prev.x, prev.z, wp.x, wp.z, world.colliders, HUMAN_COLLISION_RADIUS),
+          true,
+          `${p.label} segment (${prev.x},${prev.z})->(${wp.x},${wp.z}) must stay collision-free`,
+        );
+      }
+      prev = { x: wp.x, z: wp.z };
+    }
+  }
+});
+
+runTest('D7-05', 'Dec 4 BUG-05: Entryway leaving state places human at front door threshold while hinged entryway door opens smoothly', () => {
+  const s = createInitialState();
+  const leavingHuman = { ...s.human, location: 'entryway' as const, activity: 'leaving' as const, inCar: false };
+  const vis = resolveEntityVisibility(leavingHuman, s.car);
+  const pose = resolveHumanPoseTarget(leavingHuman, vis);
+  assert.equal(pose.poseKind, 'standing');
+  assert.equal(pose.x, ENTRYWAY_EXIT_THRESHOLD.x);
+  assert.equal(pose.z, ENTRYWAY_EXIT_THRESHOLD.z);
+  assert.equal(pose.facingYaw, ENTRYWAY_EXIT_THRESHOLD.yaw);
+
+  // West wall clearance > human radius
+  assert.ok(pose.x - 0.11 > HUMAN_COLLISION_RADIUS);
+
+  const aptRig = buildProceduralApartment({ disableExternalAssets: true });
+  try {
+    assert.equal(aptRig.getEntrywayDoorOpenRatio(), 0);
+    aptRig.setEntrywayDoorOpen(true);
+    for (let i = 0; i < 12; i += 1) {
+      aptRig.updateEnvironment(570, 'sunny', 0.05);
+    }
+    assert.ok(
+      aptRig.getEntrywayDoorOpenRatio() > 0.9,
+      `Entryway door ratio expected > 0.9, got ${aptRig.getEntrywayDoorOpenRatio()}`,
+    );
+    const doorPivot = aptRig.root.getObjectByName('entryway_door_pivot')!;
+    assert.ok(doorPivot && Math.abs(doorPivot.rotation.y) > 0.9);
+  } finally {
+    aptRig.disposeResources();
+  }
+});
+
+runTest('D7-06', 'Dec 4 BUG-06: DormEV returning home spawns at east driveway (x=14.8, screen bottom) and drives forward (-X) to bay x=8.1', () => {
+  assert.ok(
+    APPROACHING_CAR_START_X > APPROACHING_CAR_HOLD_X && APPROACHING_CAR_HOLD_X > PARKED_CAR_X,
+    'Car approach positions must decrease monotonically along nose direction (-X)',
+  );
+  const enter = resolveNextCarAnimationState(
+    { phase: 'away_hidden', x: DEPARTING_CAR_EXIT_X, visible: false },
+    'approaching',
+    false,
+  );
+  assert.equal(enter.phase, 'approaching');
+  assert.equal(enter.x, APPROACHING_CAR_START_X);
+  assert.equal(enter.targetX, APPROACHING_CAR_HOLD_X);
+  assert.ok(enter.targetX < enter.x, 'Approaching motion must advance forward (-X)');
+
+  const rig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    let st = dormOSReducer(createInitialState(), { type: 'MANUAL_LEAVE_HOME' });
+    rig.syncEntities(st.human, st.car, { immediate: true });
+    st = dormOSReducer(st, { type: 'CAR_APPROACH_HOME' });
+    rig.syncEntities(st.human, st.car);
+    let tel = rig.getEntityTelemetry();
+    assert.equal(tel.car.worldX, APPROACHING_CAR_START_X);
+    for (let i = 0; i < 30; i += 1) {
+      rig.updateFrame(0.05, i * 0.05);
+    }
+    tel = rig.getEntityTelemetry();
+    assert.equal(tel.car.worldX, APPROACHING_CAR_HOLD_X);
+    st = dormOSReducer(st, { type: 'CAR_COMPLETE_RETURN' });
+    rig.syncEntities(st.human, st.car);
+    for (let i = 0; i < 20; i += 1) {
+      rig.updateFrame(0.05, 2 + i * 0.05);
+    }
+    tel = rig.getEntityTelemetry();
+    assert.equal(tel.car.worldX, PARKED_CAR_X);
+    assert.equal(tel.car.animPhase, 'parked');
+  } finally {
+    rig.disposeResources();
+  }
+});
+
+runTest('D7-07', 'Dec 4 REQ-01: index.html, tokens.css, and global.css strictly enforce light-only color-scheme', () => {
+  const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
+  const tokens = readFileSync(resolve(process.cwd(), 'src', 'styles', 'tokens.css'), 'utf8');
+  const globalCss = readFileSync(resolve(process.cwd(), 'src', 'styles', 'global.css'), 'utf8');
+
+  assert.ok(html.includes('<meta name="color-scheme" content="light only" />'));
+  assert.ok(tokens.includes('color-scheme: light only;'));
+  assert.ok(globalCss.includes('color-scheme: light only;'));
+  assert.equal(
+    /prefers-color-scheme:\s*dark/i.test(tokens) ||
+      /prefers-color-scheme:\s*dark/i.test(globalCss),
+    false,
+    'Dark mode media query must never exist in tokens.css or global.css',
   );
 });
 

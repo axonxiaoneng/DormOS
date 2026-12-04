@@ -187,6 +187,41 @@ export function getPositionForLocation(location: HumanLocationId): {
   return { x: anchor.x, y: anchor.y };
 }
 
+/**
+ * Resolves the true visual grid coordinate `(x, y)` of the virtual human across
+ * activities/rooms so 2D camera math, 3D FollowHuman framing, and 2D SVG agree
+ * (Dec 4 BUG-03 & BUG-05 alignment).
+ */
+export function getHumanFocusGridPoint(
+  human: Pick<HumanState, 'location' | 'activity' | 'inCar'>,
+): { x: number; y: number } {
+  if (human.inCar || human.location === 'outside') {
+    return { x: 8.1, y: 11.2 };
+  }
+  if (human.location === 'living') {
+    return { x: 5.58, y: 7.18 };
+  }
+  if (human.location === 'study') {
+    return human.activity === 'studying'
+      ? { x: 9.1, y: 2.88 }
+      : { x: 9.1, y: 3.95 };
+  }
+  if (human.location === 'bedroom') {
+    return human.activity === 'resting'
+      ? { x: 2.7, y: 2.35 }
+      : { x: 3.1, y: 4.15 };
+  }
+  if (human.location === 'entryway') {
+    return human.activity === 'leaving'
+      ? { x: 0.52, y: 7.25 }
+      : { x: 2.05, y: 7.25 };
+  }
+  if (human.location === 'garage') {
+    return { x: 5.55, y: 11.05 };
+  }
+  return getPositionForLocation(human.location);
+}
+
 function hasHumanLeftAtEntryway(
   human: Pick<HumanState, 'location' | 'activity' | 'inCar'>,
 ): boolean {

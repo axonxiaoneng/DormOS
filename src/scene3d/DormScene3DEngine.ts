@@ -129,6 +129,47 @@ export interface DormScene3DEngineOptions {
   initOverrides?: DormScene3DInitOverrides;
 }
 
+export function computeMobileBottomOverlayShiftPx(
+  viewportHeightPx: number,
+  bottomOverlayInsetPx: number,
+  topHudClearancePx = 44,
+): number {
+  if (
+    !Number.isFinite(viewportHeightPx) ||
+    !Number.isFinite(bottomOverlayInsetPx) ||
+    viewportHeightPx <= 120 ||
+    bottomOverlayInsetPx <= 2
+  ) {
+    return 0;
+  }
+  const coveredPx = Math.min(bottomOverlayInsetPx, viewportHeightPx * 0.68);
+  const visibleHeight = Math.max(80, viewportHeightPx - coveredPx);
+  const desiredCenterY =
+    topHudClearancePx + Math.max(0, visibleHeight - topHudClearancePx) * 0.5;
+  return Math.max(
+    0,
+    Math.min(viewportHeightPx * 0.36, viewportHeightPx * 0.5 - desiredCenterY),
+  );
+}
+
+function shouldOpenEntrywayDoorForTelemetry(
+  telemetry: ReturnType<ProceduralEntitiesRig['getEntityTelemetry']>,
+): boolean {
+  if (
+    telemetry.human.location === 'entryway' &&
+    telemetry.human.activity === 'leaving'
+  ) {
+    return true;
+  }
+  return (
+    telemetry.human.standingVisible &&
+    telemetry.human.isWalking &&
+    telemetry.human.worldX < 3.4 &&
+    telemetry.human.worldZ >= 5.2 &&
+    telemetry.human.worldZ <= 9.6
+  );
+}
+
 function prefersReducedMotion(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -254,6 +295,12 @@ export class DormScene3DEngine {
   private transitionAnimateAngles = false;
   private isManualInteracting = false;
   private manualOrbitNotified = false;
+  private bottomOverlayInsetPx = 0;
+  private currentViewOffsetY = 0;
+  private targetViewOffsetY = 0;
+  private lastAppliedViewOffsetW = 0;
+  private lastAppliedViewOffsetH = 0;
+  private lastAppliedViewOffsetY = 0;
 
   private readonly handleContextLostBound: (e: Event) => void;
   private readonly handleContextRestoredBound: () => void;
@@ -686,6 +733,74 @@ export class DormScene3DEngine {
     }
   }
 
+  private syncTargetViewOffsetY(): void {
+    const height =
+      this.lastCanvasHeight >= 2
+        ? this.lastCanvasHeight
+        : this.container.clientHeight || 0;
+    this.targetViewOffsetY =
+      this.deviceProfile === 'mobile'
+        ? computeMobileBottomOverlayShiftPx(height, this.bottomOverlayInsetPx)
+        : 0;
+  }
+
+  private applyCameraViewOffset(force = false): void {
+    if (!this.camera) {
+      return;
+    }
+    if (
+      this.currentViewOffsetY > 0.5 &&
+      this.lastCanvasWidth >= 2 &&
+      this.lastCanvasHeight >= 2
+    ) {
+      const changed =
+        force ||
+        this.lastAppliedViewOffsetW !== this.lastCanvasWidth ||
+        this.lastAppliedViewOffsetH !== this.lastCanvasHeight ||
+        Math.abs(this.currentViewOffsetY - this.lastAppliedViewOffsetY) > 0.25;
+      if (changed) {
+        this.camera.setViewOffset(
+          this.lastCanvasWidth,
+          this.lastCanvasHeight,
+          0,
+          this.currentViewOffsetY,
+          this.lastCanvasWidth,
+          this.lastCanvasHeight,
+        );
+        this.lastAppliedViewOffsetW = this.lastCanvasWidth;
+        this.lastAppliedViewOffsetH = this.lastCanvasHeight;
+        this.lastAppliedViewOffsetY = this.currentViewOffsetY;
+      }
+    } else if (
+      this.camera.view !== null ||
+      this.lastAppliedViewOffsetY > 0 ||
+      force
+    ) {
+      this.camera.clearViewOffset();
+      this.lastAppliedViewOffsetW = this.lastCanvasWidth;
+      this.lastAppliedViewOffsetH = this.lastCanvasHeight;
+      this.lastAppliedViewOffsetY = 0;
+    }
+    if (this.canvas?.dataset) {
+      this.canvas.dataset.viewOffsetY = this.currentViewOffsetY.toFixed(1);
+    }
+  }
+
+  public setBottomOverlayInset(insetPx: number): void {
+    if (this.disposed) {
+      return;
+    }
+    this.bottomOverlayInsetPx = Math.max(
+      0,
+      Number.isFinite(insetPx) ? insetPx : 0,
+    );
+    this.syncTargetViewOffsetY();
+    if (!this.isHomeActive || prefersReducedMotion()) {
+      this.currentViewOffsetY = this.targetViewOffsetY;
+      this.applyCameraViewOffset(true);
+    }
+  }
+
   public setRuntimeRenderMode(mode: RuntimeRenderMode): void {
     this.runtimeRenderMode = mode;
     if (mode !== 'webgl_active') {
@@ -791,8 +906,14 @@ export class DormScene3DEngine {
       },
     );
     if (this.canvas && this.entitiesRig) {
-      this.canvas.dataset.entityState = JSON.stringify(
-        this.entitiesRig.getEntityTelemetry(),
+      const telemetry = this.entitiesRig.getEntityTelemetry();
+      this.canvas.dataset.entityState = JSON.stringify(telemetry);
+      this.apartmentRig?.setEntrywayDoorOpen(
+        shouldOpenEntrywayDoorForTelemetry(telemetry),
+        {
+          immediate:
+            immediateEntities || !this.isHomeActive || prefersReducedMotion(),
+        },
       );
     }
   }
@@ -813,6 +934,9 @@ export class DormScene3DEngine {
 
     const prevProfile = this.deviceProfile;
     this.deviceProfile = cameraState.deviceProfile;
+    if (typeof this.syncTargetViewOffsetY === 'function') {
+      this.syncTargetViewOffsetY();
+    }
 
     // Q-2: Narrowing viewport into mobile strictly disables and resets micro-rotation
     if (cameraState.deviceProfile === 'mobile') {
@@ -895,6 +1019,12 @@ export class DormScene3DEngine {
       clampedMicro,
       { allowFullYawOrbit: true },
     );
+    if (cameraState.mode === 'FollowHuman' && this.entitiesRig) {
+      const focusAnchor = this.entitiesRig.getHumanTargetFocusAnchor();
+      pose.target.x = focusAnchor.x;
+      pose.target.y = focusAnchor.y;
+      pose.target.z = focusAnchor.z;
+    }
 
     this.lastCameraState = cameraState;
     this.lastTransitionId = cameraState.transitionId;
@@ -941,6 +1071,12 @@ export class DormScene3DEngine {
       maxZoom: this.maxZoom,
       viewportAspect: this.viewportAspect,
     });
+    if (cameraState.mode === 'FollowHuman' && this.entitiesRig) {
+      const focusAnchor = this.entitiesRig.getHumanFocusAnchor();
+      pose.target.x = focusAnchor.x;
+      pose.target.y = focusAnchor.y;
+      pose.target.z = focusAnchor.z;
+    }
     this.applyPoseImmediate(pose);
   }
 
@@ -1005,6 +1141,11 @@ export class DormScene3DEngine {
     this.viewportAspect = nextAspect;
 
     this.camera.aspect = nextAspect;
+    this.syncTargetViewOffsetY();
+    if (!this.isHomeActive || prefersReducedMotion()) {
+      this.currentViewOffsetY = this.targetViewOffsetY;
+    }
+    this.applyCameraViewOffset(true);
     this.camera.updateProjectionMatrix();
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(width, height, false);
@@ -1186,6 +1327,52 @@ export class DormScene3DEngine {
       }
     }
 
+    // Step 3D entities FIRST so doorway sensor & FollowHuman target match this exact frame
+    this.entitiesRig?.updateFrame(dtSeconds, this.elapsedSeconds);
+    if (this.entitiesRig) {
+      const entTel = this.entitiesRig.getEntityTelemetry();
+      this.apartmentRig?.setEntrywayDoorOpen(
+        shouldOpenEntrywayDoorForTelemetry(entTel),
+      );
+      if (this.lastCameraMode === 'FollowHuman' && !this.isManualInteracting) {
+        const liveFocus = this.entitiesRig.getHumanFocusAnchor();
+        if (this.transitionDurationMs > 0) {
+          this.targetGoal.copy(liveFocus);
+        } else if (this.currentTarget.distanceTo(liveFocus) > 0.004) {
+          const trackDamp =
+            dtSeconds > 0 ? 1 - Math.exp(-dtSeconds * 10) : 1;
+          this.currentTarget.lerp(liveFocus, trackDamp);
+          if (this.currentTarget.distanceTo(liveFocus) <= 0.005) {
+            this.currentTarget.copy(liveFocus);
+          }
+          this.targetGoal.copy(liveFocus);
+          this.updateCameraTransform();
+        }
+      }
+    }
+
+    // Smoothly adapt mobile vertical view offset to Bottom Sheet height (BUG-02: zero WebGL resize)
+    if (
+      Number.isFinite(this.targetViewOffsetY) &&
+      Number.isFinite(this.currentViewOffsetY) &&
+      typeof this.applyCameraViewOffset === 'function'
+    ) {
+      const viewDiff = this.targetViewOffsetY - this.currentViewOffsetY;
+      if (Math.abs(viewDiff) > 0.1) {
+        const viewDamp = dtSeconds > 0 ? 1 - Math.exp(-dtSeconds * 14) : 1;
+        this.currentViewOffsetY += viewDiff * viewDamp;
+        if (Math.abs(this.targetViewOffsetY - this.currentViewOffsetY) <= 0.35) {
+          this.currentViewOffsetY = this.targetViewOffsetY;
+        }
+        this.applyCameraViewOffset();
+      } else if (
+        this.canvas?.dataset &&
+        this.canvas.dataset.viewOffsetY !== this.currentViewOffsetY.toFixed(1)
+      ) {
+        this.canvas.dataset.viewOffsetY = this.currentViewOffsetY.toFixed(1);
+      }
+    }
+
     // Read 1Hz simMinutes from ClockRefBridge (0 React re-renders)
     const simMinutes = this.clockRef.current.simMinutes;
     const weather = this.coreVisuals.weather;
@@ -1202,7 +1389,6 @@ export class DormScene3DEngine {
         weather,
       );
     }
-    this.entitiesRig?.updateFrame(dtSeconds, this.elapsedSeconds);
 
     this.renderer.render(this.scene, this.camera);
     this.syncProjectedLabels();

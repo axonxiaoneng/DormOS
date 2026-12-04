@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DormOSState, RoomId } from '../types/dormos';
-import { getPositionForLocation } from './humanEngine';
+import { getHumanFocusGridPoint } from './humanEngine';
 
 /** Hold duration (ms) for transitional Overview when returning to Home after off-page scene changes */
 export const RETURN_OVERVIEW_HOLD_MS = 560;
@@ -184,10 +184,10 @@ export function detectDeviceCameraProfile(): DeviceZoomProfile {
       interactionMode: 'touch',
       isLandscape,
       overviewZoom: 1,
-      followHumanZoom: 1.56,
-      focusRoomZoom: 1.64,
+      followHumanZoom: 2.15,
+      focusRoomZoom: 2.1,
       minZoom: 1,
-      maxZoom: 2.4,
+      maxZoom: 3.2,
       followDelayMs: 130,
       transitionDurationMs: 640,
     };
@@ -321,9 +321,9 @@ export function evaluateForcedOverview(
 }
 
 function getHumanCameraCenter(human: DormOSState['human']): [number, number] {
-  const anchor = getPositionForLocation(human.location);
-  // Slight vertical lift (z=1.15) centers the avatar, badge and immediate room furniture
-  return isoToSvgPoint(anchor.x, anchor.y, 1.15);
+  const anchor = getHumanFocusGridPoint(human);
+  // Match DEFAULT_CAMERA_TARGET_Y (0.6) so svgPointToIsoGrid round-trips with zero diagonal offset (BUG-03)
+  return isoToSvgPoint(anchor.x, anchor.y, 0.6);
 }
 
 export function buildOverviewState(

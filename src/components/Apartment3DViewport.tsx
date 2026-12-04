@@ -20,6 +20,7 @@ export interface Apartment3DViewportProps {
   minZoom: number;
   maxZoom: number;
   zoomEnabled?: boolean;
+  bottomOverlayInsetPx?: number;
   isHomeActive: boolean;
   onLinearZoomChange?: (
     zoom: number,
@@ -65,6 +66,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   minZoom,
   maxZoom,
   zoomEnabled = true,
+  bottomOverlayInsetPx = 0,
   isHomeActive,
   onLinearZoomChange,
   onManualPanChange,
@@ -113,6 +115,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   const latestCameraRef = useRef(cameraState);
   const latestCoreVisualsRef = useRef(currentCoreVisuals);
   const latestBoundsRef = useRef({ minZoom, maxZoom, zoomEnabled });
+  const latestBottomOverlayInsetRef = useRef(bottomOverlayInsetPx);
   const latestHomeActiveRef = useRef(isHomeActive);
   const callbacksRef = useRef({
     onLinearZoomChange,
@@ -139,6 +142,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
       selectedDeviceId,
     };
     latestBoundsRef.current = { minZoom, maxZoom, zoomEnabled };
+    latestBottomOverlayInsetRef.current = bottomOverlayInsetPx;
     latestHomeActiveRef.current = isHomeActive;
     callbacksRef.current = {
       onLinearZoomChange,
@@ -164,6 +168,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     minZoom,
     maxZoom,
     zoomEnabled,
+    bottomOverlayInsetPx,
     isHomeActive,
     onLinearZoomChange,
     onManualPanChange,
@@ -216,6 +221,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
       },
     });
     engineRef.current = engine;
+    engine.setBottomOverlayInset(latestBottomOverlayInsetRef.current);
     engine.setLabelElements(labelRefs.current);
 
     return () => {
@@ -235,6 +241,10 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   useEffect(() => {
     engineRef.current?.setZoomConfig(minZoom, maxZoom, zoomEnabled);
   }, [minZoom, maxZoom, zoomEnabled]);
+
+  useEffect(() => {
+    engineRef.current?.setBottomOverlayInset(bottomOverlayInsetPx);
+  }, [bottomOverlayInsetPx]);
 
   useEffect(() => {
     engineRef.current?.syncCameraState(cameraState);

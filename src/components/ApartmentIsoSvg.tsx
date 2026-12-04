@@ -21,7 +21,7 @@ import {
   type CameraViewBox,
 } from '../core/cameraController';
 import { resolveEntityVisibility } from '../core/entityVisibility';
-import { ACTIVITY_META, getPositionForLocation } from '../core/humanEngine';
+import { ACTIVITY_META, getHumanFocusGridPoint } from '../core/humanEngine';
 import { useDormOSActions, useDormOSCore } from '../core/store';
 import type {
   AirConditionerDevice,
@@ -1021,7 +1021,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
   const [bedLightCx, bedLightCy] = pt(3.2, 2.5, 0.2);
   const [stuLightCx, stuLightCy] = pt(9.2, 2.4, 0.2);
   const [entLightCx, entLightCy] = pt(2.1, 7.2, 0.2);
-  const humanAnchor = getPositionForLocation(state.human.location);
+  const humanAnchor = getHumanFocusGridPoint(state.human);
   const [humanX, humanY] = pt(humanAnchor.x, humanAnchor.y, 0);
   const entityVisibility = resolveEntityVisibility(state.human, state.car);
   const carAtHome = entityVisibility.showCarAtBay;

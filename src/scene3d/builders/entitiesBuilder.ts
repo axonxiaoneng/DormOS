@@ -231,6 +231,8 @@ export interface ProceduralEntitiesRig {
   updateFrame: (dtSeconds: number, elapsedSeconds: number) => void;
   getEntityTelemetry: () => EntityVisualTelemetry;
   getHumanLabelAnchor: () => Vector3;
+  getHumanFocusAnchor: () => Vector3;
+  getHumanTargetFocusAnchor: () => Vector3;
   getCarLabelAnchor: () => Vector3;
   disposeCarAssetInstance: () => void;
   disposeResources: (
@@ -246,11 +248,20 @@ export interface ProceduralEntitiesRig {
 // Pure Spatial Anchors & Doorway-Aware Waypoint Planner (Zero Wall/Furniture Clipping)
 // =========================================================================
 
-const PARKED_CAR_X = 8.1;
-const PARKED_CAR_Z = 11.2;
-const APPROACHING_CAR_START_X = 1.6;
-const APPROACHING_CAR_HOLD_X = 6.35;
-const DEPARTING_CAR_EXIT_X = -2.4;
+export const PARKED_CAR_X = 8.1;
+export const PARKED_CAR_Z = 11.2;
+export const APPROACHING_CAR_START_X = 14.8;
+export const APPROACHING_CAR_HOLD_X = 9.85;
+export const DEPARTING_CAR_EXIT_X = -2.4;
+
+export const ENTRYWAY_EXIT_THRESHOLD = {
+  x: 0.52,
+  y: 0.05,
+  z: 7.25,
+  yaw: -Math.PI / 2,
+} as const;
+export const ENTRYWAY_TRANSIT_NODE: Waypoint2D = { x: 1.55, z: 7.55 };
+export const ENTRYWAY_EXIT_WALKWAY: Waypoint2D = { x: 1.85, z: 9.45 };
 
 // Stylized human torso/shoulder half-width ~0.28 grid units (plus safety clearance checked in M63-01)
 export const HUMAN_COLLISION_RADIUS = 0.28;
@@ -314,6 +325,18 @@ function normalizeRoomId(loc: HumanLocationId): RoomId {
   return loc;
 }
 
+export function isGarageZonePoint(p: Pick<Waypoint2D, 'x' | 'z'>): boolean {
+  return p.z >= 9.65 && p.x >= 4.5;
+}
+
+export function isIndoorNonEntrywayPoint(p: Pick<Waypoint2D, 'x' | 'z'>): boolean {
+  return p.z < 5.0 || (p.z < 9.15 && p.x >= 4.02);
+}
+
+function isIndoorNonEntrywayRoom(room: RoomId): boolean {
+  return room === 'living' || room === 'bedroom' || room === 'study';
+}
+
 /**
  * Pure doorway- & obstacle-aware waypoint planner across the 5 apartment rooms
  * so the 3D human avatar walks through actual architectural openings and clears
@@ -351,6 +374,54 @@ export function planHumanWaypoints(
     push(STUDY_DOOR);
     push(EAST_AISLE_NORTH);
     push(EAST_AISLE_SOUTH);
+    push(targetPoint);
+    return pts;
+  }
+
+  // BUG-04: Indoor rooms <-> Garage MUST walk through Entryway & front exit walkway
+  if (isIndoorNonEntrywayRoom(from) && to === 'garage') {
+    if (from === 'study') {
+      push(STUDY_DOOR);
+      push(EAST_AISLE_NORTH);
+      push(EAST_AISLE_SOUTH);
+      push(SOUTH_HUB);
+      push(SW_CORNER);
+    } else if (from === 'bedroom') {
+      push(BEDROOM_INSIDE);
+      push(BEDROOM_DOOR);
+      push(WEST_AISLE_MID);
+    } else {
+      push(SOUTH_HUB);
+      push(SW_CORNER);
+    }
+    push(ENTRYWAY_DOOR);
+    push(ENTRYWAY_TRANSIT_NODE);
+    push(ENTRYWAY_EXIT_WALKWAY);
+    push(SW_CORNER);
+    push(SOUTH_HUB);
+    push(targetPoint);
+    return pts;
+  }
+  if (from === 'garage' && isIndoorNonEntrywayRoom(to)) {
+    push(SOUTH_HUB);
+    push(SW_CORNER);
+    push(ENTRYWAY_EXIT_WALKWAY);
+    push(ENTRYWAY_TRANSIT_NODE);
+    push(ENTRYWAY_DOOR);
+    if (to === 'bedroom') {
+      push(WEST_AISLE_MID);
+      push(BEDROOM_DOOR);
+      push(BEDROOM_INSIDE);
+    } else if (to === 'study') {
+      push(SW_CORNER);
+      push(SOUTH_HUB);
+      push(EAST_AISLE_SOUTH);
+      push(EAST_AISLE_NORTH);
+      push(STUDY_DOOR);
+    } else {
+      push(SW_CORNER);
+      push(SOUTH_HUB);
+    }
     push(targetPoint);
     return pts;
   }
@@ -592,76 +663,113 @@ export function planValidatedWaypointsFromPosition(
     });
   }
 
+function findShortestCollisionFreePath(
+  fromPt: Waypoint2D,
+  toPt: Waypoint2D,
+  world: SceneCollisionWorld,
+): Array<{ x: number; z: number }> | null {
+  const nodes: Array<{ x: number; z: number }> = [
+    fromPt,
+    ...CORRIDOR_SPINE.map((p) => ({ x: p.x, z: p.z })),
+    ENTRYWAY_TRANSIT_NODE,
+    ENTRYWAY_EXIT_WALKWAY,
+    { x: ROOM_STAND_ANCHORS.bedroom.x, z: ROOM_STAND_ANCHORS.bedroom.z },
+    { x: ROOM_STAND_ANCHORS.study.x, z: ROOM_STAND_ANCHORS.study.z },
+    { x: ROOM_STAND_ANCHORS.entryway.x, z: ROOM_STAND_ANCHORS.entryway.z },
+    { x: ROOM_STAND_ANCHORS.living.x, z: ROOM_STAND_ANCHORS.living.z },
+    { x: ROOM_STAND_ANCHORS.garage.x, z: ROOM_STAND_ANCHORS.garage.z },
+    ...world.helperWaypoints,
+    toPt,
+  ];
+  const startIdx = 0;
+  const targetIdx = nodes.length - 1;
+  const n = nodes.length;
+  const dist = new Array<number>(n).fill(Number.POSITIVE_INFINITY);
+  const prev = new Array<number>(n).fill(-1);
+  const visited = new Array<boolean>(n).fill(false);
+  dist[startIdx] = 0;
+
+  for (let iter = 0; iter < n; iter += 1) {
+    let u = -1;
+    let bestD = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < n; i += 1) {
+      if (!visited[i] && dist[i] < bestD) {
+        bestD = dist[i];
+        u = i;
+      }
+    }
+    if (u === -1 || u === targetIdx) {
+      break;
+    }
+    visited[u] = true;
+
+    for (let v = 0; v < n; v += 1) {
+      if (visited[v] || v === u) continue;
+      const edgeLen = Math.hypot(
+        nodes[v].x - nodes[u].x,
+        nodes[v].z - nodes[u].z,
+      );
+      if (dist[u] + edgeLen >= dist[v]) continue;
+
+      if (
+        isSegmentClearOfColliders(
+          nodes[u].x,
+          nodes[u].z,
+          nodes[v].x,
+          nodes[v].z,
+          world.colliders,
+          HUMAN_COLLISION_RADIUS,
+        )
+      ) {
+        dist[v] = dist[u] + edgeLen;
+        prev[v] = u;
+      }
+    }
+  }
+
+  if (!Number.isFinite(dist[targetIdx])) {
+    return null;
+  }
+
+  const rawChain: Array<{ x: number; z: number }> = [];
+  let cursor = targetIdx;
+  while (cursor !== -1 && cursor !== startIdx) {
+    rawChain.push(nodes[cursor]);
+    cursor = prev[cursor];
+  }
+  rawChain.reverse();
+  return rawChain;
+}
+
   const walkDist = Math.hypot(walkEnd.x - walkStart.x, walkEnd.z - walkStart.z);
   if (walkDist > 0.04) {
-    const nodes: Array<{ x: number; z: number }> = [
-      walkStart,
-      ...CORRIDOR_SPINE.map((p) => ({ x: p.x, z: p.z })),
-      { x: ROOM_STAND_ANCHORS.bedroom.x, z: ROOM_STAND_ANCHORS.bedroom.z },
-      { x: ROOM_STAND_ANCHORS.study.x, z: ROOM_STAND_ANCHORS.study.z },
-      { x: ROOM_STAND_ANCHORS.entryway.x, z: ROOM_STAND_ANCHORS.entryway.z },
-      { x: ROOM_STAND_ANCHORS.living.x, z: ROOM_STAND_ANCHORS.living.z },
-      { x: ROOM_STAND_ANCHORS.garage.x, z: ROOM_STAND_ANCHORS.garage.z },
-      ...world.helperWaypoints,
-      walkEnd,
-    ];
-    const startIdx = 0;
-    const targetIdx = nodes.length - 1;
-    const n = nodes.length;
-    const dist = new Array<number>(n).fill(Number.POSITIVE_INFINITY);
-    const prev = new Array<number>(n).fill(-1);
-    const visited = new Array<boolean>(n).fill(false);
-    dist[startIdx] = 0;
+    // BUG-04: Moving between indoor rooms and garage MUST transit through entryway
+    const needsEntrywayTransit =
+      (isIndoorNonEntrywayPoint(currentPos) && isGarageZonePoint(targetPoint)) ||
+      (isGarageZonePoint(currentPos) && isIndoorNonEntrywayPoint(targetPoint));
 
-    for (let iter = 0; iter < n; iter += 1) {
-      let u = -1;
-      let bestD = Number.POSITIVE_INFINITY;
-      for (let i = 0; i < n; i += 1) {
-        if (!visited[i] && dist[i] < bestD) {
-          bestD = dist[i];
-          u = i;
-        }
+    let rawChain: Array<{ x: number; z: number }> | null = null;
+    if (needsEntrywayTransit) {
+      const leg1 = findShortestCollisionFreePath(
+        walkStart,
+        ENTRYWAY_TRANSIT_NODE,
+        world,
+      );
+      const leg2 = findShortestCollisionFreePath(
+        ENTRYWAY_TRANSIT_NODE,
+        walkEnd,
+        world,
+      );
+      if (leg1 && leg2) {
+        rawChain = [...leg1, ...leg2];
       }
-      if (u === -1 || u === targetIdx) {
-        break;
-      }
-      visited[u] = true;
-
-      for (let v = 0; v < n; v += 1) {
-        if (visited[v] || v === u) continue;
-        const edgeLen = Math.hypot(
-          nodes[v].x - nodes[u].x,
-          nodes[v].z - nodes[u].z,
-        );
-        if (dist[u] + edgeLen >= dist[v]) continue;
-
-        if (
-          isSegmentClearOfColliders(
-            nodes[u].x,
-            nodes[u].z,
-            nodes[v].x,
-            nodes[v].z,
-            world.colliders,
-            HUMAN_COLLISION_RADIUS,
-          )
-        ) {
-          dist[v] = dist[u] + edgeLen;
-          prev[v] = u;
-        }
-      }
+    } else {
+      rawChain = findShortestCollisionFreePath(walkStart, walkEnd, world);
     }
 
-    if (!Number.isFinite(dist[targetIdx])) {
+    if (!rawChain) {
       return { waypoints: [], blocked: true };
     }
-
-    const rawChain: Array<{ x: number; z: number }> = [];
-    let cursor = targetIdx;
-    while (cursor !== -1 && cursor !== startIdx) {
-      rawChain.push(nodes[cursor]);
-      cursor = prev[cursor];
-    }
-    rawChain.reverse();
 
     for (let i = 0; i < rawChain.length; i += 1) {
       const pt = rawChain[i];
@@ -745,9 +853,7 @@ export function resolveNextCarAnimationState(
 
   if (nextLocation === 'approaching') {
     const startX =
-      current.phase === 'away_hidden' || current.x < APPROACHING_CAR_START_X
-        ? APPROACHING_CAR_START_X
-        : current.x;
+      current.phase === 'away_hidden' ? APPROACHING_CAR_START_X : current.x;
     return {
       phase: 'approaching',
       x: startX,
@@ -834,15 +940,23 @@ export function resolveHumanPoseTarget(
     };
   }
 
+  // Entryway front-door threshold when preparing/stepping out ("出门中", BUG-05)
+  if (room === 'entryway' && human.activity === 'leaving') {
+    return {
+      x: ENTRYWAY_EXIT_THRESHOLD.x,
+      y: ENTRYWAY_EXIT_THRESHOLD.y,
+      z: ENTRYWAY_EXIT_THRESHOLD.z,
+      facingYaw: ENTRYWAY_EXIT_THRESHOLD.yaw,
+      poseKind: 'standing',
+    };
+  }
+
   const anchor = ROOM_STAND_ANCHORS[room] ?? ROOM_STAND_ANCHORS.living;
   return {
     x: anchor.x,
     y: 0.05,
     z: anchor.z,
-    facingYaw:
-      room === 'entryway' && human.activity === 'leaving'
-        ? -Math.PI / 2
-        : anchor.yaw,
+    facingYaw: anchor.yaw,
     poseKind: 'standing',
   };
 }
@@ -1287,6 +1401,8 @@ export function buildProceduralEntities(
   };
 
   const humanLabelAnchor = new Vector3(humanPos.x, 1.95, humanPos.z);
+  const humanFocusAnchor = new Vector3(humanPos.x, 0.72, humanPos.z);
+  const humanTargetFocusAnchor = new Vector3(humanPos.x, 0.72, humanPos.z);
   const carLabelAnchor = new Vector3(PARKED_CAR_X, 1.65, PARKED_CAR_Z);
 
   const applyHumanStaticPose = (
@@ -1347,7 +1463,21 @@ export function buildProceduralEntities(
       return;
     }
 
-    // Default upright idle / leaving pose with gentle breathing
+    // Active stepping-out doorway stride animation when "出门中" at front door (BUG-05)
+    if (lastHumanLocation === 'entryway' && lastHumanActivity === 'leaving') {
+      const stridePhase = elapsedSeconds * 4.2;
+      const stepSwing = Math.sin(stridePhase) * 0.34;
+      humanBodyPivot.position.set(0, Math.abs(Math.sin(stridePhase)) * 0.032, 0);
+      humanBodyPivot.rotation.set(0.12, 0, 0);
+      leftLeg.rotation.x = stepSwing;
+      rightLeg.rotation.x = -stepSwing;
+      leftArm.rotation.x = -stepSwing * 0.7;
+      rightArm.rotation.x = stepSwing * 0.7;
+      humanRing.visible = true;
+      return;
+    }
+
+    // Default upright idle pose with gentle breathing
     const breath = Math.sin(elapsedSeconds * 2.2) * 0.015;
     humanBodyPivot.position.set(0, breath, 0);
     humanBodyPivot.rotation.set(0, 0, 0);
@@ -1855,6 +1985,53 @@ export function buildProceduralEntities(
 
   options?.onBeforeFinalize?.(root);
 
+  const resolvePoseFocusHeight = (
+    poseKind: HumanPoseTarget['poseKind'],
+    isMoving: boolean,
+  ): number => {
+    if (isMoving || poseKind === 'standing') return 0.9;
+    if (poseKind === 'sitting_sofa' || poseKind === 'sitting_study') return 0.62;
+    if (poseKind === 'lying_bed') return 0.32;
+    return 0.75;
+  };
+
+  const getHumanFocusAnchor = (): Vector3 => {
+    if (humanRoot.visible) {
+      const hOff = resolvePoseFocusHeight(
+        targetPose.poseKind,
+        waypointQueue.length > 0,
+      );
+      return humanFocusAnchor.set(humanPos.x, humanPos.y + hOff, humanPos.z);
+    }
+    if (seatedOccupantGroup.visible) {
+      return humanFocusAnchor.set(carX, 0.85, PARKED_CAR_Z);
+    }
+    return humanFocusAnchor.set(
+      evRoot.visible ? carX : PARKED_CAR_X,
+      0.65,
+      PARKED_CAR_Z,
+    );
+  };
+
+  const getHumanTargetFocusAnchor = (): Vector3 => {
+    if (lastVisibility.scene3DStandingHumanVisible) {
+      const hOff = resolvePoseFocusHeight(targetPose.poseKind, false);
+      return humanTargetFocusAnchor.set(
+        targetPose.x,
+        targetPose.y + hOff,
+        targetPose.z,
+      );
+    }
+    if (lastVisibility.showHumanInCar) {
+      return humanTargetFocusAnchor.set(
+        evRoot.visible ? carTargetX : PARKED_CAR_X,
+        0.85,
+        PARKED_CAR_Z,
+      );
+    }
+    return humanTargetFocusAnchor.set(PARKED_CAR_X, 0.65, PARKED_CAR_Z);
+  };
+
   return {
     root,
     getVehiclePickMeshes,
@@ -1863,6 +2040,8 @@ export function buildProceduralEntities(
     updateFrame,
     getEntityTelemetry,
     getHumanLabelAnchor: () => humanLabelAnchor,
+    getHumanFocusAnchor,
+    getHumanTargetFocusAnchor,
     getCarLabelAnchor: () => carLabelAnchor,
     disposeCarAssetInstance,
     disposeResources,
