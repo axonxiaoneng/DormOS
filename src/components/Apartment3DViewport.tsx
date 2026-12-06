@@ -30,6 +30,8 @@ export interface Apartment3DViewportProps {
   onManualInteractingChange?: (interacting: boolean) => void;
   onAnimatingChange?: (isAnimating: boolean, transitionId?: number) => void;
   onFocusDeviceRoom?: (roomId: RoomId) => void;
+  onFocusDevice?: (deviceId: string, roomId: RoomId, deviceLabel?: string) => void;
+  onSelectHuman?: () => void;
 }
 
 /**
@@ -73,6 +75,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   onManualInteractingChange,
   onAnimatingChange,
   onFocusDeviceRoom,
+  onFocusDevice,
+  onSelectHuman,
 }: Apartment3DViewportProps) {
   const { state, selectedRoomId, selectedDeviceId, stateResetVersion } =
     useDormOSCore();
@@ -123,6 +127,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     onManualInteractingChange,
     onAnimatingChange,
     onFocusDeviceRoom,
+    onFocusDevice,
+    onSelectHuman,
     setSelectedRoomId,
     focusDevice,
     reportWebGLInitFailed,
@@ -150,6 +156,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
       onManualInteractingChange,
       onAnimatingChange,
       onFocusDeviceRoom,
+      onFocusDevice,
+      onSelectHuman,
       setSelectedRoomId,
       focusDevice,
       reportWebGLInitFailed,
@@ -175,6 +183,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     onManualInteractingChange,
     onAnimatingChange,
     onFocusDeviceRoom,
+    onFocusDevice,
+    onSelectHuman,
     setSelectedRoomId,
     focusDevice,
     reportWebGLInitFailed,
@@ -213,10 +223,32 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
         onLoopStateChange: (running) => setRafActive(running),
         onSelectRoom: (roomId) => {
           callbacksRef.current.setSelectedRoomId(roomId);
+          callbacksRef.current.onFocusDeviceRoom?.(roomId);
+        },
+        onSelectHuman: () => {
+          callbacksRef.current.onSelectHuman?.();
+        },
+        onSelectVehicle: () => {
+          callbacksRef.current.setSelectedRoomId('garage');
+          if (callbacksRef.current.onFocusDevice) {
+            callbacksRef.current.onFocusDevice(
+              'garage_ev',
+              'garage',
+              latestCoreVisualsRef.current.car.modelName,
+            );
+          } else {
+            callbacksRef.current.onFocusDeviceRoom?.('garage');
+          }
         },
         onSelectDevice: (deviceId, roomId) => {
           callbacksRef.current.focusDevice(deviceId);
-          callbacksRef.current.onFocusDeviceRoom?.(roomId);
+          const devName =
+            latestCoreVisualsRef.current.devices[deviceId]?.name ?? undefined;
+          if (callbacksRef.current.onFocusDevice) {
+            callbacksRef.current.onFocusDevice(deviceId, roomId, devName);
+          } else {
+            callbacksRef.current.onFocusDeviceRoom?.(roomId);
+          }
         },
       },
     });

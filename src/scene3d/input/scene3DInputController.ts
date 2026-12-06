@@ -15,6 +15,7 @@ import type { RoomId } from '../../types/dormos';
 
 export type PickedTarget =
   | { kind: 'device'; deviceId: string; roomId: RoomId }
+  | { kind: 'human' }
   | { kind: 'vehicle'; roomId: 'garage' }
   | { kind: 'room'; roomId: RoomId }
   | null;
@@ -51,6 +52,7 @@ export interface Scene3DInputControllerOptions {
   getCamera: () => Camera | null;
   getPickLayers: () => {
     devices: Object3D[];
+    humans?: Object3D[];
     vehicles: Object3D[];
     rooms: Object3D[];
   };
@@ -71,6 +73,8 @@ export interface Scene3DInputControllerOptions {
   onManualInteractingChange?: (interacting: boolean) => void;
   onHoverChange?: (target: PickedTarget) => void;
   onSelectDevice?: (deviceId: string, roomId: RoomId) => void;
+  onSelectHuman?: () => void;
+  onSelectVehicle?: () => void;
   onSelectRoom?: (roomId: RoomId) => void;
 }
 
@@ -359,7 +363,18 @@ export class Scene3DInputController {
       }
     }
 
-    // Priority 2: Vehicle (DormEV at/entering bay)
+    // Priority 2: Standing / Seated / Lying Resident Human
+    if (layers.humans && layers.humans.length > 0) {
+      const humanHits = this.raycaster.intersectObjects(layers.humans, false);
+      for (const hit of humanHits) {
+        const meta = hit.object.userData as { pickKind?: string };
+        if (meta?.pickKind === 'human') {
+          return { kind: 'human' };
+        }
+      }
+    }
+
+    // Priority 3: Vehicle (DormEV at/entering bay)
     if (layers.vehicles.length > 0) {
       const vehicleHits = this.raycaster.intersectObjects(layers.vehicles, true);
       if (vehicleHits.length > 0) {
@@ -387,6 +402,7 @@ export class Scene3DInputController {
   private targetKey(target: PickedTarget): string {
     if (!target) return '';
     if (target.kind === 'device') return `device:${target.deviceId}`;
+    if (target.kind === 'human') return 'human:resident';
     if (target.kind === 'vehicle') return 'vehicle:garage';
     return `room:${target.roomId}`;
   }
@@ -581,9 +597,18 @@ export class Scene3DInputController {
       this.options.onSelectDevice?.(picked.deviceId, picked.roomId);
       return;
     }
+    if (picked?.kind === 'human') {
+      this.lastBlankClickTimeMs = 0;
+      this.options.onSelectHuman?.();
+      return;
+    }
     if (picked?.kind === 'vehicle') {
       this.lastBlankClickTimeMs = 0;
-      this.options.onSelectRoom?.('garage');
+      if (this.options.onSelectVehicle) {
+        this.options.onSelectVehicle();
+      } else {
+        this.options.onSelectRoom?.('garage');
+      }
       return;
     }
 

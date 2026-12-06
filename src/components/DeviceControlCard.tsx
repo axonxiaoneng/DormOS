@@ -47,6 +47,8 @@ interface DeviceControlCardProps {
   compact?: boolean;
   /** Optional smart-camera hook: clicking a device card focuses its containing room */
   onCardFocusRoom?: (roomId: RoomId) => void;
+  /** Optional device-exact camera focus hook */
+  onCardFocusDevice?: (deviceId: string, roomId: RoomId, deviceName: string) => void;
 }
 
 export const DeviceControlCard = memo(function DeviceControlCard({
@@ -55,14 +57,22 @@ export const DeviceControlCard = memo(function DeviceControlCard({
   showRoomBadge = false,
   compact = false,
   onCardFocusRoom,
+  onCardFocusDevice,
 }: DeviceControlCardProps) {
   const { updateDevice } = useDormOSActions();
   const isFlashing = flashNonce !== null;
+  const focusable = Boolean(onCardFocusDevice || onCardFocusRoom);
   const cardClass = `device-card${isFlashing ? ' is-double-blink' : ''}${
     compact ? ' device-card--compact' : ''
-  }${onCardFocusRoom ? ' device-card--focusable' : ''}`;
-  const handleCardClick = onCardFocusRoom
-    ? () => onCardFocusRoom(device.roomId)
+  }${focusable ? ' device-card--focusable' : ''}`;
+  const handleCardClick = focusable
+    ? () => {
+        if (onCardFocusDevice) {
+          onCardFocusDevice(device.id, device.roomId, device.name);
+        } else {
+          onCardFocusRoom?.(device.roomId);
+        }
+      }
     : undefined;
   const flashOverlay = isFlashing ? (
     <span

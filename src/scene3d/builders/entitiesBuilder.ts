@@ -145,8 +145,8 @@ export function resolveBedLyingPose(bedHeadToFootYawRad = 0): BedLyingPoseSpec {
   const safeYaw = Number.isFinite(bedHeadToFootYawRad) ? bedHeadToFootYawRad : 0;
   return {
     facingYaw: safeYaw,
-    pivotY: 0.14,
-    pivotZ: 0.68,
+    pivotY: 0.06,
+    pivotZ: 0.48,
     pivotRotationX: -Math.PI / 2,
   };
 }
@@ -217,6 +217,8 @@ export interface EntityVisualTelemetry {
     worldZ: number;
     remainingWaypoints: number;
     pathBlocked: boolean;
+    activeTransitionKind: 'none' | 'mount_bed' | 'dismount_bed' | 'mount_seat' | 'dismount_seat';
+    boardingPhase: 'none' | 'walking_to_door' | 'entering_car';
     assetState: HumanExternalAssetState;
   };
   car: {
@@ -239,6 +241,7 @@ export interface EntityVisualTelemetry {
 
 export interface ProceduralEntitiesRig {
   root: Group;
+  getHumanPickMeshes: () => Object3D[];
   getVehiclePickMeshes: () => Object3D[];
   setVehicleHovered: (hovered: boolean) => void;
   syncEntities: (
@@ -1311,6 +1314,15 @@ export function buildProceduralEntities(
   humanRing.name = 'entity_human_status_ring';
   humanRoot.add(humanRing);
 
+  // Invisible Raycast Hitbox for clicking the 3D human character directly
+  const humanHitbox = new Mesh(new BoxGeometry(0.76, 1.72, 0.76), sharedHitboxMat);
+  humanHitbox.position.set(0, 0.86, 0);
+  humanHitbox.name = 'hitbox_human_resident';
+  humanHitbox.userData = {
+    pickKind: 'human',
+  };
+  humanBodyPivot.add(humanHitbox);
+
   root.add(humanRoot);
 
   // =========================================================================
@@ -1533,6 +1545,28 @@ export function buildProceduralEntities(
   let pathBlocked = false;
   let walkCyclePhase = 0;
 
+  type FurnitureAnimKind = 'mount_bed' | 'dismount_bed' | 'mount_seat' | 'dismount_seat';
+  interface ActiveFurnitureAnim {
+    kind: FurnitureAnimKind;
+    poseKind: HumanPoseTarget['poseKind'];
+    startX: number;
+    startY: number;
+    startZ: number;
+    startYaw: number;
+    endX: number;
+    endY: number;
+    endZ: number;
+    endYaw: number;
+    elapsed: number;
+    duration: number;
+  }
+  let activeFurnitureAnim: ActiveFurnitureAnim | null = null;
+  let settledPoseKind: HumanPoseTarget['poseKind'] = 'sitting_sofa';
+  let boardingPhase: 'none' | 'walking_to_door' | 'entering_car' = 'none';
+  let boardingEnterElapsed = 0;
+  let pendingCarDepartureAfterBoarding = false;
+  const boardingStartPos = new Vector3();
+
   // Car animation state
   let carX = PARKED_CAR_X;
   let carTargetX = PARKED_CAR_X;
@@ -1555,11 +1589,17 @@ export function buildProceduralEntities(
   const humanTargetFocusAnchor = new Vector3(humanPos.x, 0.72, humanPos.z);
   const carLabelAnchor = new Vector3(PARKED_CAR_X, 1.65, PARKED_CAR_Z);
 
+  const smoothstep01 = (v: number): number => {
+    const t = Math.max(0, Math.min(1, v));
+    return t * t * (3 - 2 * t);
+  };
+
   const syncHumanSkeletalClip = (
     clipName: string,
     timeScale: number,
     loopOnce: boolean,
     advanceZeroStep: boolean,
+    fadeDuration = 0.24,
   ) => {
     if (!humanMixer || humanClipsByName.size === 0) {
       return;
@@ -1577,7 +1617,7 @@ export function buildProceduralEntities(
       if (advanceZeroStep || !prevAction || prevAction === nextAction) {
         humanMixer.stopAllAction();
       } else {
-        // Keep only prevAction for smooth 0.16s crossfade; stop any older rapid-switch actions
+        // Keep only prevAction for smooth crossfade; stop any older rapid-switch actions
         for (const candidateClip of humanClipsByName.values()) {
           if (candidateClip === clip) {
             continue;
@@ -1595,7 +1635,7 @@ export function buildProceduralEntities(
       nextAction.setEffectiveTimeScale(timeScale);
       nextAction.setEffectiveWeight(1);
       if (!advanceZeroStep && prevAction && prevAction !== nextAction) {
-        prevAction.crossFadeTo(nextAction, 0.16, false);
+        prevAction.crossFadeTo(nextAction, fadeDuration, false);
       }
       nextAction.play();
       activeHumanClipName = clip.name;
@@ -1608,21 +1648,58 @@ export function buildProceduralEntities(
     }
   };
 
+  const applyPivotTarget = (
+    tx: number,
+    ty: number,
+    tz: number,
+    rx: number,
+    ry: number,
+    rz: number,
+    dtSeconds: number,
+    immediate: boolean,
+    dampSpeed = 11,
+  ) => {
+    if (immediate || dtSeconds <= 0) {
+      humanBodyPivot.position.set(tx, ty, tz);
+      humanBodyPivot.rotation.set(rx, ry, rz);
+      return;
+    }
+    const alpha = Math.min(1, 1 - Math.exp(-dampSpeed * dtSeconds));
+    humanBodyPivot.position.x += (tx - humanBodyPivot.position.x) * alpha;
+    humanBodyPivot.position.y += (ty - humanBodyPivot.position.y) * alpha;
+    humanBodyPivot.position.z += (tz - humanBodyPivot.position.z) * alpha;
+    humanBodyPivot.rotation.x += normalizeAngleDelta(rx - humanBodyPivot.rotation.x) * alpha;
+    humanBodyPivot.rotation.y += normalizeAngleDelta(ry - humanBodyPivot.rotation.y) * alpha;
+    humanBodyPivot.rotation.z += normalizeAngleDelta(rz - humanBodyPivot.rotation.z) * alpha;
+  };
+
   const applyHumanStaticPose = (
     poseKind: HumanPoseTarget['poseKind'],
     elapsedSeconds: number,
     isWalking: boolean,
+    dtSeconds = 0,
+    immediate = false,
+    walkSpeedRatio = 1,
   ) => {
     const hasGlbCharacter = humanAssetState === 'glb_loaded' && humanMixer !== null;
 
     if (isWalking) {
+      const clampedWalkScale = Math.max(0.74, Math.min(1.16, 1.12 * walkSpeedRatio));
       if (hasGlbCharacter) {
-        humanBodyPivot.position.set(0, 0, 0);
-        humanBodyPivot.rotation.set(0.03, 0, 0);
-        syncHumanSkeletalClip('walk', 1.12, false, false);
+        applyPivotTarget(0, 0, 0, 0.03, 0, 0, dtSeconds, immediate, 13);
+        syncHumanSkeletalClip('walk', clampedWalkScale, false, false, 0.22);
       } else {
-        humanBodyPivot.position.set(0, Math.abs(Math.sin(walkCyclePhase)) * 0.045, 0);
-        humanBodyPivot.rotation.set(0.08, 0, 0);
+        applyPivotTarget(
+          0,
+          Math.abs(Math.sin(walkCyclePhase)) * 0.045,
+          0,
+          0.08,
+          0,
+          0,
+          dtSeconds,
+          immediate,
+          14,
+        );
         const stride = Math.sin(walkCyclePhase) * 0.58;
         leftLeg.rotation.x = stride;
         rightLeg.rotation.x = -stride;
@@ -1634,16 +1711,14 @@ export function buildProceduralEntities(
     }
 
     if (poseKind === 'sitting_sofa') {
-      // Relaxed seating on living-room sofa chaise facing TV screen
+      // Relaxed seating squarely inside sofa chaise cushion (surface y=0.495, zero leg/armrest clipping)
       const sofaPose = resolveSofaSittingPose();
-      const breath = Math.sin(elapsedSeconds * 1.9) * 0.008;
+      const breath = Math.sin(elapsedSeconds * 1.9) * 0.006;
       if (hasGlbCharacter) {
-        humanBodyPivot.position.set(0, -0.34 + breath, 0.08);
-        humanBodyPivot.rotation.set(-0.04, 0, 0);
-        syncHumanSkeletalClip('sit', 1.0, true, elapsedSeconds === 0);
+        applyPivotTarget(0, -0.31 + breath, 0.1, -0.04, 0, 0, dtSeconds, immediate);
+        syncHumanSkeletalClip('sit', 1.0, false, immediate || elapsedSeconds === 0, 0.28);
       } else {
-        humanBodyPivot.position.set(0, sofaPose.pivotY + breath, 0);
-        humanBodyPivot.rotation.set(-0.08, 0, 0);
+        applyPivotTarget(0, sofaPose.pivotY + breath, 0, -0.08, 0, 0, dtSeconds, immediate);
         leftLeg.rotation.x = -1.32;
         rightLeg.rotation.x = -1.32;
         leftArm.rotation.x = -0.58 + Math.sin(elapsedSeconds * 1.3) * 0.04;
@@ -1654,14 +1729,13 @@ export function buildProceduralEntities(
     }
 
     if (poseKind === 'sitting_study') {
-      // Seated on ergonomic chair facing monitor (-Z), subtle typing motion
+      // Seated squarely on ergonomic chair seat pan (surface y=0.590, backrest clear at z=3.165)
+      const breath = Math.sin(elapsedSeconds * 2.1) * 0.004;
       if (hasGlbCharacter) {
-        humanBodyPivot.position.set(0, -0.34, 0.04);
-        humanBodyPivot.rotation.set(0.03, 0, 0);
-        syncHumanSkeletalClip('sit', 1.0, true, elapsedSeconds === 0);
+        applyPivotTarget(0, -0.28 + breath, -0.02, 0.04, 0, 0, dtSeconds, immediate);
+        syncHumanSkeletalClip('sit', 1.0, false, immediate || elapsedSeconds === 0, 0.28);
       } else {
-        humanBodyPivot.position.set(0, -0.32, 0);
-        humanBodyPivot.rotation.set(0.06, 0, 0);
+        applyPivotTarget(0, -0.32 + breath, 0, 0.06, 0, 0, dtSeconds, immediate);
         leftLeg.rotation.x = -1.35;
         rightLeg.rotation.x = -1.35;
         const typeWave = Math.sin(elapsedSeconds * 6.5) * 0.1;
@@ -1673,13 +1747,21 @@ export function buildProceduralEntities(
     }
 
     if (poseKind === 'lying_bed') {
-      // Reclined face-up on bedroom bed mattress with head resting toward headboard/pillows (-Z)
+      // Reclined face-up on bedroom bed duvet (top y=0.715) with head centered on headboard pillows (z~1.65)
       const bedPose = resolveBedLyingPose(0);
-      const breath = Math.sin(elapsedSeconds * 1.6) * 0.012;
-      humanBodyPivot.position.set(0, bedPose.pivotY + breath, bedPose.pivotZ);
-      humanBodyPivot.rotation.set(bedPose.pivotRotationX, 0, 0);
+      const breath = Math.sin(elapsedSeconds * 1.6) * 0.01;
+      applyPivotTarget(
+        0,
+        bedPose.pivotY + breath,
+        bedPose.pivotZ,
+        bedPose.pivotRotationX,
+        0,
+        0,
+        dtSeconds,
+        immediate,
+      );
       if (hasGlbCharacter) {
-        syncHumanSkeletalClip('static', 1.0, true, elapsedSeconds === 0);
+        syncHumanSkeletalClip('static', 1.0, false, immediate || elapsedSeconds === 0, 0.28);
       } else {
         leftLeg.rotation.x = 0.04;
         rightLeg.rotation.x = -0.04;
@@ -1691,16 +1773,23 @@ export function buildProceduralEntities(
     }
 
     // Active stepping-out doorway stride animation when "出门中" at front door (BUG-05)
-    if (lastHumanLocation === 'entryway' && lastHumanActivity === 'leaving') {
+    if (lastHumanLocation === 'entryway' && lastHumanActivity === 'leaving' && boardingPhase === 'none') {
       if (hasGlbCharacter) {
-        humanBodyPivot.position.set(0, 0, 0);
-        humanBodyPivot.rotation.set(0.08, 0, 0);
-        syncHumanSkeletalClip('walk', 0.85, false, elapsedSeconds === 0);
+        applyPivotTarget(0, 0, 0, 0.08, 0, 0, dtSeconds, immediate);
+        syncHumanSkeletalClip('walk', 0.85, false, immediate || elapsedSeconds === 0, 0.24);
       } else {
         const stridePhase = elapsedSeconds * 4.2;
         const stepSwing = Math.sin(stridePhase) * 0.34;
-        humanBodyPivot.position.set(0, Math.abs(Math.sin(stridePhase)) * 0.032, 0);
-        humanBodyPivot.rotation.set(0.12, 0, 0);
+        applyPivotTarget(
+          0,
+          Math.abs(Math.sin(stridePhase)) * 0.032,
+          0,
+          0.12,
+          0,
+          0,
+          dtSeconds,
+          immediate,
+        );
         leftLeg.rotation.x = stepSwing;
         rightLeg.rotation.x = -stepSwing;
         leftArm.rotation.x = -stepSwing * 0.7;
@@ -1712,13 +1801,11 @@ export function buildProceduralEntities(
 
     // Default upright idle pose with gentle breathing
     if (hasGlbCharacter) {
-      humanBodyPivot.position.set(0, 0, 0);
-      humanBodyPivot.rotation.set(0, 0, 0);
-      syncHumanSkeletalClip('idle', 0.9, false, elapsedSeconds === 0);
+      applyPivotTarget(0, 0, 0, 0, 0, 0, dtSeconds, immediate);
+      syncHumanSkeletalClip('idle', 0.9, false, immediate || elapsedSeconds === 0, 0.24);
     } else {
       const breath = Math.sin(elapsedSeconds * 2.2) * 0.015;
-      humanBodyPivot.position.set(0, breath, 0);
-      humanBodyPivot.rotation.set(0, 0, 0);
+      applyPivotTarget(0, breath, 0, 0, 0, 0, dtSeconds, immediate);
       leftLeg.rotation.x = 0;
       rightLeg.rotation.x = 0;
       leftArm.rotation.x = Math.sin(elapsedSeconds * 1.6) * 0.06;
@@ -1765,9 +1852,9 @@ export function buildProceduralEntities(
       externalEvCanopyMat.emissiveIntensity = lastCarCabinAcOn ? 0.42 : 0.1;
     }
 
-    // Seated occupant visible ONLY when contract says showHumanInCar
+    // Seated occupant visible ONLY when contract says showHumanInCar and NOT mid-boarding
     seatedOccupantGroup.visible =
-      isCarActiveVisible && lastVisibility.showHumanInCar;
+      isCarActiveVisible && lastVisibility.showHumanInCar && boardingPhase === 'none';
 
     // Cabin AC airflow visible when car visible & cabinAcOn
     cabinAirflowMesh.visible = isCarActiveVisible && lastCarCabinAcOn;
@@ -1789,8 +1876,10 @@ export function buildProceduralEntities(
   ) => {
     const immediate = Boolean(syncOptions?.immediate) || !initialized;
     const prevHumanLoc = lastHumanLocation;
+    const prevHumanActivity = lastHumanActivity;
     const prevHumanInCar = lastHumanInCar;
     const prevStandingVisible = lastVisibility.scene3DStandingHumanVisible;
+    const prevSettledPoseKind = settledPoseKind;
 
     lastHumanLocation = human.location;
     lastHumanActivity = human.activity;
@@ -1807,83 +1896,163 @@ export function buildProceduralEntities(
 
     humanRingMat.color.setHex(lastHumanAutonomous ? 0x22c55e : 0x38bdf8);
 
-    // 1. Sync Human visibility & collision-validated doorway waypoint path (ADV-01)
-    targetPose = resolveHumanPoseTarget(human, visibility);
-    const nextTargetKey = `${human.location}|${targetPose.poseKind}|${targetPose.x.toFixed(2)}|${targetPose.z.toFixed(2)}`;
-    humanRoot.visible = visibility.scene3DStandingHumanVisible;
+    // 1. Sync Human visibility, non-teleport boarding, & collision-validated doorway path (ADV-01)
+    const logicalTargetPose = resolveHumanPoseTarget(human, visibility);
+    const distToDriverDoor = Math.hypot(
+      humanPos.x - ROOM_STAND_ANCHORS.garage.x,
+      humanPos.z - ROOM_STAND_ANCHORS.garage.z,
+    );
 
-    if (!visibility.scene3DStandingHumanVisible) {
-      waypointQueue = [];
-      pathBlocked = false;
-      activePlannedTargetKey = nextTargetKey;
-      humanPos.set(targetPose.x, targetPose.y, targetPose.z);
-      humanRoot.position.copy(humanPos);
-    } else if (immediate) {
-      waypointQueue = [];
-      pathBlocked = false;
-      activePlannedTargetKey = nextTargetKey;
-      humanPos.set(targetPose.x, targetPose.y, targetPose.z);
-      humanYaw = targetPose.facingYaw;
-      humanRoot.position.copy(humanPos);
-      humanRoot.rotation.y = humanYaw;
-      applyHumanStaticPose(targetPose.poseKind, 0, false);
-    } else {
-      const justExitedCarOrHidden =
-        prevHumanInCar || prevHumanLoc === 'outside' || !prevStandingVisible;
+    const shouldStartOrContinueBoarding =
+      !immediate &&
+      human.inCar &&
+      prevStandingVisible &&
+      (boardingPhase !== 'none' ||
+        (!prevHumanInCar &&
+          ((car.location === 'home' && distToDriverDoor > 0.35) ||
+            (car.location === 'away' &&
+              (prevSettledPoseKind === 'lying_bed' ||
+                prevHumanActivity === 'resting' ||
+                settledPoseKind === 'lying_bed')))));
 
-      // S6-LOG-15: When stepping out of the car (or returning from outside), spawn at
-      // the driver-side bay step-out anchor beside the EV so walking never clips the hood!
-      if (justExitedCarOrHidden) {
-        // Clear any stale clip state after being hidden (inCar / outside) so next pose plays cleanly
-        if (!prevStandingVisible && humanMixer) {
-          humanMixer.stopAllAction();
-          activeHumanClipName = null;
-          activeHumanAction = null;
-        }
-        humanPos.set(
-          ROOM_STAND_ANCHORS.garage.x,
-          0.05,
-          ROOM_STAND_ANCHORS.garage.z,
-        );
-        humanRoot.position.copy(humanPos);
+    if (shouldStartOrContinueBoarding) {
+      if (boardingPhase === 'none') {
+        boardingPhase = 'walking_to_door';
+        boardingEnterElapsed = 0;
+        activePlannedTargetKey = '';
       }
+      if (car.location === 'away') {
+        pendingCarDepartureAfterBoarding = true;
+      }
+      targetPose = {
+        x: ROOM_STAND_ANCHORS.garage.x,
+        y: 0.05,
+        z: ROOM_STAND_ANCHORS.garage.z,
+        facingYaw: Math.PI,
+        poseKind: 'standing',
+      };
+      humanRoot.visible = true;
+      if (boardingPhase === 'walking_to_door') {
+        const boardingPlanKey = `boarding|${human.inCar}|${car.location === 'away' ? 'away' : 'home'}`;
+        runtimeCollisionWorld = createSceneCollisionWorld({
+          walls: APARTMENT_WALL_OBSTACLES,
+          furniture: APARTMENT_FURNITURE_OBSTACLES,
+          parkedCar: PARKED_CAR_OBSTACLE_2D,
+          collisionRadius: HUMAN_COLLISION_RADIUS,
+        });
+        if (boardingPlanKey !== activePlannedTargetKey) {
+          activePlannedTargetKey = boardingPlanKey;
+          activeFurnitureAnim = null;
+          const validated = planValidatedWaypointsFromPosition(
+            { x: humanPos.x, z: humanPos.z },
+            targetPose,
+            { carAtHome: true },
+          );
+          if (validated.blocked) {
+            waypointQueue = [];
+            pathBlocked = true;
+          } else {
+            waypointQueue = validated.waypoints;
+            pathBlocked = false;
+          }
+        }
+      }
+    } else {
+      boardingPhase = 'none';
+      boardingEnterElapsed = 0;
+      pendingCarDepartureAfterBoarding = false;
+      targetPose = logicalTargetPose;
+      const nextTargetKey = `${human.location}|${targetPose.poseKind}|${targetPose.x.toFixed(2)}|${targetPose.z.toFixed(2)}`;
+      humanRoot.visible = visibility.scene3DStandingHumanVisible;
 
-      // ADV-01 idempotency guard: if target intent hasn't changed and human didn't just appear,
-      // preserve the active doorway waypoint queue without interrupting or collapsing it.
-      runtimeCollisionWorld = createSceneCollisionWorld({
-        walls: APARTMENT_WALL_OBSTACLES,
-        furniture: APARTMENT_FURNITURE_OBSTACLES,
-        parkedCar: car.location !== 'away' ? PARKED_CAR_OBSTACLE_2D : null,
-        collisionRadius: HUMAN_COLLISION_RADIUS,
-      });
-      if (justExitedCarOrHidden || nextTargetKey !== activePlannedTargetKey) {
+      if (!visibility.scene3DStandingHumanVisible) {
+        waypointQueue = [];
+        activeFurnitureAnim = null;
+        pathBlocked = false;
         activePlannedTargetKey = nextTargetKey;
-        const validated = planValidatedWaypointsFromPosition(
-          { x: humanPos.x, z: humanPos.z },
-          targetPose,
-          { carAtHome: car.location !== 'away' },
-        );
-        if (validated.blocked) {
-          // Explicit no-teleport failure policy: hold safely at currentPos if no collision-free route exists
-          waypointQueue = [];
-          pathBlocked = true;
-        } else {
-          waypointQueue = validated.waypoints;
-          pathBlocked = false;
+        humanPos.set(targetPose.x, targetPose.y, targetPose.z);
+        humanRoot.position.copy(humanPos);
+      } else if (immediate) {
+        waypointQueue = [];
+        activeFurnitureAnim = null;
+        pathBlocked = false;
+        activePlannedTargetKey = nextTargetKey;
+        humanPos.set(targetPose.x, targetPose.y, targetPose.z);
+        humanYaw = targetPose.facingYaw;
+        humanRoot.position.copy(humanPos);
+        humanRoot.rotation.y = humanYaw;
+        settledPoseKind = targetPose.poseKind;
+        applyHumanStaticPose(targetPose.poseKind, 0, false, 0, true);
+      } else {
+        const justExitedCarOrHidden =
+          prevHumanInCar || prevHumanLoc === 'outside' || !prevStandingVisible;
+
+        // S6-LOG-15: When stepping out of the car (or returning from outside), spawn at
+        // the driver-side bay step-out anchor beside the EV so walking never clips the hood!
+        if (justExitedCarOrHidden) {
+          if (!prevStandingVisible && humanMixer) {
+            humanMixer.stopAllAction();
+            activeHumanClipName = null;
+            activeHumanAction = null;
+          }
+          activeFurnitureAnim = null;
+          settledPoseKind = 'standing';
+          humanBodyPivot.position.set(0, 0, 0);
+          humanBodyPivot.rotation.set(0, 0, 0);
+          humanPos.set(
+            ROOM_STAND_ANCHORS.garage.x,
+            0.05,
+            ROOM_STAND_ANCHORS.garage.z,
+          );
+          humanRoot.position.copy(humanPos);
+        }
+
+        // ADV-01 idempotency guard: if target intent hasn't changed and human didn't just appear,
+        // preserve the active doorway waypoint queue without interrupting or collapsing it.
+        runtimeCollisionWorld = createSceneCollisionWorld({
+          walls: APARTMENT_WALL_OBSTACLES,
+          furniture: APARTMENT_FURNITURE_OBSTACLES,
+          parkedCar: car.location !== 'away' ? PARKED_CAR_OBSTACLE_2D : null,
+          collisionRadius: HUMAN_COLLISION_RADIUS,
+        });
+        if (justExitedCarOrHidden || nextTargetKey !== activePlannedTargetKey) {
+          activePlannedTargetKey = nextTargetKey;
+          activeFurnitureAnim = null;
+          const validated = planValidatedWaypointsFromPosition(
+            { x: humanPos.x, z: humanPos.z },
+            targetPose,
+            { carAtHome: car.location !== 'away' },
+          );
+          if (validated.blocked) {
+            // Explicit no-teleport failure policy: hold safely at currentPos if no collision-free route exists
+            waypointQueue = [];
+            pathBlocked = true;
+          } else {
+            waypointQueue = validated.waypoints;
+            pathBlocked = false;
+          }
         }
       }
     }
 
     // 2. Sync DormEV visibility & approach/depart animation state machine (ADV-02 + AUD-007)
-    const nextCarAnim = resolveNextCarAnimationState(
-      { phase: carAnimPhase, x: carX, visible: evRoot.visible },
-      car.location,
-      immediate,
-    );
-    carAnimPhase = nextCarAnim.phase;
-    carX = nextCarAnim.x;
-    carTargetX = nextCarAnim.targetX;
-    evRoot.visible = nextCarAnim.visible;
+    if (pendingCarDepartureAfterBoarding && boardingPhase !== 'none') {
+      // Keep EV parked beside driver door while resident finishes rising & walking out to board
+      carAnimPhase = 'parked';
+      carX = PARKED_CAR_X;
+      carTargetX = PARKED_CAR_X;
+      evRoot.visible = true;
+    } else {
+      const nextCarAnim = resolveNextCarAnimationState(
+        { phase: carAnimPhase, x: carX, visible: evRoot.visible },
+        car.location,
+        immediate,
+      );
+      carAnimPhase = nextCarAnim.phase;
+      carX = nextCarAnim.x;
+      carTargetX = nextCarAnim.targetX;
+      evRoot.visible = nextCarAnim.visible;
+    }
 
     evRoot.position.set(carX, 0.05, PARKED_CAR_Z);
     syncCarVisualAttributes();
@@ -1896,23 +2065,273 @@ export function buildProceduralEntities(
         ? Math.min(dtSeconds, 0.25)
         : 0;
 
-    // 1. Update Standing Human Walking Interpolation, Runtime Collision Guard & Pose Animation
+    // 1. Update Standing Human Movement, Dedicated Furniture Mount/Dismount, Boarding & Pose Animation
     if (humanRoot.visible) {
       let isWalking = false;
-      let activeTransition: Waypoint2D['transition'] = 'walk';
-      if (waypointQueue.length > 0 && safeDt > 0) {
-        const walkSpeed = 3.4; // grid units / sec
-        let remainingMove = walkSpeed * safeDt;
+      let walkSpeedRatio = 1;
+      const hasGlbCharacter = humanAssetState === 'glb_loaded' && humanMixer !== null;
 
-        while (waypointQueue.length > 0 && remainingMove > 0) {
-          const next = waypointQueue[0];
-          activeTransition = next.transition ?? 'walk';
-          const dx = next.x - humanPos.x;
-          const dz = next.z - humanPos.z;
-          const dist = Math.hypot(dx, dz);
+      const startFurnitureTransition = (wp: Waypoint2D): boolean => {
+        if (wp.transition === 'dismount') {
+          const isFromBed =
+            settledPoseKind === 'lying_bed' ||
+            Math.abs(humanBodyPivot.rotation.x) > 0.35 ||
+            Math.hypot(humanPos.x - 2.7, humanPos.z - 2.35) < 0.85;
+          activeFurnitureAnim = {
+            kind: isFromBed ? 'dismount_bed' : 'dismount_seat',
+            poseKind: isFromBed ? 'lying_bed' : settledPoseKind,
+            startX: humanPos.x,
+            startY: humanPos.y,
+            startZ: humanPos.z,
+            startYaw: humanYaw,
+            endX: wp.x,
+            endY: 0.05,
+            endZ: wp.z,
+            endYaw: Math.atan2(wp.x - humanPos.x, wp.z - humanPos.z),
+            elapsed: 0,
+            duration: isFromBed ? 0.85 : 0.45,
+          };
+          settledPoseKind = 'standing';
+          return true;
+        }
+        if (wp.transition === 'mount') {
+          const isToBed = targetPose.poseKind === 'lying_bed';
+          activeFurnitureAnim = {
+            kind: isToBed ? 'mount_bed' : 'mount_seat',
+            poseKind: targetPose.poseKind,
+            startX: humanPos.x,
+            startY: humanPos.y,
+            startZ: humanPos.z,
+            startYaw: humanYaw,
+            endX: wp.x,
+            endY: targetPose.y,
+            endZ: wp.z,
+            endYaw: targetPose.facingYaw,
+            elapsed: 0,
+            duration: isToBed ? 1.15 : 0.55,
+          };
+          settledPoseKind = targetPose.poseKind;
+          return true;
+        }
+        return false;
+      };
 
-          if (dist <= remainingMove) {
-            if (activeTransition === 'walk') {
+      if (boardingPhase === 'entering_car') {
+        const enterDuration = 0.45;
+        boardingEnterElapsed += safeDt;
+        const p = smoothstep01(boardingEnterElapsed / enterDuration);
+        humanPos.set(
+          boardingStartPos.x + (PARKED_CAR_X - 0.15 - boardingStartPos.x) * p * 0.35,
+          boardingStartPos.y + (0.38 - boardingStartPos.y) * p,
+          boardingStartPos.z + (PARKED_CAR_Z + 0.65 - boardingStartPos.z) * p,
+        );
+        humanYaw += normalizeAngleDelta(Math.PI - humanYaw) * Math.min(1, safeDt * 12 || 1);
+        if (hasGlbCharacter) {
+          applyPivotTarget(0, -0.24 * p, 0, 0, 0, 0, safeDt, false, 14);
+          syncHumanSkeletalClip('sit', 1.0, false, false, 0.22);
+        }
+        humanRing.visible = false;
+        humanRoot.position.copy(humanPos);
+        humanRoot.rotation.y = humanYaw;
+
+        if (boardingEnterElapsed >= enterDuration) {
+          boardingPhase = 'none';
+          boardingEnterElapsed = 0;
+          activeFurnitureAnim = null;
+          waypointQueue = [];
+          humanRoot.visible = lastVisibility.scene3DStandingHumanVisible;
+          humanBodyPivot.position.set(0, 0, 0);
+          humanBodyPivot.rotation.set(0, 0, 0);
+          settledPoseKind = 'standing';
+          if (pendingCarDepartureAfterBoarding) {
+            pendingCarDepartureAfterBoarding = false;
+            if (lastCarLocation === 'away') {
+              carAnimPhase = 'departing';
+              carTargetX = DEPARTING_CAR_EXIT_X;
+              evRoot.visible = true;
+            }
+          }
+          syncCarVisualAttributes();
+        }
+      } else {
+        // Consume mount/dismount transitions from front of queue cleanly instead of walking through furniture
+        if (!activeFurnitureAnim && waypointQueue.length > 0 && waypointQueue[0].transition !== 'walk' && waypointQueue[0].transition !== undefined) {
+          const wp = waypointQueue.shift()!;
+          startFurnitureTransition(wp);
+        }
+
+        if (activeFurnitureAnim && safeDt > 0) {
+          const anim = activeFurnitureAnim;
+          anim.elapsed += safeDt;
+          const p = Math.min(1, anim.elapsed / anim.duration);
+          const bedPose = resolveBedLyingPose(0);
+          const bedEdgeX = 4.04;
+          const bedEdgeY = 0.56;
+          const bedEdgeZ = 2.52;
+          const bedEdgeYaw = Math.PI / 2;
+
+          if (anim.kind === 'mount_bed') {
+            if (p < 0.36) {
+              // Phase 1: sit cleanly on east bedside edge facing +X before swinging legs up
+              const q = smoothstep01(p / 0.36);
+              humanPos.set(
+                anim.startX + (bedEdgeX - anim.startX) * q,
+                anim.startY + (bedEdgeY - anim.startY) * q,
+                anim.startZ + (bedEdgeZ - anim.startZ) * q,
+              );
+              const desiredYaw = anim.startYaw + normalizeAngleDelta(bedEdgeYaw - anim.startYaw) * q;
+              humanYaw = desiredYaw;
+              if (hasGlbCharacter) {
+                applyPivotTarget(0, -0.26 * q, 0, 0, 0, 0, safeDt, false, 14);
+                syncHumanSkeletalClip('sit', 1.0, false, false, 0.24);
+              } else {
+                applyPivotTarget(0, -0.28 * q, 0, 0, 0, 0, safeDt, false, 14);
+              }
+            } else {
+              // Phase 2: turn along bed and recline smoothly onto mattress & pillows
+              const q = smoothstep01((p - 0.36) / 0.64);
+              humanPos.set(
+                bedEdgeX + (anim.endX - bedEdgeX) * q,
+                bedEdgeY + (anim.endY - bedEdgeY) * q,
+                bedEdgeZ + (anim.endZ - bedEdgeZ) * q,
+              );
+              humanYaw = bedEdgeYaw + normalizeAngleDelta(anim.endYaw - bedEdgeYaw) * q;
+              applyPivotTarget(
+                0,
+                -0.26 * (1 - q) + bedPose.pivotY * q,
+                bedPose.pivotZ * q,
+                bedPose.pivotRotationX * q,
+                0,
+                0,
+                safeDt,
+                false,
+                16,
+              );
+              if (hasGlbCharacter) {
+                syncHumanSkeletalClip(q < 0.4 ? 'sit' : 'static', 1.0, false, false, 0.28);
+              }
+            }
+            humanRing.visible = false;
+          } else if (anim.kind === 'dismount_bed') {
+            if (p < 0.56) {
+              // Phase 1: sit up cleanly onto east bedside edge
+              const q = smoothstep01(p / 0.56);
+              humanPos.set(
+                anim.startX + (bedEdgeX - anim.startX) * q,
+                anim.startY + (bedEdgeY - anim.startY) * q,
+                anim.startZ + (bedEdgeZ - anim.startZ) * q,
+              );
+              humanYaw = anim.startYaw + normalizeAngleDelta(bedEdgeYaw - anim.startYaw) * q;
+              applyPivotTarget(
+                0,
+                bedPose.pivotY * (1 - q) + -0.26 * q,
+                bedPose.pivotZ * (1 - q),
+                bedPose.pivotRotationX * (1 - q),
+                0,
+                0,
+                safeDt,
+                false,
+                16,
+              );
+              if (hasGlbCharacter) {
+                syncHumanSkeletalClip(q < 0.25 ? 'static' : 'sit', 1.0, false, false, 0.24);
+              }
+            } else {
+              // Phase 2: stand up onto floor at bedside staging ready to walk
+              const q = smoothstep01((p - 0.56) / 0.44);
+              humanPos.set(
+                bedEdgeX + (anim.endX - bedEdgeX) * q,
+                bedEdgeY + (anim.endY - bedEdgeY) * q,
+                bedEdgeZ + (anim.endZ - bedEdgeZ) * q,
+              );
+              humanYaw = bedEdgeYaw + normalizeAngleDelta(anim.endYaw - bedEdgeYaw) * q;
+              applyPivotTarget(0, -0.26 * (1 - q), 0, 0, 0, 0, safeDt, false, 16);
+              if (hasGlbCharacter) {
+                syncHumanSkeletalClip(
+                  q < 0.5 ? 'sit' : waypointQueue.length > 0 ? 'walk' : 'idle',
+                  1.0,
+                  false,
+                  false,
+                  0.22,
+                );
+              }
+            }
+            humanRing.visible = p >= 0.65;
+          } else if (anim.kind === 'mount_seat') {
+            const q = smoothstep01(p);
+            humanPos.set(
+              anim.startX + (anim.endX - anim.startX) * q,
+              anim.startY + (anim.endY - anim.startY) * q,
+              anim.startZ + (anim.endZ - anim.startZ) * q,
+            );
+            humanYaw = anim.startYaw + normalizeAngleDelta(anim.endYaw - anim.startYaw) * q;
+            const seatPivotY = anim.poseKind === 'sitting_study' ? -0.28 : -0.31;
+            const seatPivotZ = anim.poseKind === 'sitting_study' ? -0.02 : 0.1;
+            const seatRotX = anim.poseKind === 'sitting_study' ? 0.04 : -0.04;
+            applyPivotTarget(0, seatPivotY * q, seatPivotZ * q, seatRotX * q, 0, 0, safeDt, false, 16);
+            if (hasGlbCharacter) {
+              syncHumanSkeletalClip(q < 0.28 ? 'walk' : 'sit', 1.0, false, false, 0.26);
+            }
+            humanRing.visible = anim.poseKind === 'sitting_study';
+          } else if (anim.kind === 'dismount_seat') {
+            const q = smoothstep01(p);
+            humanPos.set(
+              anim.startX + (anim.endX - anim.startX) * q,
+              anim.startY + (anim.endY - anim.startY) * q,
+              anim.startZ + (anim.endZ - anim.startZ) * q,
+            );
+            humanYaw = anim.startYaw + normalizeAngleDelta(anim.endYaw - anim.startYaw) * q;
+            applyPivotTarget(0, 0, 0, 0, 0, 0, safeDt, false, 14);
+            if (hasGlbCharacter) {
+              syncHumanSkeletalClip(
+                q < 0.3 ? 'sit' : waypointQueue.length > 0 ? 'walk' : 'idle',
+                1.0,
+                false,
+                false,
+                0.22,
+              );
+            }
+            humanRing.visible = true;
+          }
+
+          if (p >= 1) {
+            humanPos.set(anim.endX, anim.endY, anim.endZ);
+            if (anim.kind === 'mount_bed' || anim.kind === 'mount_seat') {
+              humanYaw = anim.endYaw;
+            }
+            activeFurnitureAnim = null;
+          }
+        } else if (waypointQueue.length > 0 && safeDt > 0) {
+          // Measure remaining distance to final walk target for smooth arrival deceleration
+          const lastWalkIdx = waypointQueue.findIndex(
+            (w) => (w.transition ?? 'walk') !== 'walk',
+          );
+          const finalWalkWp =
+            lastWalkIdx === -1
+              ? waypointQueue[waypointQueue.length - 1]
+              : waypointQueue[Math.max(0, lastWalkIdx - 1)];
+          const distToWalkGoal = finalWalkWp
+            ? Math.hypot(finalWalkWp.x - humanPos.x, finalWalkWp.z - humanPos.z)
+            : 1;
+          walkSpeedRatio =
+            waypointQueue.length <= 1 && distToWalkGoal < 0.55
+              ? Math.max(0.62, distToWalkGoal / 0.55)
+              : 1;
+          const walkSpeed = 3.4 * walkSpeedRatio;
+          let remainingMove = walkSpeed * safeDt;
+
+          while (waypointQueue.length > 0 && remainingMove > 0) {
+            const next = waypointQueue[0];
+            if (next.transition === 'mount' || next.transition === 'dismount') {
+              const popped = waypointQueue.shift()!;
+              startFurnitureTransition(popped);
+              break;
+            }
+            const dx = next.x - humanPos.x;
+            const dz = next.z - humanPos.z;
+            const dist = Math.hypot(dx, dz);
+
+            if (dist <= remainingMove) {
               const guarded = resolveStepAgainstColliders(
                 humanPos.x,
                 humanPos.z,
@@ -1927,17 +2346,12 @@ export function buildProceduralEntities(
                 remainingMove = 0;
                 break;
               }
+              remainingMove -= dist;
+              waypointQueue.shift();
             } else {
-              humanPos.x = next.x;
-              humanPos.z = next.z;
-            }
-            remainingMove -= dist;
-            waypointQueue.shift();
-          } else {
-            const ratio = remainingMove / dist;
-            const candX = humanPos.x + dx * ratio;
-            const candZ = humanPos.z + dz * ratio;
-            if (activeTransition === 'walk') {
+              const ratio = remainingMove / dist;
+              const candX = humanPos.x + dx * ratio;
+              const candZ = humanPos.z + dz * ratio;
               const guarded = resolveStepAgainstColliders(
                 humanPos.x,
                 humanPos.z,
@@ -1948,34 +2362,51 @@ export function buildProceduralEntities(
               );
               humanPos.x = guarded.x;
               humanPos.z = guarded.z;
-            } else {
-              humanPos.x = candX;
-              humanPos.z = candZ;
+              const desiredYaw = Math.atan2(dx, dz);
+              humanYaw +=
+                normalizeAngleDelta(desiredYaw - humanYaw) *
+                Math.min(1, safeDt * 12);
+              remainingMove = 0;
+              isWalking = true;
             }
-            const desiredYaw = Math.atan2(dx, dz);
-            humanYaw += normalizeAngleDelta(desiredYaw - humanYaw) * Math.min(1, safeDt * 12);
-            remainingMove = 0;
-            isWalking = true;
           }
+          if (waypointQueue.length > 0 && !activeFurnitureAnim) {
+            isWalking = true;
+            walkCyclePhase += safeDt * 10.5 * walkSpeedRatio;
+          }
+          humanPos.y += (0.05 - humanPos.y) * Math.min(1, safeDt * 12 || 1);
+        }
+
+        if (!activeFurnitureAnim && !isWalking) {
+          if (boardingPhase === 'walking_to_door' && waypointQueue.length === 0) {
+            // Arrived cleanly at LHD driver door -> transition into smooth step-in boarding!
+            boardingPhase = 'entering_car';
+            boardingEnterElapsed = 0;
+            boardingStartPos.copy(humanPos);
+          } else {
+            humanPos.y +=
+              (targetPose.y - humanPos.y) * Math.min(1, safeDt * 12 || 1);
+            humanYaw +=
+              normalizeAngleDelta(targetPose.facingYaw - humanYaw) *
+              Math.min(1, safeDt * 10 || 1);
+            settledPoseKind = targetPose.poseKind;
+          }
+        }
+
+        humanRoot.position.copy(humanPos);
+        humanRoot.rotation.y = humanYaw;
+        if (!activeFurnitureAnim && boardingPhase !== 'entering_car') {
+          applyHumanStaticPose(
+            targetPose.poseKind,
+            elapsedSeconds,
+            isWalking,
+            safeDt,
+            false,
+            walkSpeedRatio,
+          );
         }
       }
 
-      if (waypointQueue.length > 0) {
-        isWalking = true;
-        walkCyclePhase += safeDt * 10.5;
-        const stepGoalY =
-          activeTransition === 'mount' ? targetPose.y : 0.05;
-        humanPos.y += (stepGoalY - humanPos.y) * Math.min(1, safeDt * 12 || 1);
-      } else {
-        humanPos.y += (targetPose.y - humanPos.y) * Math.min(1, safeDt * 12 || 1);
-        humanYaw +=
-          normalizeAngleDelta(targetPose.facingYaw - humanYaw) *
-          Math.min(1, safeDt * 10 || 1);
-      }
-
-      humanRoot.position.copy(humanPos);
-      humanRoot.rotation.y = humanYaw;
-      applyHumanStaticPose(targetPose.poseKind, elapsedSeconds, isWalking);
       if (humanMixer && safeDt > 0) {
         humanMixer.update(safeDt);
       }
@@ -2061,6 +2492,13 @@ export function buildProceduralEntities(
     );
   };
 
+  const getHumanPickMeshes = (): Object3D[] => {
+    if (!humanRoot.visible) {
+      return [];
+    }
+    return [humanHitbox];
+  };
+
   const getVehiclePickMeshes = (): Object3D[] => {
     // Only pickable when vehicle is physically at/entering the bay (AUD-007)
     if (!lastVisibility.scene3DCarAtBayVisible || !evRoot.visible) {
@@ -2078,12 +2516,17 @@ export function buildProceduralEntities(
       standingVisible: humanRoot.visible,
       inCarVisible: seatedOccupantGroup.visible,
       poseKind: targetPose.poseKind,
-      isWalking: waypointQueue.length > 0,
+      isWalking:
+        waypointQueue.length > 0 &&
+        activeFurnitureAnim === null &&
+        boardingPhase !== 'entering_car',
       worldX: Number(humanPos.x.toFixed(2)),
       worldY: Number(humanPos.y.toFixed(2)),
       worldZ: Number(humanPos.z.toFixed(2)),
       remainingWaypoints: waypointQueue.length,
       pathBlocked,
+      activeTransitionKind: activeFurnitureAnim?.kind ?? 'none',
+      boardingPhase,
       assetState: humanAssetState,
     },
     car: {
@@ -2313,6 +2756,8 @@ export function buildProceduralEntities(
           targetPose.poseKind,
           0,
           waypointQueue.length > 0,
+          0,
+          true,
         );
         options?.onHumanAssetStateChange?.('glb_loaded');
       })
@@ -2375,6 +2820,7 @@ export function buildProceduralEntities(
 
   return {
     root,
+    getHumanPickMeshes,
     getVehiclePickMeshes,
     setVehicleHovered,
     syncEntities,

@@ -106,6 +106,67 @@ export interface DormScene3DEngineCallbacks {
   onLoopStateChange?: (running: boolean) => void;
   onSelectRoom?: (roomId: RoomId) => void;
   onSelectDevice?: (deviceId: string, roomId: RoomId) => void;
+  onSelectHuman?: () => void;
+  onSelectVehicle?: () => void;
+}
+
+export const ROOM_3D_FOCUS_CENTERS: Record<
+  RoomId,
+  { x: number; y: number; z: number }
+> = {
+  living: { x: 7.45, y: 0.72, z: 7.15 },
+  bedroom: { x: 2.95, y: 0.72, z: 2.55 },
+  study: { x: 9.05, y: 0.85, z: 2.35 },
+  entryway: { x: 1.85, y: 0.72, z: 6.75 },
+  garage: { x: 8.1, y: 0.72, z: 10.95 },
+};
+
+/**
+ * Resolves exact unclamped 3D focus coordinates for FollowHuman and FocusRoom (room or specific device),
+ * preventing 2D BASE_VIEWBOX bounds from pulling edge rooms or edge-room devices off-center in 3D.
+ */
+export function resolve3DFocusTarget(
+  cameraState: Pick<CameraState, 'mode' | 'targetRoomId' | 'targetDeviceId'>,
+  deps: {
+    getHumanFocusAnchor?: () => { x: number; y: number; z: number };
+    getDeviceWorldCenter?: (
+      deviceId: string,
+    ) => { x: number; y: number; z: number } | null;
+    getPresenceWorldCenter?: () => { x: number; y: number; z: number } | null;
+    getCarWorldCenter?: () => { x: number; y: number; z: number } | null;
+  },
+): { x: number; y: number; z: number } | null {
+  if (cameraState.mode === 'FollowHuman') {
+    const pt = deps.getHumanFocusAnchor?.();
+    return pt ? { x: pt.x, y: pt.y, z: pt.z } : null;
+  }
+  if (cameraState.mode === 'FocusRoom') {
+    if (cameraState.targetDeviceId) {
+      if (cameraState.targetDeviceId === 'garage_ev') {
+        const carPt = deps.getCarWorldCenter?.();
+        if (carPt) {
+          return { x: carPt.x, y: carPt.y, z: carPt.z };
+        }
+      }
+      if (cameraState.targetDeviceId === 'sensor_presence') {
+        const presPt = deps.getPresenceWorldCenter?.();
+        if (presPt) {
+          return { x: presPt.x, y: presPt.y, z: presPt.z };
+        }
+      }
+      const devPt = deps.getDeviceWorldCenter?.(cameraState.targetDeviceId);
+      if (devPt) {
+        return { x: devPt.x, y: devPt.y, z: devPt.z };
+      }
+    }
+    if (cameraState.targetRoomId) {
+      const roomPt = ROOM_3D_FOCUS_CENTERS[cameraState.targetRoomId];
+      if (roomPt) {
+        return { ...roomPt };
+      }
+    }
+  }
+  return null;
 }
 
 export interface DormScene3DInitOverrides {
@@ -227,6 +288,32 @@ export function shouldRecenterMicroRotationForCameraTransition(
  *   3D virtual human & DormEV with AUD-007 visibility closure, day/night + 3-weather
  *   dynamic lighting, and priority Raycasting (`device > vehicle > room`)
  */
+function resolveEngineFocusTarget(
+  rigs: {
+    entitiesRig?: ProceduralEntitiesRig | null;
+    devicesRig?: ProceduralDevicesRig | null;
+  },
+  cameraState: CameraState,
+): { x: number; y: number; z: number } | null {
+  return resolve3DFocusTarget(cameraState, {
+    getHumanFocusAnchor: rigs.entitiesRig
+      ? () => rigs.entitiesRig!.getHumanFocusAnchor()
+      : undefined,
+    getDeviceWorldCenter: rigs.devicesRig
+      ? (deviceId) => rigs.devicesRig!.deviceMetas[deviceId]?.worldCenter ?? null
+      : undefined,
+    getPresenceWorldCenter: rigs.devicesRig
+      ? () => rigs.devicesRig!.presenceSensorWorldCenter
+      : undefined,
+    getCarWorldCenter: rigs.entitiesRig
+      ? () => {
+          const c = rigs.entitiesRig!.getEntityTelemetry().car;
+          return { x: c.worldX, y: 0.72, z: c.worldZ };
+        }
+      : undefined,
+  });
+}
+
 export class DormScene3DEngine {
   private readonly container: HTMLElement;
   private readonly clockRef: { current: ClockBridgeSnapshot };
@@ -262,6 +349,7 @@ export class DormScene3DEngine {
   private hoveredRoomId: RoomId | null = null;
   private hoveredDeviceId: string | null = null;
   private hoveredVehicle = false;
+  private hoveredHuman = false;
 
   // Layer 1 HTML 2D label projection refs (D-5: direct DOM transform writes, 0 React re-renders)
   private labelElements: Record<string, HTMLElement | null> = {};
@@ -490,6 +578,7 @@ export class DormScene3DEngine {
       getCamera: () => this.camera,
       getPickLayers: () => ({
         devices: this.devicesRig?.devicePickMeshes ?? [],
+        humans: this.entitiesRig?.getHumanPickMeshes() ?? [],
         vehicles: this.entitiesRig?.getVehiclePickMeshes() ?? [],
         rooms: this.apartmentRig?.roomPickMeshes ?? [],
       }),
@@ -622,6 +711,16 @@ export class DormScene3DEngine {
       onSelectDevice: (deviceId, roomId) => {
         this.callbacks.onSelectDevice?.(deviceId, roomId);
       },
+      onSelectHuman: () => {
+        this.callbacks.onSelectHuman?.();
+      },
+      onSelectVehicle: () => {
+        if (this.callbacks.onSelectVehicle) {
+          this.callbacks.onSelectVehicle();
+        } else {
+          this.callbacks.onSelectRoom?.('garage');
+        }
+      },
       onSelectRoom: (roomId) => {
         this.callbacks.onSelectRoom?.(roomId);
       },
@@ -640,6 +739,7 @@ export class DormScene3DEngine {
 
   private handleHoverChange(target: PickedTarget): void {
     const nextDevice = target?.kind === 'device' ? target.deviceId : null;
+    const nextHuman = target?.kind === 'human';
     const nextVehicle = target?.kind === 'vehicle';
     const nextRoom =
       target?.kind === 'room'
@@ -649,22 +749,26 @@ export class DormScene3DEngine {
           : null;
     if (
       nextDevice === this.hoveredDeviceId &&
+      nextHuman === this.hoveredHuman &&
       nextVehicle === this.hoveredVehicle &&
       nextRoom === this.hoveredRoomId
     ) {
       return;
     }
     this.hoveredDeviceId = nextDevice;
+    this.hoveredHuman = nextHuman;
     this.hoveredVehicle = nextVehicle;
     this.hoveredRoomId = nextRoom;
     if (this.canvas) {
       this.canvas.dataset.hoveredTarget = nextDevice
         ? `device:${nextDevice}`
-        : nextVehicle
-          ? 'vehicle:garage'
-          : nextRoom
-            ? `room:${nextRoom}`
-            : 'none';
+        : nextHuman
+          ? 'human:resident'
+          : nextVehicle
+            ? 'vehicle:garage'
+            : nextRoom
+              ? `room:${nextRoom}`
+              : 'none';
     }
     // ADV-01 / ADV-02: Hover changes only update room/device/vehicle highlight visuals;
     // NEVER re-invoke entitiesRig.syncEntities() on pointer hover.
@@ -1036,12 +1140,15 @@ export class DormScene3DEngine {
       clampedMicro,
       { allowFullYawOrbit: true },
     );
-    if (cameraState.mode === 'FollowHuman' && this.entitiesRig) {
-      // BUG-07: Track the LIVE 3D human anchor (never pre-snap ahead to future destination room!)
-      const focusAnchor = this.entitiesRig.getHumanFocusAnchor();
-      pose.target.x = focusAnchor.x;
-      pose.target.y = focusAnchor.y;
-      pose.target.z = focusAnchor.z;
+    const liveFocusTarget = resolveEngineFocusTarget(
+      { entitiesRig: this.entitiesRig, devicesRig: this.devicesRig },
+      cameraState,
+    );
+    if (liveFocusTarget) {
+      // BUG-07 & UX-04: Center live 3D human, exact device, or unclamped edge room directly in viewport!
+      pose.target.x = liveFocusTarget.x;
+      pose.target.y = liveFocusTarget.y;
+      pose.target.z = liveFocusTarget.z;
     }
 
     this.lastCameraState = cameraState;
@@ -1109,11 +1216,14 @@ export class DormScene3DEngine {
       maxZoom: this.maxZoom,
       viewportAspect: this.viewportAspect,
     });
-    if (cameraState.mode === 'FollowHuman' && this.entitiesRig) {
-      const focusAnchor = this.entitiesRig.getHumanFocusAnchor();
-      pose.target.x = focusAnchor.x;
-      pose.target.y = focusAnchor.y;
-      pose.target.z = focusAnchor.z;
+    const liveFocusTarget = resolveEngineFocusTarget(
+      { entitiesRig: this.entitiesRig, devicesRig: this.devicesRig },
+      cameraState,
+    );
+    if (liveFocusTarget) {
+      pose.target.x = liveFocusTarget.x;
+      pose.target.y = liveFocusTarget.y;
+      pose.target.z = liveFocusTarget.z;
     }
     this.applyPoseImmediate(pose);
   }
@@ -1146,6 +1256,9 @@ export class DormScene3DEngine {
     );
     this.camera.lookAt(this.currentTarget);
     this.camera.updateMatrixWorld();
+    if (this.canvas?.dataset) {
+      this.canvas.dataset.cameraTarget = `${this.currentTarget.x.toFixed(2)},${this.currentTarget.y.toFixed(2)},${this.currentTarget.z.toFixed(2)}`;
+    }
   }
 
   public resize(): void {
@@ -1217,6 +1330,18 @@ export class DormScene3DEngine {
           y: liveTarget.y,
           z: liveTarget.z,
         };
+      } else {
+        const liveFocusTarget = resolveEngineFocusTarget(
+          { entitiesRig: this.entitiesRig, devicesRig: this.devicesRig },
+          this.lastCameraState,
+        );
+        if (liveFocusTarget) {
+          refitPose.target = {
+            x: liveFocusTarget.x,
+            y: liveFocusTarget.y,
+            z: liveFocusTarget.z,
+          };
+        }
       }
       this.distanceGoal = refitPose.distance;
       this.targetGoal.set(

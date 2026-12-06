@@ -633,6 +633,20 @@ function applyAutonomousSchedule(
     nextState = preparePhysicalDeparture(nextState);
   } else if (nextSlot.activity === 'returning') {
     nextState = preparePhysicalApproach(nextState);
+  } else if (nextSlot.targetLocation === 'garage' && nextSlot.inCar) {
+    const arrivedHome =
+      nextState.car.location !== 'home'
+        ? preparePhysicalArrival(nextState)
+        : nextState;
+    nextState = {
+      ...arrivedHome,
+      car: {
+        ...arrivedHome.car,
+        locked: false,
+        charging: false,
+        tripStatus: 'parked',
+      },
+    };
   } else if (nextState.car.location !== 'home') {
     nextState = preparePhysicalArrival(nextState);
   } else {

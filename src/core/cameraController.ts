@@ -90,6 +90,8 @@ export interface DeviceZoomProfile {
 export interface CameraState {
   mode: CameraMode;
   targetRoomId: RoomId | null;
+  /** Optional focused smart-device or sensor identifier for exact 3D device centering */
+  targetDeviceId?: string | null;
   targetLabel: string;
   zoom: number;
   centerX: number;
@@ -421,14 +423,34 @@ export function buildFocusRoomState(
   roomId: RoomId,
   profile: DeviceZoomProfile,
   transitionId: number,
-  options?: { durationMs?: number; transitionKind?: CameraTransitionKind },
+  options?: {
+    durationMs?: number;
+    transitionKind?: CameraTransitionKind;
+    deviceId?: string | null;
+    deviceLabel?: string | null;
+  },
 ): CameraState {
   const meta = ROOM_CAMERA_META[roomId];
   const [cx, cy] = isoToSvgPoint(meta.iso[0], meta.iso[1], meta.iso[2]);
-  const targetZoom = Math.max(
+  const baseRoomZoom = Math.max(
     1.15,
     Number((profile.focusRoomZoom * meta.zoomBias).toFixed(2)),
   );
+  const targetZoom = options?.deviceId
+    ? Math.min(
+        profile.maxZoom,
+        Math.max(
+          baseRoomZoom,
+          Number(
+            (
+              profile.deviceProfile === 'mobile'
+                ? Math.max(profile.focusRoomZoom * 1.08, 2.2)
+                : Math.max(profile.focusRoomZoom * 1.24, 1.56)
+            ).toFixed(2),
+          ),
+        ),
+      )
+    : baseRoomZoom;
   const framed = clampViewBoxFromCenter(
     cx,
     cy,
@@ -440,11 +462,15 @@ export function buildFocusRoomState(
     options?.durationMs ?? Math.round(profile.transitionDurationMs * 0.9);
   const transitionKind: CameraTransitionKind =
     options?.transitionKind ?? 'focus_room';
+  const focusLabel = options?.deviceId
+    ? `聚焦 · ${options.deviceLabel ?? meta.label}`
+    : `聚焦 · ${meta.label}`;
 
   return {
     mode: 'FocusRoom',
     targetRoomId: roomId,
-    targetLabel: `聚焦 · ${meta.label}`,
+    ...(options?.deviceId ? { targetDeviceId: options.deviceId } : { targetDeviceId: null }),
+    targetLabel: focusLabel,
     zoom: framed.zoom,
     centerX: framed.centerX,
     centerY: framed.centerY,
@@ -608,11 +634,26 @@ export function applyProfileChangeToSession(
     prev.targetRoomId !== null &&
     prev.userZoomOverride === null
   ) {
-    const expectedZoom = Number(
-      (
-        profile.focusRoomZoom * ROOM_CAMERA_META[prev.targetRoomId].zoomBias
-      ).toFixed(2),
-    );
+    const activeDevId = prev.targetDeviceId ?? null;
+    const expectedZoom = activeDevId
+      ? Math.min(
+          profile.maxZoom,
+          Math.max(
+            Number((profile.focusRoomZoom * ROOM_CAMERA_META[prev.targetRoomId].zoomBias).toFixed(2)),
+            Number(
+              (
+                profile.deviceProfile === 'mobile'
+                  ? Math.max(profile.focusRoomZoom * 1.08, 2.2)
+                  : Math.max(profile.focusRoomZoom * 1.24, 1.56)
+              ).toFixed(2),
+            ),
+          ),
+        )
+      : Number(
+          (
+            profile.focusRoomZoom * ROOM_CAMERA_META[prev.targetRoomId].zoomBias
+          ).toFixed(2),
+        );
     if (
       prev.deviceProfile === profile.deviceProfile &&
       prev.interactionMode === profile.interactionMode &&
@@ -623,6 +664,9 @@ export function applyProfileChangeToSession(
         : session;
     }
     const nextSeq = session.transitionSeq + 1;
+    const devName = activeDevId
+      ? prev.targetLabel.replace(/^聚焦\s*·\s*/, '')
+      : null;
     return {
       ...session,
       pendingReturnFocus: clampedPending,
@@ -632,6 +676,8 @@ export function applyProfileChangeToSession(
           ? Math.round(profile.transitionDurationMs * 0.9)
           : 0,
         transitionKind: 'profile_clamp',
+        deviceId: activeDevId,
+        deviceLabel: devName,
       }),
     };
   }
@@ -873,6 +919,30 @@ export function applyFocusRoomToSession(
   };
 }
 
+export function applyFocusDeviceToSession(
+  session: CameraSessionState,
+  deviceId: string,
+  roomId: RoomId,
+  deviceLabel: string | undefined,
+  human: DormOSState['human'],
+  car: DormOSState['car'],
+  profile: DeviceZoomProfile,
+): CameraSessionState {
+  if (evaluateForcedOverview(human, car).force) {
+    return session;
+  }
+  const nextSeq = session.transitionSeq + 1;
+  return {
+    ...session,
+    transitionSeq: nextSeq,
+    pendingReturnFocus: null,
+    cameraState: buildFocusRoomState(roomId, profile, nextSeq, {
+      deviceId,
+      deviceLabel: deviceLabel ?? null,
+    }),
+  };
+}
+
 export function applyFollowHumanNowToSession(
   session: CameraSessionState,
   human: DormOSState['human'],
@@ -1012,9 +1082,12 @@ export function applyLinearZoomToSession(
     cameraState: {
       ...prev,
       mode: prev.mode === 'FocusRoom' ? 'FocusRoom' : 'Manual',
+      targetDeviceId: prev.mode === 'FocusRoom' ? (prev.targetDeviceId ?? null) : null,
       targetLabel:
         prev.mode === 'FocusRoom' && prev.targetRoomId
-          ? `聚焦 · ${ROOM_CAMERA_META[prev.targetRoomId].label}`
+          ? prev.targetDeviceId
+            ? prev.targetLabel
+            : `聚焦 · ${ROOM_CAMERA_META[prev.targetRoomId].label}`
           : `自由视角 · ${framed.zoom.toFixed(2)}×`,
       zoom: framed.zoom,
       centerX: framed.centerX,
@@ -1066,6 +1139,7 @@ export function applyManualPanToSession(
       ...prev,
       mode: 'Manual',
       targetRoomId: null,
+      targetDeviceId: null,
       targetLabel: '手动观察',
       zoom: clamped.zoom,
       centerX: clamped.centerX,
@@ -1124,6 +1198,7 @@ export interface SmartCameraController {
   profile: DeviceZoomProfile;
   forcedOverview: { force: boolean; reason: ForcedOverviewReason };
   focusRoom: (roomId: RoomId) => void;
+  focusDevice: (deviceId: string, roomId: RoomId, deviceLabel?: string) => void;
   followHumanNow: () => void;
   resetOverview: () => void;
   /** Continuous linear zoom (slider / wheel / pinch): preserves FollowHuman without resetting zoom on move */
@@ -1333,7 +1408,7 @@ export function useSmartCamera(
     };
   }, [isHomeActive, pendingReturnId]);
 
-  // A2: Clicking a device card focuses the room containing that device (blocked during forced Overview)
+  // A2: Clicking a device card focuses that exact device (blocked during forced Overview)
   const focusRoom = useCallback((roomId: RoomId) => {
     setSession((prev) =>
       applyFocusRoomToSession(
@@ -1345,6 +1420,23 @@ export function useSmartCamera(
       ),
     );
   }, []);
+
+  const focusDevice = useCallback(
+    (deviceId: string, roomId: RoomId, deviceLabel?: string) => {
+      setSession((prev) =>
+        applyFocusDeviceToSession(
+          prev,
+          deviceId,
+          roomId,
+          deviceLabel,
+          humanRef.current,
+          carRef.current,
+          profileRef.current,
+        ),
+      );
+    },
+    [],
+  );
 
   const followHumanNow = useCallback(() => {
     setSession((prev) =>
@@ -1417,6 +1509,7 @@ export function useSmartCamera(
       profile,
       forcedOverview,
       focusRoom,
+      focusDevice,
       followHumanNow,
       resetOverview,
       applyLinearZoom,
@@ -1429,6 +1522,7 @@ export function useSmartCamera(
       profile,
       forcedOverview,
       focusRoom,
+      focusDevice,
       followHumanNow,
       resetOverview,
       applyLinearZoom,

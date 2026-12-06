@@ -301,6 +301,7 @@ export interface ProceduralDevicesRig {
   root: Group;
   devicePickMeshes: Object3D[];
   deviceMetas: Record<string, DevicePickMeta>;
+  presenceSensorWorldCenter: Vector3;
   syncDevices: (
     devices: Record<string, SmartDevice>,
     presence: boolean,
@@ -1927,10 +1928,13 @@ export function buildProceduralDevices(
 
   options?.onBeforeFinalize?.(root);
 
+  const presenceSensorWorldCenter = new Vector3(3.1, 0.2, 8.8);
+
   return {
     root,
     devicePickMeshes,
     deviceMetas,
+    presenceSensorWorldCenter,
     syncDevices,
     updateFrame,
     getVisualTelemetry,

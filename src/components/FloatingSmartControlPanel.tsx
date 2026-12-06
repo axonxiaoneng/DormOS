@@ -368,6 +368,7 @@ interface FloatingSmartControlPanelProps {
   onDragChange: (metrics: SheetDragMetrics | null) => void;
   onDragCommit: (nextExpanded: boolean, durationMs: number) => void;
   onFocusRoom?: (roomId: RoomId) => void;
+  onFocusDevice?: (deviceId: string, roomId: RoomId, deviceName?: string) => void;
 }
 
 export function FloatingSmartControlPanel({
@@ -380,6 +381,7 @@ export function FloatingSmartControlPanel({
   onDragChange,
   onDragCommit,
   onFocusRoom,
+  onFocusDevice,
 }: FloatingSmartControlPanelProps) {
   const {
     state,
@@ -786,10 +788,14 @@ export function FloatingSmartControlPanel({
             {selectedRoomId === 'garage' ? (
               <div
                 className={`device-card device-card--compact${
-                  onFocusRoom ? ' device-card--focusable' : ''
+                  onFocusDevice || onFocusRoom ? ' device-card--focusable' : ''
                 }`}
                 data-device-id="garage_ev"
-                onClick={() => onFocusRoom?.('garage')}
+                onClick={() =>
+                  onFocusDevice
+                    ? onFocusDevice('garage_ev', 'garage', state.car.modelName)
+                    : onFocusRoom?.('garage')
+                }
               >
                 <div className="device-card-head">
                   <div className="device-title-wrap">
@@ -905,6 +911,7 @@ export function FloatingSmartControlPanel({
                   }
                   compact
                   onCardFocusRoom={onFocusRoom}
+                  onCardFocusDevice={onFocusDevice}
                 />
               ))
             )}
@@ -912,9 +919,13 @@ export function FloatingSmartControlPanel({
             {selectedRoomId === 'entryway' && (
               <div
                 className={`device-card device-card--compact${
-                  onFocusRoom ? ' device-card--focusable' : ''
+                  onFocusDevice || onFocusRoom ? ' device-card--focusable' : ''
                 }`}
-                onClick={() => onFocusRoom?.('entryway')}
+                onClick={() =>
+                  onFocusDevice
+                    ? onFocusDevice('sensor_presence', 'entryway', '玄关人体存在传感器')
+                    : onFocusRoom?.('entryway')
+                }
               >
                 <div className="device-card-head">
                   <div className="device-title-wrap">

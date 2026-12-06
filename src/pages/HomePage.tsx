@@ -424,6 +424,8 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
                 onManualInteractingChange={camera.setManualInteracting}
                 onAnimatingChange={camera.setAnimating}
                 onFocusDeviceRoom={camera.focusRoom}
+                onFocusDevice={camera.focusDevice}
+                onSelectHuman={camera.followHumanNow}
               />
             </Suspense>
           )}
@@ -592,6 +594,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
           onDragChange={handleDragChange}
           onDragCommit={handleDragCommit}
           onFocusRoom={camera.focusRoom}
+          onFocusDevice={camera.focusDevice}
         />
       </div>
     </div>

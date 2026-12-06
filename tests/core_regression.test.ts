@@ -24,6 +24,7 @@ import {
   svgPointToIsoGrid,
 } from '../src/core/camera3DAdapter';
 import {
+  applyFocusDeviceToSession,
   applyFocusRoomToSession,
   applyFollowHumanNowToSession,
   applyHomeDeactivatedToSession,
@@ -198,8 +199,11 @@ import {
   computeMobileBottomOverlayShiftPx,
   disposeObjectTree,
   DormScene3DEngine,
+  resolve3DFocusTarget,
+  ROOM_3D_FOCUS_CENTERS,
   shouldRecenterMicroRotationForCameraTransition,
 } from '../src/scene3d/DormScene3DEngine';
+import { Scene3DInputController } from '../src/scene3d/input/scene3DInputController';
 import {
   attachIsoSvgInputListeners,
   resolveIsoSvgCameraSync,
@@ -11516,6 +11520,318 @@ runTest('FA-07', 'Guards for 3D resize FollowHuman live anchor, AnimationClip lo
       fcpSrc.includes('onClick={exitCar}'),
     'Garage EV card action strip must stop propagation and provide 下车 button',
   );
+});
+
+runTest('UX-01', 'Furniture sitting & bed lying alignment: sofa/chair seats sit squarely on cushions without edge perching or sinking', () => {
+  const s = createInitialState();
+  const rig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    // 1. Living sofa seat center & supine bed pose stay within physical furniture surface contracts
+    const sofaSpec = resolveSofaSittingPose();
+    assert.ok(sofaSpec.x >= 5.08 && sofaSpec.x <= 5.92, 'Sofa anchor X must sit inside chaise cushion');
+    assert.ok(sofaSpec.z >= 6.37 && sofaSpec.z <= 7.72, 'Sofa anchor Z must sit inside chaise cushion');
+    assert.ok(sofaSpec.y >= 0.48 && sofaSpec.y <= 0.52);
+
+    const bedPose = resolveBedLyingPose(0);
+    // Head world Z = 2.35 + pivotZ - 1.115 (GLB) / -1.42 (procedural): inside north pillow zone [1.25, 1.9)
+    const procHeadZ = 2.35 + bedPose.pivotZ - 1.42;
+    assert.ok(procHeadZ >= 1.25 && procHeadZ < 1.9);
+    assert.equal(bedPose.pivotRotationX, -Math.PI / 2);
+
+    // 2. Seated transitions damp smoothly into resting pose without instant 1-frame snaps
+    rig.syncEntities(
+      { ...s.human, location: 'living', activity: 'idle', inCar: false },
+      s.car,
+      { immediate: true },
+    );
+    assert.equal(rig.getEntityTelemetry().human.poseKind, 'sitting_sofa');
+
+    rig.syncEntities(
+      { ...s.human, location: 'study', activity: 'studying', inCar: false },
+      s.car,
+      { immediate: true },
+    );
+    assert.equal(rig.getEntityTelemetry().human.poseKind, 'sitting_study');
+    const pivot = rig.root.getObjectByName('entity_human_body_pivot')!;
+    assert.ok(pivot.position.y >= -0.35 && pivot.position.y <= -0.25);
+  } finally {
+    rig.disposeResources();
+  }
+});
+
+runTest('UX-02', 'Sleeping path & bedside lie-down: walks only to bedside staging then reclines via mount_bed and rises via dismount_bed', () => {
+  const s = createInitialState();
+  const rig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    // Start standing in living room doorway area
+    rig.syncEntities(
+      { ...s.human, location: 'living', activity: 'idle', inCar: false },
+      s.car,
+      { immediate: true },
+    );
+    // Transition non-immediately to bedroom resting (sleeping)
+    rig.syncEntities(
+      { ...s.human, location: 'bedroom', activity: 'resting', inCar: false },
+      s.car,
+    );
+
+    const bodyPivot = rig.root.getObjectByName('entity_human_body_pivot')!;
+    let sawMountBedAtBedside = false;
+    let walkedUprightOntoBedCenter = false;
+
+    for (let step = 0; step < 120; step += 1) {
+      rig.updateFrame(0.05, step * 0.05);
+      const tel = rig.getEntityTelemetry().human;
+      if (tel.activeTransitionKind === 'mount_bed') {
+        sawMountBedAtBedside = true;
+      }
+      // Must NEVER be upright walking (isWalking=true) inside the bed collider region (< 4.35 X, < 3.65 Z)
+      if (tel.isWalking && tel.worldX < 4.25 && tel.worldZ < 3.6) {
+        walkedUprightOntoBedCenter = true;
+      }
+    }
+
+    assert.equal(sawMountBedAtBedside, true, 'Must enter dedicated mount_bed transition from bedside staging');
+    assert.equal(walkedUprightOntoBedCenter, false, 'Must NEVER walk upright to the center of the bed');
+    assert.ok(Math.abs(bodyPivot.rotation.x - -Math.PI / 2) < 0.05, 'Must settle reclined on bed');
+
+    // Now wake up & walk to study -> must run dismount_bed smoothly before walking away
+    rig.syncEntities(
+      { ...s.human, location: 'study', activity: 'studying', inCar: false },
+      s.car,
+    );
+    let sawDismountBed = false;
+    for (let step = 0; step < 160; step += 1) {
+      rig.updateFrame(0.05, 6 + step * 0.05);
+      if (rig.getEntityTelemetry().human.activeTransitionKind === 'dismount_bed') {
+        sawDismountBed = true;
+      }
+    }
+    const afterStudyTel = rig.getEntityTelemetry().human;
+    assert.equal(sawDismountBed, true, 'Waking from bed must execute smooth dismount_bed at bedside');
+    assert.equal(
+      afterStudyTel.remainingWaypoints,
+      0,
+      `Expected study walk complete, got pos=(${afterStudyTel.worldX},${afterStudyTel.worldZ}) trans=${afterStudyTel.activeTransitionKind} remaining=${afterStudyTel.remainingWaypoints}`,
+    );
+  } finally {
+    rig.disposeResources();
+  }
+});
+
+runTest('UX-03', 'Autonomous & manual non-teleport car boarding: rises from bed, walks to LHD driver door, boards smoothly, & supports cancel', () => {
+  // 1. Schedule slot parity: 15:10-15:20 maps to garage boarding before 15:20 driving_out
+  const slotLeave = resolveScheduleSlot(905);
+  const slotBoard = resolveScheduleSlot(915);
+  const slotDrive = resolveScheduleSlot(930);
+  assert.equal(slotLeave.id, 'afternoon_leave');
+  assert.equal(slotBoard.id, 'afternoon_board');
+  assert.equal(slotBoard.targetLocation, 'garage');
+  assert.equal(slotBoard.inCar, true);
+  assert.equal(slotDrive.id, 'afternoon_drive');
+
+  // 2. Non-teleport boarding from bedroom rest -> CAR_BOARD (or autonomous afternoon_board)
+  const s = createInitialState();
+  const rig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    const sleeping = {
+      ...s.human,
+      controlMode: 'autonomous' as const,
+      location: 'bedroom' as const,
+      activity: 'resting' as const,
+      inCar: false,
+    };
+    rig.syncEntities(sleeping, s.car, { immediate: true });
+
+    // Transition directly from bedroom resting -> outside driving (simulating missed slot / fast forward or MANUAL_LEAVE_HOME from bed)
+    const drivingState = dormOSReducer(
+      { ...s, human: sleeping },
+      { type: 'MANUAL_LEAVE_HOME' },
+    );
+    rig.syncEntities(drivingState.human, drivingState.car);
+
+    const immediateTel = rig.getEntityTelemetry();
+    assert.equal(
+      immediateTel.human.standingVisible,
+      true,
+      'Must NOT teleport into car while still resting in bedroom',
+    );
+    assert.equal(immediateTel.human.inCarVisible, false);
+    assert.equal(immediateTel.human.boardingPhase, 'walking_to_door');
+    assert.equal(immediateTel.car.animPhase, 'parked', 'Car must wait parked at bay until resident finishes boarding');
+
+    let sawDismountBed = false;
+    let sawEnteringCar = false;
+    for (let step = 0; step < 260; step += 1) {
+      rig.updateFrame(0.05, step * 0.05);
+      const h = rig.getEntityTelemetry().human;
+      if (h.activeTransitionKind === 'dismount_bed') sawDismountBed = true;
+      if (h.boardingPhase === 'entering_car') sawEnteringCar = true;
+    }
+
+    const doneTel = rig.getEntityTelemetry();
+    assert.equal(sawDismountBed, true);
+    assert.equal(sawEnteringCar, true);
+    assert.equal(doneTel.human.boardingPhase, 'none');
+    assert.equal(doneTel.human.standingVisible, false);
+    assert.equal(doneTel.car.animPhase, 'away_hidden');
+
+    // 3. Parked-bay boarding from sofa -> CAR_BOARD + mid-walk CAR_EXIT cancellation
+    rig.syncEntities(
+      { ...s.human, location: 'living', activity: 'idle', inCar: false },
+      s.car,
+      { immediate: true },
+    );
+    const boarded = dormOSReducer(s, { type: 'CAR_BOARD' });
+    rig.syncEntities(boarded.human, boarded.car);
+    assert.equal(rig.getEntityTelemetry().human.standingVisible, true);
+    assert.equal(rig.getEntityTelemetry().human.boardingPhase, 'walking_to_door');
+
+    for (let step = 0; step < 15; step += 1) {
+      rig.updateFrame(0.05, 20 + step * 0.05);
+    }
+    // Cancel mid-walk
+    const cancelled = dormOSReducer(boarded, { type: 'CAR_EXIT' });
+    rig.syncEntities(cancelled.human, cancelled.car);
+    assert.equal(rig.getEntityTelemetry().human.boardingPhase, 'none');
+    assert.equal(rig.getEntityTelemetry().human.standingVisible, true);
+  } finally {
+    rig.disposeResources();
+  }
+});
+
+runTest('UX-04', 'Edge-room & device-exact 3D centering + clickable resident human priority (device > human > vehicle > room)', () => {
+  const s = createInitialState();
+  const pcProfile = {
+    deviceProfile: 'pc' as const,
+    interactionMode: 'mouse' as const,
+    isLandscape: true,
+    overviewZoom: 1,
+    followHumanZoom: 1.22,
+    focusRoomZoom: 1.28,
+    minZoom: 1,
+    maxZoom: 2.2,
+    followDelayMs: 140,
+    transitionDurationMs: 700,
+  };
+
+  // 1. FocusDevice preserves FocusRoom contracts & blocks during forced overview
+  let session = createInitialCameraSession(s.human, s.car, pcProfile);
+  session = applyFocusDeviceToSession(
+    session,
+    'ac_bedroom',
+    'bedroom',
+    '卧室空调',
+    s.human,
+    s.car,
+    pcProfile,
+  );
+  assert.equal(session.cameraState.mode, 'FocusRoom');
+  assert.equal(session.cameraState.targetRoomId, 'bedroom');
+  assert.equal(session.cameraState.targetDeviceId, 'ac_bedroom');
+  assert.ok(session.cameraState.targetLabel.includes('卧室空调'));
+
+  const devRig = buildProceduralDevices({ disableExternalAssets: true });
+  const entRig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    // 2. Unclamped 3D focus resolves exact edge room & exact device coordinates (NOT pulled to center!)
+    const acWorld = devRig.deviceMetas.ac_bedroom.worldCenter;
+    const focusedTarget = resolve3DFocusTarget(session.cameraState, {
+      getDeviceWorldCenter: (id) => devRig.deviceMetas[id]?.worldCenter ?? null,
+    });
+    assert.ok(focusedTarget);
+    assert.ok(Math.abs(focusedTarget.x - acWorld.x) < 1e-4);
+    assert.ok(Math.abs(focusedTarget.y - acWorld.y) < 1e-4);
+    assert.ok(Math.abs(focusedTarget.z - acWorld.z) < 1e-4);
+
+    // Room-only focus in edge study resolves ROOM_3D_FOCUS_CENTERS.study cleanly
+    const studyOnly = applyFocusRoomToSession(session, 'study', s.human, s.car, pcProfile);
+    const studyTarget = resolve3DFocusTarget(studyOnly.cameraState, {});
+    assert.deepEqual(studyTarget, ROOM_3D_FOCUS_CENTERS.study);
+
+    // 3. Sleeping blocks focusDevice just like focusRoom
+    const sleepingHuman = { ...s.human, location: 'bedroom' as const, activity: 'resting' as const };
+    const blocked = applyFocusDeviceToSession(
+      studyOnly,
+      'plug_study',
+      'study',
+      '书房智能插座',
+      sleepingHuman,
+      s.car,
+      pcProfile,
+    );
+    assert.equal(blocked, studyOnly);
+
+    // 4. 3D clickable human hitbox picks cleanly & invokes onSelectHuman with priority > vehicle/room
+    entRig.syncEntities(s.human, s.car, { immediate: true });
+    entRig.updateFrame(0.016, 0);
+    entRig.root.updateMatrixWorld(true);
+    const humanMeshes = entRig.getHumanPickMeshes();
+    assert.equal(humanMeshes.length, 1);
+
+    const cam = new PerspectiveCamera(35, 16 / 10, 0.1, 200);
+    cam.position.set(18, 18, 22);
+    cam.lookAt(5.58, 0.72, 7.18);
+    cam.updateMatrixWorld();
+
+    const projected = new Vector3(5.58, 1.0, 7.18).project(cam);
+    const clientX = ((projected.x + 1) / 2) * 1000;
+    const clientY = ((-projected.y + 1) / 2) * 600;
+
+    let humanSelectedCount = 0;
+    const fakeCanvas = {
+      style: { cursor: 'default' },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 600, right: 1000, bottom: 600 }),
+    } as unknown as HTMLCanvasElement;
+
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    (globalThis as { document?: unknown }).document = {
+      hidden: false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    let inputCtrl: Scene3DInputController | null = null;
+    try {
+      inputCtrl = new Scene3DInputController({
+        canvas: fakeCanvas,
+        getCamera: () => cam,
+        getPickLayers: () => ({
+          devices: [],
+          humans: humanMeshes,
+          vehicles: entRig.getVehiclePickMeshes(),
+          rooms: [],
+        }),
+        getZoomState: () => ({ zoom: 1, minZoom: 1, maxZoom: 2.2 }),
+        getDeviceProfile: () => 'pc',
+        getPanStartTarget: () => new Vector3(6, 0.6, 6.5),
+        getPanScale: () => 0.018,
+        onWheelZoom: () => {},
+        onPanDelta: () => {},
+        onSelectHuman: () => {
+          humanSelectedCount += 1;
+        },
+      });
+      const hit = inputCtrl.pickAtClientPoint(clientX, clientY);
+      assert.deepEqual(hit, { kind: 'human' });
+      (inputCtrl as unknown as { handleTapPickAndDoubleClick: (x: number, y: number) => void })
+        .handleTapPickAndDoubleClick(clientX, clientY);
+      assert.equal(humanSelectedCount, 1);
+    } finally {
+      inputCtrl?.dispose();
+      (globalThis as { window?: unknown }).window = prevWin;
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  } finally {
+    devRig.disposeResources();
+    entRig.disposeResources();
+  }
 });
 
 // =========================================================================

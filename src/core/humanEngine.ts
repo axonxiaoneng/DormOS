@@ -94,12 +94,22 @@ export const DAILY_SCHEDULE: readonly ScheduleSlot[] = [
   {
     id: 'afternoon_leave',
     startMinute: 900, // 15:00
-    endMinute: 920, // 15:20
+    endMinute: 910, // 15:10
     label: '15:00 经玄关准备出门',
     targetLocation: 'entryway',
     activity: 'leaving',
     inCar: false,
     entryEvent: 'Human.LeftHome',
+  },
+  {
+    id: 'afternoon_board',
+    startMinute: 910, // 15:10
+    endMinute: 920, // 15:20
+    label: '15:10 前往车位上车就绪',
+    targetLocation: 'garage',
+    activity: 'leaving',
+    inCar: true,
+    entryEvent: 'Human.EnteredCar',
   },
   {
     id: 'afternoon_drive',
@@ -376,8 +386,18 @@ export function planAutonomousTransition(
     pushUnique('Human.WokeUp');
   }
 
-  // AUD-002: Jumping directly from inside home to outside/driving must still emit Human.LeftHome first
-  if (targetIsOutside && shouldEmitLeftHome(prevHuman)) {
+  const boardScheduleLabel = '15:10 前往车位上车就绪';
+  const prevBoardedFromSchedule =
+    prevHuman.location === 'garage' &&
+    prevHuman.inCar &&
+    prevHuman.scheduleLabel === boardScheduleLabel;
+
+  // AUD-002: Jumping directly from inside home to outside/driving (or skipping afternoon_leave straight into afternoon_board) must still emit Human.LeftHome first
+  if (
+    ((targetIsOutside && !prevBoardedFromSchedule) ||
+      targetSlot.id === 'afternoon_board') &&
+    shouldEmitLeftHome(prevHuman)
+  ) {
     pushUnique('Human.LeftHome');
   }
 
