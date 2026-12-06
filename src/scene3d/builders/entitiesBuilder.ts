@@ -1827,10 +1827,11 @@ export function buildProceduralEntities(
       wallboxLedMat.color.setHex(0x94a3b8);
     }
 
-    // Headlight DRL: bright warm-yellow when unlocked, occupied, approaching, or departing
+    // Headlight DRL: bright warm-yellow when unlocked, occupied, approaching, departing, or active boarding
     const brightLights =
       !lastCarLocked ||
       lastHumanInCar ||
+      boardingPhase !== 'none' ||
       carAnimPhase === 'approaching' ||
       carAnimPhase === 'departing';
     headlightMat.color.setHex(brightLights ? 0xfef08a : 0x94a3b8);
@@ -1852,9 +1853,13 @@ export function buildProceduralEntities(
       externalEvCanopyMat.emissiveIntensity = lastCarCabinAcOn ? 0.42 : 0.1;
     }
 
-    // Seated occupant visible ONLY when contract says showHumanInCar and NOT mid-boarding
+    // Seated occupant visible ONLY when contract says showHumanInCar, or once stepped inside car before/during departure
     seatedOccupantGroup.visible =
-      isCarActiveVisible && lastVisibility.showHumanInCar && boardingPhase === 'none';
+      isCarActiveVisible &&
+      ((boardingPhase === 'none' &&
+        (lastVisibility.showHumanInCar ||
+          (carAnimPhase === 'departing' && lastHumanInCar))) ||
+        (boardingPhase === 'entering_car' && boardingEnterElapsed >= 0.65));
 
     // Cabin AC airflow visible when car visible & cabinAcOn
     cabinAirflowMesh.visible = isCarActiveVisible && lastCarCabinAcOn;
@@ -1878,7 +1883,10 @@ export function buildProceduralEntities(
     const prevHumanLoc = lastHumanLocation;
     const prevHumanActivity = lastHumanActivity;
     const prevHumanInCar = lastHumanInCar;
-    const prevStandingVisible = lastVisibility.scene3DStandingHumanVisible;
+    // Use actual visual visibility (`humanRoot.visible`), NOT logical `lastVisibility`,
+    // so subsequent 1Hz ticks/updates during boarding NEVER break `continuingBoarding`!
+    const prevVisualStandingVisible = humanRoot.visible;
+    const prevLogicalStandingVisible = lastVisibility.scene3DStandingHumanVisible;
     const prevSettledPoseKind = settledPoseKind;
 
     lastHumanLocation = human.location;
@@ -1896,24 +1904,103 @@ export function buildProceduralEntities(
 
     humanRingMat.color.setHex(lastHumanAutonomous ? 0x22c55e : 0x38bdf8);
 
-    // 1. Sync Human visibility, non-teleport boarding, & collision-validated doorway path (ADV-01)
+    const planTransitionAwareWaypoints = (
+      goalPose: Pick<HumanPoseTarget, 'x' | 'z' | 'poseKind'>,
+      carAtHomeFlag: boolean,
+    ) => {
+      runtimeCollisionWorld = createSceneCollisionWorld({
+        walls: APARTMENT_WALL_OBSTACLES,
+        furniture: APARTMENT_FURNITURE_OBSTACLES,
+        parkedCar: carAtHomeFlag ? PARKED_CAR_OBSTACLE_2D : null,
+        collisionRadius: HUMAN_COLLISION_RADIUS,
+      });
+
+      let planStartX = humanPos.x;
+      let planStartZ = humanPos.z;
+      if (activeFurnitureAnim) {
+        if (
+          activeFurnitureAnim.kind === 'dismount_bed' ||
+          activeFurnitureAnim.kind === 'dismount_seat'
+        ) {
+          // Preserve ongoing dismount and route subsequent walk cleanly from its staging end point
+          planStartX = activeFurnitureAnim.endX;
+          planStartZ = activeFurnitureAnim.endZ;
+        } else {
+          // Reverse an interrupted mount smoothly back to staging instead of cancelling/snapping
+          const isBed = activeFurnitureAnim.kind === 'mount_bed';
+          const progressDone = Math.max(
+            0.15,
+            Math.min(
+              1,
+              activeFurnitureAnim.elapsed / activeFurnitureAnim.duration,
+            ),
+          );
+          const stagingX = activeFurnitureAnim.startX;
+          const stagingZ = activeFurnitureAnim.startZ;
+          activeFurnitureAnim = {
+            kind: isBed ? 'dismount_bed' : 'dismount_seat',
+            poseKind: activeFurnitureAnim.poseKind,
+            startX: humanPos.x,
+            startY: humanPos.y,
+            startZ: humanPos.z,
+            startYaw: humanYaw,
+            endX: stagingX,
+            endY: 0.05,
+            endZ: stagingZ,
+            endYaw: Math.atan2(stagingX - humanPos.x, stagingZ - humanPos.z),
+            elapsed: 0,
+            duration: (isBed ? 0.85 : 0.45) * progressDone,
+          };
+          settledPoseKind = 'standing';
+          planStartX = stagingX;
+          planStartZ = stagingZ;
+        }
+      }
+
+      const validated = planValidatedWaypointsFromPosition(
+        { x: planStartX, z: planStartZ },
+        goalPose,
+        { carAtHome: carAtHomeFlag },
+      );
+      if (validated.blocked) {
+        waypointQueue = [];
+        pathBlocked = true;
+      } else {
+        waypointQueue = validated.waypoints;
+        pathBlocked = false;
+      }
+    };
+
+    // 1. Sync Human visibility, unified non-teleport boarding, & collision-validated doorway path
     const logicalTargetPose = resolveHumanPoseTarget(human, visibility);
     const distToDriverDoor = Math.hypot(
       humanPos.x - ROOM_STAND_ANCHORS.garage.x,
       humanPos.z - ROOM_STAND_ANCHORS.garage.z,
     );
 
-    const shouldStartOrContinueBoarding =
+    const continuingBoarding =
       !immediate &&
       human.inCar &&
-      prevStandingVisible &&
-      (boardingPhase !== 'none' ||
-        (!prevHumanInCar &&
-          ((car.location === 'home' && distToDriverDoor > 0.35) ||
-            (car.location === 'away' &&
-              (prevSettledPoseKind === 'lying_bed' ||
-                prevHumanActivity === 'resting' ||
-                settledPoseKind === 'lying_bed')))));
+      boardingPhase !== 'none' &&
+      (prevVisualStandingVisible || boardingPhase === 'entering_car');
+
+    const startingBoarding =
+      !immediate &&
+      human.inCar &&
+      !prevHumanInCar &&
+      prevVisualStandingVisible &&
+      distToDriverDoor > 0.35 &&
+      (car.location === 'home' ||
+        human.controlMode === 'autonomous' ||
+        prevHumanActivity === 'resting' ||
+        prevSettledPoseKind === 'lying_bed' ||
+        prevHumanLoc === 'bedroom' ||
+        prevHumanLoc === 'entryway' ||
+        waypointQueue.length > 0 ||
+        activeFurnitureAnim !== null);
+
+    const shouldStartOrContinueBoarding =
+      continuingBoarding || startingBoarding;
 
     if (shouldStartOrContinueBoarding) {
       if (boardingPhase === 'none') {
@@ -1931,31 +2018,16 @@ export function buildProceduralEntities(
         facingYaw: Math.PI,
         poseKind: 'standing',
       };
-      humanRoot.visible = true;
       if (boardingPhase === 'walking_to_door') {
-        const boardingPlanKey = `boarding|${human.inCar}|${car.location === 'away' ? 'away' : 'home'}`;
-        runtimeCollisionWorld = createSceneCollisionWorld({
-          walls: APARTMENT_WALL_OBSTACLES,
-          furniture: APARTMENT_FURNITURE_OBSTACLES,
-          parkedCar: PARKED_CAR_OBSTACLE_2D,
-          collisionRadius: HUMAN_COLLISION_RADIUS,
-        });
+        humanRoot.visible = true;
+        // Stable plan key independent of car.location so 15:10 -> 15:20 or 1Hz ticks never interrupt dismount/walk
+        const boardingPlanKey = 'boarding_to_driver_door';
         if (boardingPlanKey !== activePlannedTargetKey) {
           activePlannedTargetKey = boardingPlanKey;
-          activeFurnitureAnim = null;
-          const validated = planValidatedWaypointsFromPosition(
-            { x: humanPos.x, z: humanPos.z },
-            targetPose,
-            { carAtHome: true },
-          );
-          if (validated.blocked) {
-            waypointQueue = [];
-            pathBlocked = true;
-          } else {
-            waypointQueue = validated.waypoints;
-            pathBlocked = false;
-          }
+          planTransitionAwareWaypoints(targetPose, true);
         }
+      } else {
+        humanRoot.visible = boardingEnterElapsed < 0.65;
       }
     } else {
       boardingPhase = 'none';
@@ -1984,13 +2056,14 @@ export function buildProceduralEntities(
         settledPoseKind = targetPose.poseKind;
         applyHumanStaticPose(targetPose.poseKind, 0, false, 0, true);
       } else {
+        const wasHiddenInCarOrAway = !prevVisualStandingVisible;
         const justExitedCarOrHidden =
-          prevHumanInCar || prevHumanLoc === 'outside' || !prevStandingVisible;
+          wasHiddenInCarOrAway &&
+          (prevHumanInCar || prevHumanLoc === 'outside' || !prevLogicalStandingVisible);
 
-        // S6-LOG-15: When stepping out of the car (or returning from outside), spawn at
-        // the driver-side bay step-out anchor beside the EV so walking never clips the hood!
+        // S6-LOG-15: Only spawn beside the LHD driver door if character was hidden inside car / outside
         if (justExitedCarOrHidden) {
-          if (!prevStandingVisible && humanMixer) {
+          if (humanMixer) {
             humanMixer.stopAllAction();
             activeHumanClipName = null;
             activeHumanAction = null;
@@ -2007,37 +2080,19 @@ export function buildProceduralEntities(
           humanRoot.position.copy(humanPos);
         }
 
-        // ADV-01 idempotency guard: if target intent hasn't changed and human didn't just appear,
-        // preserve the active doorway waypoint queue without interrupting or collapsing it.
-        runtimeCollisionWorld = createSceneCollisionWorld({
-          walls: APARTMENT_WALL_OBSTACLES,
-          furniture: APARTMENT_FURNITURE_OBSTACLES,
-          parkedCar: car.location !== 'away' ? PARKED_CAR_OBSTACLE_2D : null,
-          collisionRadius: HUMAN_COLLISION_RADIUS,
-        });
         if (justExitedCarOrHidden || nextTargetKey !== activePlannedTargetKey) {
           activePlannedTargetKey = nextTargetKey;
-          activeFurnitureAnim = null;
-          const validated = planValidatedWaypointsFromPosition(
-            { x: humanPos.x, z: humanPos.z },
-            targetPose,
-            { carAtHome: car.location !== 'away' },
-          );
-          if (validated.blocked) {
-            // Explicit no-teleport failure policy: hold safely at currentPos if no collision-free route exists
-            waypointQueue = [];
-            pathBlocked = true;
-          } else {
-            waypointQueue = validated.waypoints;
-            pathBlocked = false;
-          }
+          planTransitionAwareWaypoints(targetPose, car.location !== 'away');
         }
       }
     }
 
     // 2. Sync DormEV visibility & approach/depart animation state machine (ADV-02 + AUD-007)
-    if (pendingCarDepartureAfterBoarding && boardingPhase !== 'none') {
-      // Keep EV parked beside driver door while resident finishes rising & walking out to board
+    if (
+      boardingPhase !== 'none' &&
+      (pendingCarDepartureAfterBoarding || car.location === 'home')
+    ) {
+      // Keep EV parked beside driver door while resident finishes rising, walking out, & boarding
       carAnimPhase = 'parked';
       carX = PARKED_CAR_X;
       carTargetX = PARKED_CAR_X;
@@ -2066,7 +2121,7 @@ export function buildProceduralEntities(
         : 0;
 
     // 1. Update Standing Human Movement, Dedicated Furniture Mount/Dismount, Boarding & Pose Animation
-    if (humanRoot.visible) {
+    if (humanRoot.visible || boardingPhase === 'entering_car') {
       let isWalking = false;
       let walkSpeedRatio = 1;
       const hasGlbCharacter = humanAssetState === 'glb_loaded' && humanMixer !== null;
@@ -2117,41 +2172,66 @@ export function buildProceduralEntities(
       };
 
       if (boardingPhase === 'entering_car') {
-        const enterDuration = 0.45;
+        const doorPauseDuration = 0.22;
+        const stepInDuration = 0.65;
+        const totalEnterDuration = 0.9;
         boardingEnterElapsed += safeDt;
-        const p = smoothstep01(boardingEnterElapsed / enterDuration);
-        humanPos.set(
-          boardingStartPos.x + (PARKED_CAR_X - 0.15 - boardingStartPos.x) * p * 0.35,
-          boardingStartPos.y + (0.38 - boardingStartPos.y) * p,
-          boardingStartPos.z + (PARKED_CAR_Z + 0.65 - boardingStartPos.z) * p,
-        );
-        humanYaw += normalizeAngleDelta(Math.PI - humanYaw) * Math.min(1, safeDt * 12 || 1);
-        if (hasGlbCharacter) {
-          applyPivotTarget(0, -0.24 * p, 0, 0, 0, 0, safeDt, false, 14);
-          syncHumanSkeletalClip('sit', 1.0, false, false, 0.22);
-        }
-        humanRing.visible = false;
-        humanRoot.position.copy(humanPos);
-        humanRoot.rotation.y = humanYaw;
 
-        if (boardingEnterElapsed >= enterDuration) {
-          boardingPhase = 'none';
-          boardingEnterElapsed = 0;
-          activeFurnitureAnim = null;
-          waypointQueue = [];
-          humanRoot.visible = lastVisibility.scene3DStandingHumanVisible;
-          humanBodyPivot.position.set(0, 0, 0);
-          humanBodyPivot.rotation.set(0, 0, 0);
-          settledPoseKind = 'standing';
-          if (pendingCarDepartureAfterBoarding) {
-            pendingCarDepartureAfterBoarding = false;
-            if (lastCarLocation === 'away') {
-              carAnimPhase = 'departing';
-              carTargetX = DEPARTING_CAR_EXIT_X;
-              evRoot.visible = true;
+        if (boardingEnterElapsed < stepInDuration) {
+          humanRoot.visible = true;
+          if (boardingEnterElapsed < doorPauseDuration) {
+            // Brief turn/open-door beat right beside LHD driver door before stepping inside
+            humanPos.copy(boardingStartPos);
+            humanYaw += normalizeAngleDelta(Math.PI - humanYaw) * Math.min(1, safeDt * 14 || 1);
+            if (hasGlbCharacter) {
+              applyPivotTarget(0, 0, 0, 0.05, 0, 0, safeDt, false, 14);
+              syncHumanSkeletalClip('idle', 1.0, false, false, 0.18);
+            }
+          } else {
+            // Smoothly step & lower into LHD driver cabin
+            const p = smoothstep01(
+              (boardingEnterElapsed - doorPauseDuration) /
+                (stepInDuration - doorPauseDuration),
+            );
+            humanPos.set(
+              boardingStartPos.x + (PARKED_CAR_X - 0.18 - boardingStartPos.x) * p * 0.45,
+              boardingStartPos.y + (0.42 - boardingStartPos.y) * p,
+              boardingStartPos.z + (PARKED_CAR_Z + 0.65 - boardingStartPos.z) * p,
+            );
+            humanYaw += normalizeAngleDelta(Math.PI - humanYaw) * Math.min(1, safeDt * 14 || 1);
+            if (hasGlbCharacter) {
+              applyPivotTarget(0, -0.26 * p, 0, 0, 0, 0, safeDt, false, 16);
+              syncHumanSkeletalClip('sit', 1.0, false, false, 0.2);
             }
           }
-          syncCarVisualAttributes();
+          humanRing.visible = false;
+          humanRoot.position.copy(humanPos);
+          humanRoot.rotation.y = humanYaw;
+        } else {
+          // Resident is now seated inside the cabin; show seated occupant cleanly before EV departs
+          if (humanRoot.visible) {
+            humanRoot.visible = false;
+            humanBodyPivot.position.set(0, 0, 0);
+            humanBodyPivot.rotation.set(0, 0, 0);
+            settledPoseKind = 'standing';
+            syncCarVisualAttributes();
+          }
+          if (boardingEnterElapsed >= totalEnterDuration) {
+            boardingPhase = 'none';
+            boardingEnterElapsed = 0;
+            activeFurnitureAnim = null;
+            waypointQueue = [];
+            humanRoot.visible = lastVisibility.scene3DStandingHumanVisible;
+            if (pendingCarDepartureAfterBoarding) {
+              pendingCarDepartureAfterBoarding = false;
+              if (lastCarLocation === 'away') {
+                carAnimPhase = 'departing';
+                carTargetX = DEPARTING_CAR_EXIT_X;
+                evRoot.visible = true;
+              }
+            }
+            syncCarVisualAttributes();
+          }
         }
       } else {
         // Consume mount/dismount transitions from front of queue cleanly instead of walking through furniture

@@ -11834,6 +11834,117 @@ runTest('UX-04', 'Edge-room & device-exact 3D centering + clickable resident hum
   }
 });
 
+runTest('UX-05', 'Autonomous rest->leave->board->drive preserves full walk & repeat syncEntities stability without teleporting or early car departure', () => {
+  const s0 = createInitialState();
+  // 1. Sequential autonomous schedule at 14:58 (bedroom resting) -> 15:00 -> 15:10 -> repeated 1Hz ticks -> 15:20
+  let cur = dormOSReducer(s0, { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+  cur = dormOSReducer(cur, { type: 'SET_SIM_MINUTES', simMinutes: 898 }); // 14:58 afternoon_nap
+  assert.equal(cur.human.location, 'bedroom');
+  assert.equal(cur.human.activity, 'resting');
+
+  const rig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    rig.syncEntities(cur.human, cur.car, { immediate: true });
+    rig.updateFrame(0.016, 0);
+
+    // 15:00 afternoon_leave: rises from bed & walks toward entryway
+    cur = dormOSReducer(cur, { type: 'TICK_SIMULATION', deltaMinutes: 2 });
+    assert.equal(cur.human.location, 'entryway');
+    assert.equal(cur.human.activity, 'leaving');
+    rig.syncEntities(cur.human, cur.car);
+    for (let i = 0; i < 16; i += 1) {
+      rig.updateFrame(0.05, 0.05 + i * 0.05);
+    }
+
+    // 15:10 afternoon_board: transitions to garage/inCar while still walking indoors
+    cur = dormOSReducer(cur, { type: 'TICK_SIMULATION', deltaMinutes: 10 });
+    assert.equal(cur.human.location, 'garage');
+    assert.equal(cur.human.inCar, true);
+    rig.syncEntities(cur.human, cur.car);
+
+    let tel = rig.getEntityTelemetry();
+    assert.equal(tel.human.standingVisible, true, 'Human must remain visibly walking when 15:10 afternoon_board starts');
+    assert.equal(tel.human.boardingPhase, 'walking_to_door');
+    assert.equal(tel.car.animPhase, 'parked');
+
+    // CRITICAL REGRESSION: Simulate repeated 1Hz ticks (`syncEntities`) during the walk!
+    // Before fix, the 2nd syncEntities saw lastVisibility.scene3DStandingHumanVisible=false and teleported!
+    let sawEntrywayDoorExit = false;
+    let sawEnteringCar = false;
+    let sawSeatedWhileStillParked = false;
+    for (let step = 0; step < 220; step += 1) {
+      if (step === 20 || step === 40) {
+        // 15:11, 15:12 repeated ticks mid-walk
+        cur = dormOSReducer(cur, { type: 'TICK_SIMULATION', deltaMinutes: 1 });
+        rig.syncEntities(cur.human, cur.car);
+      }
+      if (step === 65) {
+        // 15:20 afternoon_drive arrives BEFORE human finishes walking to car!
+        cur = dormOSReducer(cur, { type: 'SET_SIM_MINUTES', simMinutes: 920 });
+        assert.equal(cur.human.location, 'outside');
+        assert.equal(cur.car.location, 'away');
+        rig.syncEntities(cur.human, cur.car);
+        const midDriveSync = rig.getEntityTelemetry();
+        assert.equal(midDriveSync.human.standingVisible, true, '15:20 drive sync mid-walk must NOT teleport standing human');
+        assert.equal(midDriveSync.human.boardingPhase, 'walking_to_door');
+        assert.equal(midDriveSync.car.animPhase, 'parked', 'Car must stay parked until boarding completes');
+      }
+
+      rig.updateFrame(0.05, 1 + step * 0.05);
+      tel = rig.getEntityTelemetry();
+      if (tel.human.standingVisible && tel.human.worldX <= 0.15 && tel.human.worldZ >= 6.1 && tel.human.worldZ <= 8.4) {
+        sawEntrywayDoorExit = true;
+      }
+      if (tel.human.boardingPhase === 'entering_car') {
+        sawEnteringCar = true;
+        assert.equal(tel.car.animPhase, 'parked', 'Car must stay parked during entering_car');
+        if (tel.human.inCarVisible && !tel.human.standingVisible) {
+          sawSeatedWhileStillParked = true;
+        }
+      }
+      if (tel.car.animPhase === 'departing') {
+        assert.equal(tel.human.boardingPhase, 'none', 'Car may ONLY start departing after boardingPhase finishes');
+      }
+    }
+
+    assert.equal(sawEntrywayDoorExit, true, 'Must visibly pass through entryway front door');
+    assert.equal(sawEnteringCar, true, 'Must execute entering_car at driver door');
+    assert.equal(sawSeatedWhileStillParked, true, 'Must settle visibly seated inside car before departure');
+    assert.equal(rig.getEntityTelemetry().car.animPhase, 'away_hidden');
+
+    // 2. Direct jump 13:30 afternoon_nap -> 15:20 afternoon_drive (e.g. 15x skipping 15:00/15:10) + repeated syncEntities
+    let curJump = dormOSReducer(s0, { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+    curJump = dormOSReducer(curJump, { type: 'SET_SIM_MINUTES', simMinutes: 870 }); // 14:30 bedroom resting
+    rig.syncEntities(curJump.human, curJump.car, { immediate: true });
+    rig.updateFrame(0.016, 0);
+
+    curJump = dormOSReducer(curJump, { type: 'SET_SIM_MINUTES', simMinutes: 920 }); // jump straight to 15:20 driving
+    rig.syncEntities(curJump.human, curJump.car);
+    assert.equal(rig.getEntityTelemetry().human.standingVisible, true);
+    assert.equal(rig.getEntityTelemetry().human.boardingPhase, 'walking_to_door');
+
+    let sawDismountOnJump = false;
+    for (let step = 0; step < 260; step += 1) {
+      if (step % 20 === 10) {
+        // Repeat syncEntities ticks mid-walk
+        rig.syncEntities(curJump.human, curJump.car);
+      }
+      rig.updateFrame(0.05, 20 + step * 0.05);
+      const t = rig.getEntityTelemetry();
+      if (t.human.activeTransitionKind === 'dismount_bed') {
+        sawDismountOnJump = true;
+      }
+      if (t.human.boardingPhase !== 'none') {
+        assert.equal(t.car.animPhase, 'parked');
+      }
+    }
+    assert.equal(sawDismountOnJump, true, 'Direct rest->drive jump must still dismount bed cleanly');
+    assert.equal(rig.getEntityTelemetry().car.animPhase, 'away_hidden');
+  } finally {
+    rig.disposeResources();
+  }
+});
+
 // =========================================================================
 // Report Summary
 // =========================================================================

@@ -1615,9 +1615,7 @@ export class DormScene3DEngine {
         id: 'entity_human',
         kind: 'human',
         worldPos: { x: humanAnchor.x, y: humanAnchor.y, z: humanAnchor.z },
-        visible:
-          entTel.visibilityContract.showStandingHuman ||
-          entTel.visibilityContract.showHumanInCar,
+        visible: entTel.human.standingVisible || entTel.human.inCarVisible,
       },
       {
         id: 'entity_car',
