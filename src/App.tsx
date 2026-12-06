@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { AeroBackdrop } from './components/AeroBackdrop';
 import { Navigation } from './components/Navigation';
 import { TopBar } from './components/TopBar';
@@ -14,13 +15,19 @@ function DormOSShell() {
   const { activePage } = useDormOSCore();
   const isHomeActive = activePage === 'home';
 
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
+  }, [activePage]);
+
   return (
     <>
       <AeroBackdrop />
       <div className={`app-shell${isHomeActive ? ' is-home-locked' : ''}`}>
         <div className="app-layout">
           <Navigation />
-          <main className="main-content" aria-live="polite">
+          <main className="main-content">
             {!isHomeActive && <TopBar />}
             <div
               className={`home-keepalive-host${

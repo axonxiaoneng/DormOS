@@ -11945,6 +11945,215 @@ runTest('UX-05', 'Autonomous rest->leave->board->drive preserves full walk & rep
   }
 });
 
+runTest('FA-08', 'Final audit: Repeated manual <-> autonomous toggles during afternoon_drive and evening_return do not double-drain EV battery', () => {
+  let s = createInitialState();
+  s = dormOSReducer(s, { type: 'SET_SIM_MINUTES', simMinutes: 960 }); // 16:00 afternoon_drive
+  s = dormOSReducer(s, { type: 'CAR_BOARD' });
+  s = dormOSReducer(s, { type: 'CAR_START_TRIP' });
+  const batAfterStart = s.car.batteryPercent;
+  assert.equal(s.car.location, 'away');
+
+  for (let i = 0; i < 4; i += 1) {
+    s = dormOSReducer(s, { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+    assert.equal(s.car.batteryPercent, batAfterStart, 'Switching to autonomous while already driving must not drain EV');
+    assert.equal(s.human.scheduleLabel, '15:20 驾车外出办事');
+    s = dormOSReducer(s, { type: 'SET_HUMAN_MODE', mode: 'manual' });
+  }
+
+  // Same guard for evening_return (18:00-18:30)
+  s = dormOSReducer(s, { type: 'SET_SIM_MINUTES', simMinutes: 1090 }); // 18:10
+  s = dormOSReducer(s, { type: 'CAR_APPROACH_HOME' });
+  const batAfterApproach = s.car.batteryPercent;
+  assert.equal(s.car.location, 'approaching');
+  for (let i = 0; i < 3; i += 1) {
+    s = dormOSReducer(s, { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+    assert.equal(s.car.batteryPercent, batAfterApproach, 'Switching to autonomous while already approaching must not drain EV');
+    s = dormOSReducer(s, { type: 'SET_HUMAN_MODE', mode: 'manual' });
+  }
+});
+
+runTest('FA-09', 'Final audit: Manual CAR_BOARD during 15:10-15:19 -> autonomous -> 15:20 emits Human.LeftHome and turns off home devices', () => {
+  let s = createInitialState();
+  assert.equal(s.home.activeScene, 'morning');
+  s = dormOSReducer(s, { type: 'SET_SIM_MINUTES', simMinutes: 915 }); // 15:15
+  s = dormOSReducer(s, { type: 'CAR_BOARD' });
+  assert.equal(s.human.location, 'garage');
+  assert.equal(s.human.inCar, true);
+
+  s = dormOSReducer(s, { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+  assert.equal(s.home.activeScene, 'away', 'Entering afternoon_board from manual boarding must close out home to away');
+
+  s = dormOSReducer(s, { type: 'SET_SIM_MINUTES', simMinutes: 920 }); // 15:20
+  assert.equal(s.human.location, 'outside');
+  assert.equal(s.home.activeScene, 'away');
+  assert.equal(s.home.devices.light_living.on, false);
+  assert.equal(s.home.devices.tv_living.on, false);
+});
+
+runTest('FA-10', 'Final audit: Backward time jump from away (16:00) to 15:05 or 15:15 never emits Human.ArrivedHome or turns house ON', () => {
+  let s = dormOSReducer(createInitialState(), { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+  s = dormOSReducer(s, { type: 'SET_SIM_MINUTES', simMinutes: 960 }); // 16:00 away
+  assert.equal(s.human.location, 'outside');
+  assert.equal(s.home.activeScene, 'away');
+  const logsAt1600 = s.automation.logs.length;
+
+  // Jump back to 15:05 afternoon_leave
+  let sLeave = dormOSReducer(s, { type: 'SET_SIM_MINUTES', simMinutes: 905 });
+  assert.equal(sLeave.human.location, 'entryway');
+  assert.equal(sLeave.human.activity, 'leaving');
+  assert.equal(sLeave.home.activeScene, 'away');
+  assert.equal(
+    sLeave.automation.logs.slice(0, sLeave.automation.logs.length - logsAt1600).some((l) => l.eventType === 'Human.ArrivedHome'),
+    false,
+  );
+  sLeave = dormOSReducer(sLeave, { type: 'SET_SIM_MINUTES', simMinutes: 920 });
+  assert.equal(sLeave.home.activeScene, 'away');
+
+  // Jump back from 16:00 directly to 15:15 afternoon_board
+  let sBoard = dormOSReducer(s, { type: 'SET_SIM_MINUTES', simMinutes: 915 });
+  assert.equal(sBoard.human.location, 'garage');
+  assert.equal(sBoard.human.inCar, true);
+  assert.equal(sBoard.home.activeScene, 'away');
+  assert.equal(sBoard.car.charging, false);
+  assert.equal(
+    sBoard.automation.logs.slice(0, sBoard.automation.logs.length - logsAt1600).some((l) => l.ruleId === 'rule_arrive_charge'),
+    false,
+  );
+  sBoard = dormOSReducer(sBoard, { type: 'SET_SIM_MINUTES', simMinutes: 920 });
+  assert.equal(sBoard.human.location, 'outside');
+  assert.equal(sBoard.home.activeScene, 'away');
+});
+
+runTest('FA-11', 'Final audit: reconcileHumanCarState Case 4 clamps 100% charging, manual hold survives pause(false), & resume restarts clock', () => {
+  const s = createInitialState();
+  const dirty: DormOSState = {
+    ...s,
+    human: { ...s.human, location: 'living', activity: 'idle', inCar: false },
+    car: { ...s.car, location: 'away', tripStatus: 'driving_out', batteryPercent: 100, charging: true },
+  };
+  const reconciled = reconcileHumanCarState(dirty);
+  assert.equal(reconciled.car.location, 'home');
+  assert.equal(reconciled.car.charging, false);
+
+  const manualState = dormOSReducer(s, { type: 'SET_HUMAN_MODE', mode: 'manual' });
+  const unpausedManual = dormOSReducer(manualState, { type: 'SET_HUMAN_PAUSED', paused: false });
+  assert.equal(
+    resolveManualHoldForAction(true, manualState, { type: 'SET_HUMAN_PAUSED', paused: false }, unpausedManual),
+    true,
+  );
+
+  let autoPaused = dormOSReducer(s, { type: 'SET_HUMAN_MODE', mode: 'autonomous' });
+  autoPaused = dormOSReducer(autoPaused, { type: 'SET_HUMAN_PAUSED', paused: true });
+  autoPaused = dormOSReducer(autoPaused, { type: 'SET_CLOCK_RUNNING', running: false });
+  assert.equal(autoPaused.environment.isClockRunning, false);
+  const autoResumed = dormOSReducer(autoPaused, { type: 'SET_HUMAN_PAUSED', paused: false });
+  assert.equal(autoResumed.human.isPaused, false);
+  assert.equal(autoResumed.environment.isClockRunning, true);
+});
+
+runTest('FA-12', 'Final audit: Camera forced overview reset preservation, zoom-to-overview room clear, same-room focus reframe, & no-op render pref', () => {
+  const pcProfile = detectDeviceCameraProfile(1440, 900);
+  const s = createInitialState();
+  const sleepingHuman = { ...s.human, location: 'bedroom' as const, activity: 'resting' as const, inCar: false };
+  const baseSession = createInitialCameraSession(s.human, s.car, pcProfile);
+
+  const sleepOverview = applyResetOverviewToSession(baseSession, pcProfile, sleepingHuman, s.car);
+  assert.equal(sleepOverview.cameraState.overviewReason, 'sleeping');
+  assert.equal(sleepOverview.cameraState.targetLabel, '睡眠总览');
+
+  const focused = applyFocusDeviceToSession(baseSession, 'light_study', 'study', '书房护眼灯', s.human, s.car, pcProfile);
+  assert.equal(focused.cameraState.targetRoomId, 'study');
+  assert.equal(focused.cameraState.targetDeviceId, 'light_study');
+  const zoomedOut = applyLinearZoomToSession(focused, 1.0, s.human, s.car, pcProfile, { immediate: true });
+  assert.equal(zoomedOut.cameraState.mode, 'Overview');
+  assert.equal(zoomedOut.cameraState.targetRoomId, null);
+  assert.equal(zoomedOut.cameraState.targetDeviceId, null);
+
+  // Same-room focus shift (study standing -> studying)
+  const studyStand = { ...s.human, location: 'study' as const, activity: 'walking' as const, inCar: false };
+  const sigStudy = createCameraSignalSnapshot(studyStand, s.car);
+  const studySession = applyFollowHumanNowToSession(baseSession, studyStand, s.car, pcProfile);
+  const studySitting = { ...studyStand, activity: 'studying' as const };
+  const shiftedStudy = applySignalChangeToSession(studySession, sigStudy, studySitting, s.car, pcProfile, {
+    isHomeActive: true,
+    isManualInteracting: false,
+  });
+  assert.ok(shiftedStudy.session.cameraState.transitionId > studySession.cameraState.transitionId);
+
+  // Render pref no-op
+  const activeRender = createInitialRenderModeState(true, 'auto_3d');
+  const sameRender = applyRenderPreferenceChange(activeRender, 'auto_3d');
+  assert.equal(sameRender, activeRender);
+  assert.equal(sameRender.recoveryNonce, activeRender.recoveryNonce);
+});
+
+runTest('FA-13', 'Final audit: Cancelling entering_car unblocks walk, seated human label clears car label, & narrow portrait culls off-screen EV', () => {
+  const rig = buildProceduralEntities({ disableExternalAssets: true });
+  try {
+    const s0 = createInitialState();
+    const parkedBoarded = {
+      ...s0,
+      human: { ...s0.human, location: 'garage' as const, activity: 'leaving' as const, inCar: true },
+      car: { ...s0.car, location: 'home' as const, tripStatus: 'parked' as const, locked: false, charging: false },
+    };
+    rig.syncEntities({ ...s0.human, location: 'entryway', activity: 'leaving', inCar: false }, s0.car, { immediate: true });
+    rig.updateFrame(0.016, 0);
+
+    // Begin boarding, walk to driver door, enter entering_car
+    rig.syncEntities(parkedBoarded.human, parkedBoarded.car);
+    let enteredCarPhase = false;
+    for (let i = 0; i < 200; i += 1) {
+      rig.updateFrame(0.05, i * 0.05);
+      if (rig.getEntityTelemetry().human.boardingPhase === 'entering_car') {
+        enteredCarPhase = true;
+        // Advance ~0.45s into entering_car so humanPos is interpolated toward cabin
+        for (let k = 0; k < 9; k += 1) {
+          rig.updateFrame(0.05, (i + k + 1) * 0.05);
+        }
+        break;
+      }
+    }
+    assert.equal(enteredCarPhase, true);
+
+    // Cancel boarding mid-entering_car by moving human back to living room
+    rig.syncEntities({ ...s0.human, location: 'living', activity: 'idle', inCar: false }, s0.car);
+    const afterCancel = rig.getEntityTelemetry();
+    assert.equal(afterCancel.human.boardingPhase, 'none');
+    assert.equal(afterCancel.human.pathBlocked, false);
+    assert.ok(afterCancel.human.remainingWaypoints > 0, 'Must replan valid indoor walk path after mid-entering_car cancel');
+
+    // Complete boarding cleanly to verify separated seated human & car label anchors
+    rig.syncEntities(parkedBoarded.human, parkedBoarded.car, { immediate: true });
+    rig.updateFrame(0.016, 20);
+    assert.ok(
+      rig.getHumanLabelAnchor().y - rig.getCarLabelAnchor().y >= 0.7,
+      `Seated human label y (${rig.getHumanLabelAnchor().y}) must sit cleanly above car label y (${rig.getCarLabelAnchor().y})`,
+    );
+  } finally {
+    rig.disposeResources();
+  }
+
+  // Narrow portrait zoomed onto study must cull off-screen EV label instead of clamping onto room
+  const cam = new PerspectiveCamera(34, 340 / 580, 0.1, 180);
+  const studyCenter = ROOM_3D_FOCUS_CENTERS.study;
+  cam.position.set(studyCenter.x + 8, studyCenter.y + 8.5, studyCenter.z + 9);
+  cam.lookAt(studyCenter.x, studyCenter.y, studyCenter.z);
+  cam.updateMatrixWorld(true);
+  cam.updateProjectionMatrix();
+  const projected = projectLabelsToViewport(
+    [
+      { id: 'room_study', kind: 'room', worldPos: ROOM_LABEL_WORLD_ANCHORS.study },
+      { id: 'entity_car', kind: 'car', worldPos: { x: 8.1, y: 1.62, z: 11.2 } },
+    ],
+    cam,
+    340,
+    580,
+    'webgl_active',
+  );
+  assert.equal(projected.find((p) => p.id === 'room_study')?.visible, true);
+  assert.equal(projected.find((p) => p.id === 'entity_car')?.visible, false);
+});
+
 // =========================================================================
 // Report Summary
 // =========================================================================

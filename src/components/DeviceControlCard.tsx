@@ -1,4 +1,4 @@
-import { memo, type CSSProperties } from 'react';
+import { memo, type CSSProperties, type MouseEvent } from 'react';
 import { useDormOSActions } from '../core/store';
 import type {
   AirConditionerDevice,
@@ -66,7 +66,10 @@ export const DeviceControlCard = memo(function DeviceControlCard({
     compact ? ' device-card--compact' : ''
   }${focusable ? ' device-card--focusable' : ''}`;
   const handleCardClick = focusable
-    ? () => {
+    ? (e: MouseEvent<HTMLDivElement>) => {
+        if ((e.target as HTMLElement | null)?.closest('button, input')) {
+          return;
+        }
         if (onCardFocusDevice) {
           onCardFocusDevice(device.id, device.roomId, device.name);
         } else {
@@ -124,7 +127,12 @@ export const DeviceControlCard = memo(function DeviceControlCard({
               value={d.brightness}
               aria-label={`${d.name}亮度`}
               className="aqua-slider compact-slider"
-              style={{ '--slider-pct': `${d.brightness}%` } as CSSProperties}
+              style={{
+                '--slider-pct': `${Math.max(
+                  0,
+                  Math.min(100, ((d.brightness - 10) / 90) * 100),
+                )}%`,
+              } as CSSProperties}
               onChange={(e) =>
                 updateDevice(d.id, { on: true, brightness: Number(e.target.value) })
               }

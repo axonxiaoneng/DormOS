@@ -155,7 +155,12 @@ export function resolveManualHoldForAction(
     case 'SET_HUMAN_MODE':
       return action.mode === 'manual';
     case 'SET_HUMAN_PAUSED':
-      return action.paused;
+      if (action.paused) {
+        return true;
+      }
+      return nextState.human.controlMode === 'manual' && !prevState.human.isPaused
+        ? prevHold
+        : false;
     case 'RESET_STATE':
       return false;
     case 'MANUAL_MOVE_HUMAN':
@@ -596,9 +601,46 @@ function applyAutonomousSchedule(
   }
 
   // Diff human's ACTUAL state against the target slot for nextSimMinutes (never relies on prevSimMinutes!)
-  const plan = planAutonomousTransition(state.human, state.car, nextSlot);
+  const plan = planAutonomousTransition(
+    state.human,
+    state.car,
+    nextSlot,
+    state.home.activeScene,
+  );
 
   if (!plan.needsHumanUpdate) {
+    return {
+      nextState: withRecomputedSensors(nextState, nextState.home.devices),
+      emittedEvents: [],
+    };
+  }
+
+  const basePayload: Record<string, unknown> = {
+    ...(options?.reason ? { reason: options.reason } : {}),
+    slotId: nextSlot.id,
+    label: nextSlot.label,
+    location: nextSlot.targetLocation,
+    activity: nextSlot.activity,
+  };
+
+  if (!plan.stateActuallyChanged) {
+    nextState = {
+      ...nextState,
+      human: {
+        ...nextState.human,
+        scheduleLabel: nextSlot.label,
+      },
+    };
+    if (plan.automationEvents.length > 0) {
+      const seeds: PendingEventInput[] = plan.automationEvents.map((evt) => ({
+        type: evt,
+        source: 'human_ai',
+        bypassCooldown: options?.bypassCooldown ?? false,
+        payload: basePayload,
+        evaluateRules: true,
+      }));
+      return runActionPipeline(nextState, seeds, ctx);
+    }
     return {
       nextState: withRecomputedSensors(nextState, nextState.home.devices),
       emittedEvents: [],
@@ -630,9 +672,13 @@ function applyAutonomousSchedule(
 
   // Physical vehicle alignment BEFORE rule evaluation
   if (nextSlot.targetLocation === 'outside') {
-    nextState = preparePhysicalDeparture(nextState);
+    if (nextState.car.location !== 'away') {
+      nextState = preparePhysicalDeparture(nextState);
+    }
   } else if (nextSlot.activity === 'returning') {
-    nextState = preparePhysicalApproach(nextState);
+    if (nextState.car.location !== 'approaching') {
+      nextState = preparePhysicalApproach(nextState);
+    }
   } else if (nextSlot.targetLocation === 'garage' && nextSlot.inCar) {
     const arrivedHome =
       nextState.car.location !== 'home'
@@ -652,14 +698,6 @@ function applyAutonomousSchedule(
   } else {
     nextState = settleParkedCarIfExited(state.human, state.car, nextState);
   }
-
-  const basePayload: Record<string, unknown> = {
-    ...(options?.reason ? { reason: options.reason } : {}),
-    slotId: nextSlot.id,
-    label: nextSlot.label,
-    location: nextSlot.targetLocation,
-    activity: nextSlot.activity,
-  };
 
   if (plan.automationEvents.length > 0) {
     const seeds: PendingEventInput[] = plan.automationEvents.map((evt) => ({
@@ -887,15 +925,25 @@ export function reduceDormOSActionWithEvents(
     }
 
     case 'SET_HUMAN_PAUSED': {
+      const shouldResumeClock =
+        !action.paused && state.human.controlMode === 'autonomous';
       const updatedState: DormOSState = {
         ...state,
         human: {
           ...state.human,
           isPaused: action.paused,
         },
+        ...(shouldResumeClock
+          ? {
+              environment: {
+                ...state.environment,
+                isClockRunning: true,
+              },
+            }
+          : {}),
       };
       // Immediately reconcile paused autonomous human against current simMinutes on resume
-      if (!action.paused && state.human.controlMode === 'autonomous') {
+      if (shouldResumeClock) {
         return applyAutonomousSchedule(
           updatedState,
           state.environment.simMinutes,
@@ -2133,8 +2181,10 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
   );
   const [recentEvents, setRecentEvents] = useState<readonly DormEvent[]>([]);
   const [tripDemoRunning, setTripDemoRunning] = useState<boolean>(false);
-  const [manualHoldActive, setManualHoldActive] = useState<boolean>(false);
-  const manualHoldRef = useRef<boolean>(false);
+  const [manualHoldActive, setManualHoldActive] = useState<boolean>(
+    () => initialHydrated.human.isPaused,
+  );
+  const manualHoldRef = useRef<boolean>(initialHydrated.human.isPaused);
 
   // Sole imperative source of latest accepted state (NEVER overwritten in render body — React 18 concurrent-safe)
   const stateRef = useRef<DormOSState>(initialHydrated);

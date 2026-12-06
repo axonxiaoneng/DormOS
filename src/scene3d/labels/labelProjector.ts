@@ -117,9 +117,9 @@ export function projectLabelsToViewport(
     const rawX = (projScratch.x * 0.5 + 0.5) * viewportWidth;
     const rawY = (-projScratch.y * 0.5 + 0.5) * viewportHeight;
 
-    // Cull anchors far outside the visible canvas so offscreen rooms don't pile up on borders
-    const marginAllowanceX = viewportWidth * 0.35;
-    const marginAllowanceY = viewportHeight * 0.35;
+    // Cull anchors far outside the visible canvas so offscreen rooms/entities don't pile up on borders
+    const marginAllowanceX = Math.min(28, viewportWidth * 0.08);
+    const marginAllowanceY = Math.min(28, viewportHeight * 0.08);
     if (
       rawX < -marginAllowanceX ||
       rawX > viewportWidth + marginAllowanceX ||

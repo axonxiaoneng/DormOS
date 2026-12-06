@@ -124,6 +124,10 @@ export function AutomationPage() {
           <button
             type="button"
             className="aqua-btn aqua-btn--sm aqua-btn--neutral"
+            disabled={!engineEnabled}
+            title={
+              !engineEnabled ? '引擎已暂停，请先恢复自动化引擎' : undefined
+            }
             onClick={testDownstreamPassthrough}
           >
             <span>验证下游事件放行（depth=1）</span>

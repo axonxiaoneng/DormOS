@@ -404,18 +404,24 @@ export function ControlCenterPage() {
         </div>
 
         <div className="rule-list">
-          {state.automation.logs.slice(0, 4).map((log) => (
-            <div key={log.id} className="rule-row">
-              <div className="rule-row-head">
-                <span className="device-name">{log.ruleName}</span>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <span className="code-chip">{log.eventType}</span>
-                  <span className="code-chip">{log.simTimeLabel}</span>
-                </div>
-              </div>
-              <div className="rule-flow">{log.summary}</div>
+          {state.automation.logs.length === 0 ? (
+            <div className="rule-row">
+              <div className="rule-flow">暂无自动化运行记录</div>
             </div>
-          ))}
+          ) : (
+            state.automation.logs.slice(0, 4).map((log) => (
+              <div key={log.id} className="rule-row">
+                <div className="rule-row-head">
+                  <span className="device-name">{log.ruleName}</span>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <span className="code-chip">{log.eventType}</span>
+                    <span className="code-chip">{log.simTimeLabel}</span>
+                  </div>
+                </div>
+                <div className="rule-flow">{log.summary}</div>
+              </div>
+            ))
+          )}
         </div>
       </section>
     </>

@@ -673,6 +673,12 @@ interface ApartmentIsoSvgProps {
   onManualInteractingChange?: (interacting: boolean) => void;
   onAnimatingChange?: (isAnimating: boolean, transitionId?: number) => void;
   onFocusDeviceRoom?: (roomId: RoomId) => void;
+  onFocusDevice?: (
+    deviceId: string,
+    roomId: RoomId,
+    deviceLabel?: string,
+  ) => void;
+  onSelectHuman?: () => void;
 }
 
 function pt(x: number, y: number, z = 0): [number, number] {
@@ -715,6 +721,8 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
   onManualInteractingChange,
   onAnimatingChange,
   onFocusDeviceRoom,
+  onFocusDevice,
+  onSelectHuman,
 }: ApartmentIsoSvgProps) {
   const {
     state,
@@ -723,6 +731,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
   } = useDormOSCore();
   const {
     setSelectedRoomId,
+    setSelectedDeviceId,
     focusDevice,
   } = useDormOSActions();
 
@@ -977,32 +986,57 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
       ? 0.16 + (lightEntryway.brightness / 100) * 0.52
       : 0;
 
+  const handleRoomSelect = (roomId: RoomId) => {
+    setSelectedRoomId(roomId);
+    setSelectedDeviceId(null);
+    onFocusDeviceRoom?.(roomId);
+  };
+
   const handleRoomKey = (roomId: RoomId) => (e: KeyboardEvent<SVGGElement>) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      setSelectedRoomId(roomId);
+      handleRoomSelect(roomId);
+    }
+  };
+
+  const handleDeviceSelect = (deviceId: string) => {
+    focusDevice(deviceId);
+    const targetDevice = devices[deviceId];
+    if (targetDevice) {
+      if (onFocusDevice) {
+        onFocusDevice(deviceId, targetDevice.roomId, targetDevice.name);
+      } else {
+        onFocusDeviceRoom?.(targetDevice.roomId);
+      }
     }
   };
 
   const handleDeviceClick = (deviceId: string) => (e: MouseEvent<SVGGElement>) => {
     e.stopPropagation();
-    focusDevice(deviceId);
-    const targetDevice = devices[deviceId];
-    if (targetDevice) {
-      onFocusDeviceRoom?.(targetDevice.roomId);
-    }
+    handleDeviceSelect(deviceId);
   };
 
   const handleDeviceKey = (deviceId: string) => (e: KeyboardEvent<SVGGElement>) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       e.stopPropagation();
-      focusDevice(deviceId);
-      const targetDevice = devices[deviceId];
-      if (targetDevice) {
-        onFocusDeviceRoom?.(targetDevice.roomId);
-      }
+      handleDeviceSelect(deviceId);
     }
+  };
+
+  const handleVehicleSelect = () => {
+    setSelectedRoomId('garage');
+    setSelectedDeviceId(null);
+    if (onFocusDevice) {
+      onFocusDevice('garage_ev', 'garage', state.car.modelName);
+    } else {
+      onFocusDeviceRoom?.('garage');
+    }
+  };
+
+  const handleHumanSelect = () => {
+    setSelectedDeviceId(null);
+    onSelectHuman?.();
   };
 
   // Dynamic curtain panel spans along back-right living wall (x=12, y=5..8.8)
@@ -1054,7 +1088,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
       data-camera-animating={cameraState.isAnimating ? 'true' : 'false'}
       data-device-profile={cameraState.deviceProfile}
       onClickCapture={handleSvgClickCapture}
-      role="img"
+      role="group"
       aria-label="DormOS Frutiger Aero 等距智能公寓，可点击房间或设备实体进行控制"
     >
       <defs>
@@ -1243,7 +1277,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         role="button"
         tabIndex={0}
         aria-label="选择卧室"
-        onClick={() => setSelectedRoomId('bedroom')}
+        onClick={() => handleRoomSelect('bedroom')}
         onKeyDown={handleRoomKey('bedroom')}
       >
         <polygon
@@ -1282,66 +1316,66 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
           pointerEvents="none"
         />
 
-        {/* Bedroom Bedside Lamp (Clickable Device) */}
-        <g
-          className="svg-device-hotspot"
-          role="button"
-          tabIndex={0}
-          aria-label="点击控制卧室氛围灯"
-          onClick={handleDeviceClick('light_bedroom')}
-          onKeyDown={handleDeviceKey('light_bedroom')}
-        >
-          <polygon points={poly([[4.5, 1.1, 0], [5.3, 1.1, 0], [5.3, 1.9, 0], [4.5, 1.9, 0]])} fill="#cbd5e1" />
-          <polygon points={poly([[4.5, 1.1, 0.75], [5.3, 1.1, 0.75], [5.3, 1.9, 0.75], [4.5, 1.9, 0.75]])} fill="#ffffff" stroke="#93c5fd" strokeWidth="1" />
-          <circle
-            cx={pt(4.9, 1.5, 1.25)[0]}
-            cy={pt(4.9, 1.5, 1.25)[1]}
-            r="10"
-            fill={lightBedroom?.on ? colorTempHex(lightBedroom.colorTemp) : '#e2e8f0'}
-            stroke={selectedDeviceId === 'light_bedroom' ? '#0ea5e9' : '#ffffff'}
-            strokeWidth={selectedDeviceId === 'light_bedroom' ? 2.6 : 1.6}
-          />
-        </g>
-
-        {/* Bedroom Silent AC (Clickable Device on Back Wall) */}
-        <g
-          className="svg-device-hotspot"
-          role="button"
-          tabIndex={0}
-          aria-label="点击控制卧室静音空调"
-          onClick={handleDeviceClick('ac_bedroom')}
-          onKeyDown={handleDeviceKey('ac_bedroom')}
-        >
-          <polygon
-            points={poly([[0.15, 1.5, 2.7], [0.15, 3.6, 2.7], [0.15, 3.6, 3.45], [0.15, 1.5, 3.45]])}
-            fill="#ffffff"
-            stroke={selectedDeviceId === 'ac_bedroom' ? '#0ea5e9' : '#93c5fd'}
-            strokeWidth={selectedDeviceId === 'ac_bedroom' ? 2.4 : 1.3}
-          />
-          <circle
-            cx={pt(0.2, 3.2, 3.0)[0]}
-            cy={pt(0.2, 3.2, 3.0)[1]}
-            r="3.2"
-            fill={acBedroom ? acAccentHex(acBedroom) : '#94a3b8'}
-          />
-          {acBedroom?.on && (
-            <g stroke={acAccentHex(acBedroom)} strokeWidth="1.8" fill="none" strokeLinecap="round">
-              <path
-                className="svg-breeze-line"
-                d={`M${pt(0.4, 2.0, 2.55)[0]} ${pt(0.4, 2.0, 2.55)[1]} q14 6 24 14`}
-              />
-              <path
-                className="svg-breeze-line"
-                d={`M${pt(0.4, 2.8, 2.55)[0]} ${pt(0.4, 2.8, 2.55)[1]} q14 6 24 14`}
-              />
-            </g>
-          )}
-        </g>
-
         {/* Room Label */}
         <text x={pt(2.6, 4.55)[0]} y={pt(2.6, 4.55)[1]} fontSize="12.5" fontWeight="800" fill="#075985">
           卧室
         </text>
+      </g>
+
+      {/* Bedroom Bedside Lamp (Sibling Clickable Device) */}
+      <g
+        className="svg-device-hotspot"
+        role="button"
+        tabIndex={0}
+        aria-label="点击控制卧室氛围灯"
+        onClick={handleDeviceClick('light_bedroom')}
+        onKeyDown={handleDeviceKey('light_bedroom')}
+      >
+        <polygon points={poly([[4.5, 1.1, 0], [5.3, 1.1, 0], [5.3, 1.9, 0], [4.5, 1.9, 0]])} fill="#cbd5e1" />
+        <polygon points={poly([[4.5, 1.1, 0.75], [5.3, 1.1, 0.75], [5.3, 1.9, 0.75], [4.5, 1.9, 0.75]])} fill="#ffffff" stroke="#93c5fd" strokeWidth="1" />
+        <circle
+          cx={pt(4.9, 1.5, 1.25)[0]}
+          cy={pt(4.9, 1.5, 1.25)[1]}
+          r="10"
+          fill={lightBedroom?.on ? colorTempHex(lightBedroom.colorTemp) : '#e2e8f0'}
+          stroke={selectedDeviceId === 'light_bedroom' ? '#0ea5e9' : '#ffffff'}
+          strokeWidth={selectedDeviceId === 'light_bedroom' ? 2.6 : 1.6}
+        />
+      </g>
+
+      {/* Bedroom Silent AC (Sibling Clickable Device on Back Wall) */}
+      <g
+        className="svg-device-hotspot"
+        role="button"
+        tabIndex={0}
+        aria-label="点击控制卧室静音空调"
+        onClick={handleDeviceClick('ac_bedroom')}
+        onKeyDown={handleDeviceKey('ac_bedroom')}
+      >
+        <polygon
+          points={poly([[0.15, 1.5, 2.7], [0.15, 3.6, 2.7], [0.15, 3.6, 3.45], [0.15, 1.5, 3.45]])}
+          fill="#ffffff"
+          stroke={selectedDeviceId === 'ac_bedroom' ? '#0ea5e9' : '#93c5fd'}
+          strokeWidth={selectedDeviceId === 'ac_bedroom' ? 2.4 : 1.3}
+        />
+        <circle
+          cx={pt(0.2, 3.2, 3.0)[0]}
+          cy={pt(0.2, 3.2, 3.0)[1]}
+          r="3.2"
+          fill={acBedroom ? acAccentHex(acBedroom) : '#94a3b8'}
+        />
+        {acBedroom?.on && (
+          <g stroke={acAccentHex(acBedroom)} strokeWidth="1.8" fill="none" strokeLinecap="round">
+            <path
+              className="svg-breeze-line"
+              d={`M${pt(0.4, 2.0, 2.55)[0]} ${pt(0.4, 2.0, 2.55)[1]} q14 6 24 14`}
+            />
+            <path
+              className="svg-breeze-line"
+              d={`M${pt(0.4, 2.8, 2.55)[0]} ${pt(0.4, 2.8, 2.55)[1]} q14 6 24 14`}
+            />
+          </g>
+        )}
       </g>
 
       {/* Interior Glass Divider Wall between Bedroom & Study */}
@@ -1359,7 +1393,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         role="button"
         tabIndex={0}
         aria-label="选择书房"
-        onClick={() => setSelectedRoomId('study')}
+        onClick={() => handleRoomSelect('study')}
         onKeyDown={handleRoomKey('study')}
       >
         <polygon
@@ -1397,65 +1431,65 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
           pointerEvents="none"
         />
 
-        {/* Study Desk Lamp (Clickable Device) */}
-        <g
-          className="svg-device-hotspot"
-          role="button"
-          tabIndex={0}
-          aria-label="点击控制书房护眼灯"
-          onClick={handleDeviceClick('light_study')}
-          onKeyDown={handleDeviceKey('light_study')}
-        >
-          <circle
-            cx={pt(7.8, 1.4, 1.8)[0]}
-            cy={pt(7.8, 1.4, 1.8)[1]}
-            r="10"
-            fill={lightStudy?.on ? colorTempHex(lightStudy.colorTemp) : '#cbd5e1'}
-            stroke={selectedDeviceId === 'light_study' ? '#0ea5e9' : '#ffffff'}
-            strokeWidth={selectedDeviceId === 'light_study' ? 2.6 : 1.6}
-          />
-        </g>
-
-        {/* Study Smart Plug (Clickable Device with Live Wattage) */}
-        <g
-          className="svg-device-hotspot"
-          role="button"
-          tabIndex={0}
-          aria-label="点击控制书桌智能插座"
-          onClick={handleDeviceClick('plug_study')}
-          onKeyDown={handleDeviceKey('plug_study')}
-        >
-          <rect
-            x={pt(11.1, 1.9, 0.9)[0] - 16}
-            y={pt(11.1, 1.9, 0.9)[1] - 11}
-            width="38"
-            height="22"
-            rx="11"
-            fill="#ffffff"
-            fillOpacity="0.94"
-            stroke={selectedDeviceId === 'plug_study' ? '#0ea5e9' : plugStudy?.on ? '#22c55e' : '#94a3b8'}
-            strokeWidth={selectedDeviceId === 'plug_study' ? 2.4 : 1.5}
-          />
-          <circle
-            cx={pt(11.1, 1.9, 0.9)[0] - 6}
-            cy={pt(11.1, 1.9, 0.9)[1]}
-            r="3.8"
-            fill={plugStudy?.on ? '#22c55e' : '#94a3b8'}
-          />
-          <text
-            x={pt(11.1, 1.9, 0.9)[0] + 10}
-            y={pt(11.1, 1.9, 0.9)[1] + 3.5}
-            textAnchor="middle"
-            fontSize="9.5"
-            fontWeight="800"
-            fill="#075985"
-          >
-            {plugStudy?.on ? `${plugStudy.powerWatts}W` : '0W'}
-          </text>
-        </g>
-
         <text x={pt(9.3, 4.45)[0]} y={pt(9.3, 4.45)[1]} fontSize="12.5" fontWeight="800" fill="#15803d">
           书房
+        </text>
+      </g>
+
+      {/* Study Desk Lamp (Sibling Clickable Device) */}
+      <g
+        className="svg-device-hotspot"
+        role="button"
+        tabIndex={0}
+        aria-label="点击控制书房护眼灯"
+        onClick={handleDeviceClick('light_study')}
+        onKeyDown={handleDeviceKey('light_study')}
+      >
+        <circle
+          cx={pt(7.8, 1.4, 1.8)[0]}
+          cy={pt(7.8, 1.4, 1.8)[1]}
+          r="10"
+          fill={lightStudy?.on ? colorTempHex(lightStudy.colorTemp) : '#cbd5e1'}
+          stroke={selectedDeviceId === 'light_study' ? '#0ea5e9' : '#ffffff'}
+          strokeWidth={selectedDeviceId === 'light_study' ? 2.6 : 1.6}
+        />
+      </g>
+
+      {/* Study Smart Plug (Sibling Clickable Device with Live Wattage) */}
+      <g
+        className="svg-device-hotspot"
+        role="button"
+        tabIndex={0}
+        aria-label="点击控制书桌智能插座"
+        onClick={handleDeviceClick('plug_study')}
+        onKeyDown={handleDeviceKey('plug_study')}
+      >
+        <rect
+          x={pt(11.1, 1.9, 0.9)[0] - 16}
+          y={pt(11.1, 1.9, 0.9)[1] - 11}
+          width="38"
+          height="22"
+          rx="11"
+          fill="#ffffff"
+          fillOpacity="0.94"
+          stroke={selectedDeviceId === 'plug_study' ? '#0ea5e9' : plugStudy?.on ? '#22c55e' : '#94a3b8'}
+          strokeWidth={selectedDeviceId === 'plug_study' ? 2.4 : 1.5}
+        />
+        <circle
+          cx={pt(11.1, 1.9, 0.9)[0] - 6}
+          cy={pt(11.1, 1.9, 0.9)[1]}
+          r="3.8"
+          fill={plugStudy?.on ? '#22c55e' : '#94a3b8'}
+        />
+        <text
+          x={pt(11.1, 1.9, 0.9)[0] + 10}
+          y={pt(11.1, 1.9, 0.9)[1] + 3.5}
+          textAnchor="middle"
+          fontSize="9.5"
+          fontWeight="800"
+          fill="#075985"
+        >
+          {plugStudy?.on ? `${plugStudy.powerWatts}W` : '0W'}
         </text>
       </g>
 
@@ -1465,7 +1499,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         role="button"
         tabIndex={0}
         aria-label="选择玄关"
-        onClick={() => setSelectedRoomId('entryway')}
+        onClick={() => handleRoomSelect('entryway')}
         onKeyDown={handleRoomKey('entryway')}
       >
         <polygon
@@ -1502,25 +1536,6 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
           pointerEvents="none"
         />
 
-        {/* Entryway Welcome Light (Clickable Device) */}
-        <g
-          className="svg-device-hotspot"
-          role="button"
-          tabIndex={0}
-          aria-label="点击控制玄关迎宾灯"
-          onClick={handleDeviceClick('light_entryway')}
-          onKeyDown={handleDeviceKey('light_entryway')}
-        >
-          <circle
-            cx={pt(2.0, 5.7, 2.3)[0]}
-            cy={pt(2.0, 5.7, 2.3)[1]}
-            r="9.5"
-            fill={lightEntryway?.on ? colorTempHex(lightEntryway.colorTemp) : '#cbd5e1'}
-            stroke={selectedDeviceId === 'light_entryway' ? '#0ea5e9' : '#ffffff'}
-            strokeWidth={selectedDeviceId === 'light_entryway' ? 2.6 : 1.6}
-          />
-        </g>
-
         {/* Human Presence Sensor Indicator */}
         <g pointerEvents="none">
           {state.environment.sensors.presence && (
@@ -1549,6 +1564,25 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         </text>
       </g>
 
+      {/* Entryway Welcome Light (Sibling Clickable Device) */}
+      <g
+        className="svg-device-hotspot"
+        role="button"
+        tabIndex={0}
+        aria-label="点击控制玄关迎宾灯"
+        onClick={handleDeviceClick('light_entryway')}
+        onKeyDown={handleDeviceKey('light_entryway')}
+      >
+        <circle
+          cx={pt(2.0, 5.7, 2.3)[0]}
+          cy={pt(2.0, 5.7, 2.3)[1]}
+          r="9.5"
+          fill={lightEntryway?.on ? colorTempHex(lightEntryway.colorTemp) : '#cbd5e1'}
+          stroke={selectedDeviceId === 'light_entryway' ? '#0ea5e9' : '#ffffff'}
+          strokeWidth={selectedDeviceId === 'light_entryway' ? 2.6 : 1.6}
+        />
+      </g>
+
       {/* === ECO GARDEN & WATER REFLECTION TERRACE (Front-Left Frutiger Aero Accent) === */}
       <g pointerEvents="none">
         <polygon
@@ -1574,7 +1608,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         role="button"
         tabIndex={0}
         aria-label="选择客厅"
-        onClick={() => setSelectedRoomId('living')}
+        onClick={() => handleRoomSelect('living')}
         onKeyDown={handleRoomKey('living')}
       >
         <polygon
@@ -1633,151 +1667,151 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         <circle cx={pt(4.5, 8.4, 0.6)[0]} cy={pt(4.5, 8.4, 0.6)[1]} r="12" fill="#4ade80" />
         <circle cx={pt(4.7, 8.2, 0.9)[0]} cy={pt(4.7, 8.2, 0.9)[1]} r="8" fill="#22c55e" />
 
-        {/* === LIVING PANORAMIC CURTAIN (Clickable Device on Right Wall x=12, y=5.2..8.8) === */}
-        <g
-          className="svg-device-hotspot"
-          role="button"
-          tabIndex={0}
-          aria-label="点击控制客厅全景窗帘"
-          onClick={handleDeviceClick('curtain_living')}
-          onKeyDown={handleDeviceKey('curtain_living')}
-        >
-          <polygon
-            points={poly([[11.95, livWinStart, 0.5], [11.95, livWinEnd, 0.5], [11.95, livWinEnd, 3.9], [11.95, livWinStart, 3.9]])}
-            fill="url(#windowSky)"
-            fillOpacity="0.58"
-            stroke={selectedDeviceId === 'curtain_living' ? '#0ea5e9' : '#ffffff'}
-            strokeWidth={selectedDeviceId === 'curtain_living' ? 2.8 : 1.6}
-          />
-          {livClosedSpan > 0.08 && (
-            <>
-              <polygon
-                className="svg-smooth"
-                points={poly([
-                  [11.88, livWinStart, 0.5],
-                  [11.88, livWinStart + livClosedSpan, 0.5],
-                  [11.88, livWinStart + livClosedSpan, 3.9],
-                  [11.88, livWinStart, 3.9],
-                ])}
-                fill="url(#curtainFabric)"
-                stroke="#93c5fd"
-                strokeWidth="1"
-              />
-              <polygon
-                className="svg-smooth"
-                points={poly([
-                  [11.88, livWinEnd - livClosedSpan, 0.5],
-                  [11.88, livWinEnd, 0.5],
-                  [11.88, livWinEnd, 3.9],
-                  [11.88, livWinEnd - livClosedSpan, 3.9],
-                ])}
-                fill="url(#curtainFabric)"
-                stroke="#93c5fd"
-                strokeWidth="1"
-              />
-            </>
-          )}
-        </g>
-
-        {/* === LIVING SMART TV (Foreground Clickable Device, rendered above rear curtain) === */}
-        <g
-          className="svg-device-hotspot"
-          role="button"
-          tabIndex={0}
-          aria-label="点击控制客厅智能电视"
-          onClick={handleDeviceClick('tv_living')}
-          onKeyDown={handleDeviceKey('tv_living')}
-        >
-          {/* Console */}
-          <polygon points={poly([[9.4, 6.4, 0.45], [10.4, 6.4, 0.45], [10.4, 8.4, 0.45], [9.4, 8.4, 0.45]])} fill="#f8fbff" stroke="#93c5fd" strokeWidth="1.1" />
-          {/* Screen */}
-          <polygon
-            className="svg-smooth"
-            points={poly([[9.95, 6.55, 0.7], [9.95, 8.25, 0.7], [9.95, 8.25, 2.05], [9.95, 6.55, 2.05]])}
-            fill={
-              tvLiving?.on
-                ? tvLiving.playing
-                  ? 'url(#tvVista)'
-                  : '#38bdf8'
-                : '#1e293b'
-            }
-            stroke={selectedDeviceId === 'tv_living' ? '#0ea5e9' : '#ffffff'}
-            strokeWidth={selectedDeviceId === 'tv_living' ? 2.6 : 1.5}
-          />
-          {tvLiving?.on && tvLiving.playing && (
-            <polygon
-              points={poly([[9.9, 6.8, 1.3], [9.9, 8.0, 1.3], [9.9, 7.8, 1.8], [9.9, 7.0, 1.8]])}
-              fill="#ffffff"
-              fillOpacity="0.4"
-              pointerEvents="none"
-            />
-          )}
-        </g>
-
-        {/* === LIVING FRESH-AIR AC (Clickable Device) === */}
-        <g
-          className="svg-device-hotspot"
-          role="button"
-          tabIndex={0}
-          aria-label="点击控制客厅新风空调"
-          onClick={handleDeviceClick('ac_living')}
-          onKeyDown={handleDeviceKey('ac_living')}
-        >
-          <polygon
-            points={poly([[6.2, 5.05, 1.9], [8.5, 5.05, 1.9], [8.5, 5.05, 2.65], [6.2, 5.05, 2.65]])}
-            fill="#ffffff"
-            stroke={selectedDeviceId === 'ac_living' ? '#0ea5e9' : '#93c5fd'}
-            strokeWidth={selectedDeviceId === 'ac_living' ? 2.5 : 1.4}
-          />
-          <circle
-            cx={pt(8.15, 5.1, 2.25)[0]}
-            cy={pt(8.15, 5.1, 2.25)[1]}
-            r="3.5"
-            fill={acLiving ? acAccentHex(acLiving) : '#94a3b8'}
-          />
-          {acLiving?.on && (
-            <g stroke={acAccentHex(acLiving)} strokeWidth="2" fill="none" strokeLinecap="round">
-              <path
-                className="svg-breeze-line"
-                d={`M${pt(6.8, 5.2, 1.8)[0]} ${pt(6.8, 5.2, 1.8)[1]} q-12 10 -22 18`}
-              />
-              <path
-                className="svg-breeze-line"
-                d={`M${pt(7.6, 5.2, 1.8)[0]} ${pt(7.6, 5.2, 1.8)[1]} q-12 10 -22 18`}
-              />
-            </g>
-          )}
-        </g>
-
-        {/* === LIVING CEILING LIGHT PENDANT (Clickable Device) === */}
-        <g
-          className="svg-device-hotspot"
-          role="button"
-          tabIndex={0}
-          aria-label="点击控制客厅吸顶灯"
-          onClick={handleDeviceClick('light_living')}
-          onKeyDown={handleDeviceKey('light_living')}
-        >
-          <circle
-            cx={pt(7.6, 6.7, 3.0)[0]}
-            cy={pt(7.6, 6.7, 3.0)[1]}
-            r="13"
-            fill={lightLiving?.on ? colorTempHex(lightLiving.colorTemp) : '#e2e8f0'}
-            stroke={selectedDeviceId === 'light_living' ? '#0284c7' : '#ffffff'}
-            strokeWidth={selectedDeviceId === 'light_living' ? 2.8 : 2}
-          />
-          <circle
-            cx={pt(7.6, 6.7, 3.0)[0] - 3}
-            cy={pt(7.6, 6.7, 3.0)[1] - 3}
-            r="4"
-            fill="#ffffff"
-            fillOpacity="0.78"
-          />
-        </g>
-
         <text x={pt(5.3, 8.65)[0]} y={pt(5.3, 8.65)[1]} fontSize="13" fontWeight="800" fill="#075985">
           客厅
         </text>
+      </g>
+
+      {/* === LIVING PANORAMIC CURTAIN (Sibling Clickable Device on Right Wall x=12, y=5.2..8.8) === */}
+      <g
+        className="svg-device-hotspot"
+        role="button"
+        tabIndex={0}
+        aria-label="点击控制客厅全景窗帘"
+        onClick={handleDeviceClick('curtain_living')}
+        onKeyDown={handleDeviceKey('curtain_living')}
+      >
+        <polygon
+          points={poly([[11.95, livWinStart, 0.5], [11.95, livWinEnd, 0.5], [11.95, livWinEnd, 3.9], [11.95, livWinStart, 3.9]])}
+          fill="url(#windowSky)"
+          fillOpacity="0.58"
+          stroke={selectedDeviceId === 'curtain_living' ? '#0ea5e9' : '#ffffff'}
+          strokeWidth={selectedDeviceId === 'curtain_living' ? 2.8 : 1.6}
+        />
+        {livClosedSpan > 0.08 && (
+          <>
+            <polygon
+              className="svg-smooth"
+              points={poly([
+                [11.88, livWinStart, 0.5],
+                [11.88, livWinStart + livClosedSpan, 0.5],
+                [11.88, livWinStart + livClosedSpan, 3.9],
+                [11.88, livWinStart, 3.9],
+              ])}
+              fill="url(#curtainFabric)"
+              stroke="#93c5fd"
+              strokeWidth="1"
+            />
+            <polygon
+              className="svg-smooth"
+              points={poly([
+                [11.88, livWinEnd - livClosedSpan, 0.5],
+                [11.88, livWinEnd, 0.5],
+                [11.88, livWinEnd, 3.9],
+                [11.88, livWinEnd - livClosedSpan, 3.9],
+              ])}
+              fill="url(#curtainFabric)"
+              stroke="#93c5fd"
+              strokeWidth="1"
+            />
+          </>
+        )}
+      </g>
+
+      {/* === LIVING SMART TV (Sibling Foreground Clickable Device, rendered above rear curtain) === */}
+      <g
+        className="svg-device-hotspot"
+        role="button"
+        tabIndex={0}
+        aria-label="点击控制客厅智能电视"
+        onClick={handleDeviceClick('tv_living')}
+        onKeyDown={handleDeviceKey('tv_living')}
+      >
+        {/* Console */}
+        <polygon points={poly([[9.4, 6.4, 0.45], [10.4, 6.4, 0.45], [10.4, 8.4, 0.45], [9.4, 8.4, 0.45]])} fill="#f8fbff" stroke="#93c5fd" strokeWidth="1.1" />
+        {/* Screen */}
+        <polygon
+          className="svg-smooth"
+          points={poly([[9.95, 6.55, 0.7], [9.95, 8.25, 0.7], [9.95, 8.25, 2.05], [9.95, 6.55, 2.05]])}
+          fill={
+            tvLiving?.on
+              ? tvLiving.playing
+                ? 'url(#tvVista)'
+                : '#38bdf8'
+              : '#1e293b'
+          }
+          stroke={selectedDeviceId === 'tv_living' ? '#0ea5e9' : '#ffffff'}
+          strokeWidth={selectedDeviceId === 'tv_living' ? 2.6 : 1.5}
+        />
+        {tvLiving?.on && tvLiving.playing && (
+          <polygon
+            points={poly([[9.9, 6.8, 1.3], [9.9, 8.0, 1.3], [9.9, 7.8, 1.8], [9.9, 7.0, 1.8]])}
+            fill="#ffffff"
+            fillOpacity="0.4"
+            pointerEvents="none"
+          />
+        )}
+      </g>
+
+      {/* === LIVING FRESH-AIR AC (Sibling Clickable Device) === */}
+      <g
+        className="svg-device-hotspot"
+        role="button"
+        tabIndex={0}
+        aria-label="点击控制客厅新风空调"
+        onClick={handleDeviceClick('ac_living')}
+        onKeyDown={handleDeviceKey('ac_living')}
+      >
+        <polygon
+          points={poly([[6.2, 5.05, 1.9], [8.5, 5.05, 1.9], [8.5, 5.05, 2.65], [6.2, 5.05, 2.65]])}
+          fill="#ffffff"
+          stroke={selectedDeviceId === 'ac_living' ? '#0ea5e9' : '#93c5fd'}
+          strokeWidth={selectedDeviceId === 'ac_living' ? 2.5 : 1.4}
+        />
+        <circle
+          cx={pt(8.15, 5.1, 2.25)[0]}
+          cy={pt(8.15, 5.1, 2.25)[1]}
+          r="3.5"
+          fill={acLiving ? acAccentHex(acLiving) : '#94a3b8'}
+        />
+        {acLiving?.on && (
+          <g stroke={acAccentHex(acLiving)} strokeWidth="2" fill="none" strokeLinecap="round">
+            <path
+              className="svg-breeze-line"
+              d={`M${pt(6.8, 5.2, 1.8)[0]} ${pt(6.8, 5.2, 1.8)[1]} q-12 10 -22 18`}
+            />
+            <path
+              className="svg-breeze-line"
+              d={`M${pt(7.6, 5.2, 1.8)[0]} ${pt(7.6, 5.2, 1.8)[1]} q-12 10 -22 18`}
+            />
+          </g>
+        )}
+      </g>
+
+      {/* === LIVING CEILING LIGHT PENDANT (Sibling Clickable Device) === */}
+      <g
+        className="svg-device-hotspot"
+        role="button"
+        tabIndex={0}
+        aria-label="点击控制客厅吸顶灯"
+        onClick={handleDeviceClick('light_living')}
+        onKeyDown={handleDeviceKey('light_living')}
+      >
+        <circle
+          cx={pt(7.6, 6.7, 3.0)[0]}
+          cy={pt(7.6, 6.7, 3.0)[1]}
+          r="13"
+          fill={lightLiving?.on ? colorTempHex(lightLiving.colorTemp) : '#e2e8f0'}
+          stroke={selectedDeviceId === 'light_living' ? '#0284c7' : '#ffffff'}
+          strokeWidth={selectedDeviceId === 'light_living' ? 2.8 : 2}
+        />
+        <circle
+          cx={pt(7.6, 6.7, 3.0)[0] - 3}
+          cy={pt(7.6, 6.7, 3.0)[1] - 3}
+          r="4"
+          fill="#ffffff"
+          fillOpacity="0.78"
+        />
       </g>
 
       {/* === ROOM 5: EXCLUSIVE EV CARPORT / GARAGE (x=5..12, y=9.2..13) === */}
@@ -1786,7 +1820,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         role="button"
         tabIndex={0}
         aria-label="选择专属车位"
-        onClick={() => setSelectedRoomId('garage')}
+        onClick={() => handleRoomSelect('garage')}
         onKeyDown={handleRoomKey('garage')}
       >
         <polygon
@@ -1823,77 +1857,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
           />
         )}
 
-        {/* Isometric Aero EV Car (shows parked EV or translucent away parking bay) */}
-        {carAtHome ? (
-          <g className="svg-smooth">
-            {/* Shadow */}
-            <polygon
-              points={poly([[6.1, 10.3, 0.02], [10.1, 10.3, 0.02], [10.1, 12.1, 0.02], [6.1, 12.1, 0.02]])}
-              fill="#0ea5e9"
-              fillOpacity="0.16"
-            />
-            {/* Lower Body */}
-            <polygon
-              points={poly([[6.2, 10.4, 0.75], [10.0, 10.4, 0.75], [10.0, 12.0, 0.75], [6.2, 12.0, 0.75]])}
-              fill="url(#evPaint)"
-              stroke="#ffffff"
-              strokeWidth="1.5"
-            />
-            <polygon
-              points={poly([[6.2, 12.0, 0.15], [10.0, 12.0, 0.15], [10.0, 12.0, 0.75], [6.2, 12.0, 0.75]])}
-              fill="#38bdf8"
-              fillOpacity="0.72"
-            />
-            {/* Glass Cabin Canopy */}
-            <polygon
-              points={poly([[7.1, 10.6, 1.35], [9.1, 10.6, 1.35], [9.1, 11.8, 1.35], [7.1, 11.8, 1.35]])}
-              fill={state.car.cabinAcOn ? '#0ea5e9' : '#075985'}
-              fillOpacity={state.car.cabinAcOn ? '0.84' : '0.75'}
-              stroke={state.human.inCar ? '#4ade80' : '#bae6fd'}
-              strokeWidth={state.human.inCar ? '1.8' : '1.2'}
-            />
-            {/* LED Daytime Running Light */}
-            <line
-              x1={pt(6.2, 10.6, 0.55)[0]}
-              y1={pt(6.2, 10.6, 0.55)[1]}
-              x2={pt(6.2, 11.8, 0.55)[0]}
-              y2={pt(6.2, 11.8, 0.55)[1]}
-              stroke={!state.car.locked || state.human.inCar ? '#fef08a' : '#94a3b8'}
-              strokeWidth={!state.car.locked || state.human.inCar ? '3.4' : '2.2'}
-              strokeLinecap="round"
-            />
-            {/* Seated Occupant Badge inside EV Cabin (replaces standing avatar beside bay) */}
-            {entityVisibility.showHumanInCar && (
-              <g
-                className="svg-human-in-car-badge"
-                transform={`translate(${carCabinX.toFixed(1)}, ${carCabinY.toFixed(1)})`}
-                pointerEvents="none"
-              >
-                <rect
-                  x="-48"
-                  y="-24"
-                  width="96"
-                  height="20"
-                  rx="10"
-                  fill="#ffffff"
-                  fillOpacity="0.95"
-                  stroke="#22c55e"
-                  strokeWidth="1.4"
-                />
-                <text
-                  x="0"
-                  y="-10.5"
-                  textAnchor="middle"
-                  fontSize="10"
-                  fontWeight="800"
-                  fill="#15803d"
-                >
-                  {inCarBadgeText}
-                </text>
-              </g>
-            )}
-          </g>
-        ) : (
+        {!carAtHome && (
           <polygon
             points={poly([[6.2, 10.4], [10.0, 10.4], [10.0, 12.0], [6.2, 12.0]])}
             fill="#dcfce7"
@@ -1913,15 +1877,116 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         </text>
       </g>
 
+      {/* Isometric Aero EV Car (Sibling Clickable Vehicle matching 3D picking) */}
+      {carAtHome && (
+        <g
+          className="svg-smooth svg-device-hotspot"
+          role="button"
+          tabIndex={0}
+          aria-label="点击聚焦 DormEV 电动座驾"
+          onClick={(e) => {
+            e.stopPropagation();
+            handleVehicleSelect();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              handleVehicleSelect();
+            }
+          }}
+        >
+          {/* Shadow */}
+          <polygon
+            points={poly([[6.1, 10.3, 0.02], [10.1, 10.3, 0.02], [10.1, 12.1, 0.02], [6.1, 12.1, 0.02]])}
+            fill="#0ea5e9"
+            fillOpacity="0.16"
+          />
+          {/* Lower Body */}
+          <polygon
+            points={poly([[6.2, 10.4, 0.75], [10.0, 10.4, 0.75], [10.0, 12.0, 0.75], [6.2, 12.0, 0.75]])}
+            fill="url(#evPaint)"
+            stroke="#ffffff"
+            strokeWidth="1.5"
+          />
+          <polygon
+            points={poly([[6.2, 12.0, 0.15], [10.0, 12.0, 0.15], [10.0, 12.0, 0.75], [6.2, 12.0, 0.75]])}
+            fill="#38bdf8"
+            fillOpacity="0.72"
+          />
+          {/* Glass Cabin Canopy */}
+          <polygon
+            points={poly([[7.1, 10.6, 1.35], [9.1, 10.6, 1.35], [9.1, 11.8, 1.35], [7.1, 11.8, 1.35]])}
+            fill={state.car.cabinAcOn ? '#0ea5e9' : '#075985'}
+            fillOpacity={state.car.cabinAcOn ? '0.84' : '0.75'}
+            stroke={state.human.inCar ? '#4ade80' : '#bae6fd'}
+            strokeWidth={state.human.inCar ? '1.8' : '1.2'}
+          />
+          {/* LED Daytime Running Light */}
+          <line
+            x1={pt(6.2, 10.6, 0.55)[0]}
+            y1={pt(6.2, 10.6, 0.55)[1]}
+            x2={pt(6.2, 11.8, 0.55)[0]}
+            y2={pt(6.2, 11.8, 0.55)[1]}
+            stroke={!state.car.locked || state.human.inCar ? '#fef08a' : '#94a3b8'}
+            strokeWidth={!state.car.locked || state.human.inCar ? '3.4' : '2.2'}
+            strokeLinecap="round"
+          />
+          {/* Seated Occupant Badge inside EV Cabin (replaces standing avatar beside bay) */}
+          {entityVisibility.showHumanInCar && (
+            <g
+              className="svg-human-in-car-badge"
+              transform={`translate(${carCabinX.toFixed(1)}, ${carCabinY.toFixed(1)})`}
+              pointerEvents="none"
+            >
+              <rect
+                x="-48"
+                y="-24"
+                width="96"
+                height="20"
+                rx="10"
+                fill="#ffffff"
+                fillOpacity="0.95"
+                stroke="#22c55e"
+                strokeWidth="1.4"
+              />
+              <text
+                x="0"
+                y="-10.5"
+                textAnchor="middle"
+                fontSize="10"
+                fontWeight="800"
+                fill="#15803d"
+              >
+                {inCarBadgeText}
+              </text>
+            </g>
+          )}
+        </g>
+      )}
+
       {/* === VIRTUAL HUMAN AVATAR (AUD-007: hidden when seated in car or driving away) === */}
       {entityVisibility.svgAvatarVisible && (
         <g
-          className="svg-human-avatar"
+          className="svg-human-avatar svg-device-hotspot"
+          role="button"
+          tabIndex={0}
+          aria-label="点击跟随林栖"
           style={{
             transform: `translate(${humanX.toFixed(1)}px, ${humanY.toFixed(1)}px)`,
             opacity: 1,
           }}
-          pointerEvents="none"
+          onClick={(e) => {
+            e.stopPropagation();
+            handleHumanSelect();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              handleHumanSelect();
+            }
+          }}
         >
           <ellipse cx="0" cy="4" rx="14" ry="6.5" fill="#0ea5e9" fillOpacity="0.26" />
           <circle

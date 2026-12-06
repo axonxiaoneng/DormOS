@@ -55,6 +55,7 @@ export interface PendingReturnFocus {
 export interface CameraSignalSnapshot {
   location: DormOSState['human']['location'];
   activity: DormOSState['human']['activity'];
+  inCar?: boolean;
   forced: boolean;
   forcedReason: ForcedOverviewReason;
   controlMode?: DormOSState['human']['controlMode'];
@@ -554,6 +555,7 @@ export function createCameraSignalSnapshot(
   return {
     location: human.location,
     activity: human.activity,
+    inCar: human.inCar,
     forced: forced.force,
     forcedReason: forced.reason,
     controlMode: human.controlMode,
@@ -766,12 +768,24 @@ export function applySignalChangeToSession(
     prevSignal.controlMode !== undefined &&
     prevSignal.controlMode !== 'autonomous' &&
     human.controlMode === 'autonomous';
+  const prevFocusPt = getHumanFocusGridPoint({
+    location: prevSignal.location,
+    activity: prevSignal.activity,
+    inCar: prevSignal.inCar ?? false,
+  });
+  const nextFocusPt = getHumanFocusGridPoint(human);
+  const focusPointShifted =
+    Math.hypot(nextFocusPt.x - prevFocusPt.x, nextFocusPt.y - prevFocusPt.y) >
+    0.05;
+  const shouldFollowFocusShift =
+    focusPointShifted && session.cameraState.followingHuman;
 
   if (
     !locationChanged &&
     !forcedChanged &&
     !forcedReasonChanged &&
-    !enteredAutonomous
+    !enteredAutonomous &&
+    !shouldFollowFocusShift
   ) {
     return { session, clearManualInteracting: false };
   }
@@ -973,13 +987,21 @@ export function applyFollowHumanNowToSession(
 export function applyResetOverviewToSession(
   session: CameraSessionState,
   profile: DeviceZoomProfile,
+  human?: Pick<DormOSState['human'], 'location' | 'activity' | 'inCar'>,
+  car?: Pick<DormOSState['car'], 'location' | 'tripStatus'>,
 ): CameraSessionState {
   const nextSeq = session.transitionSeq + 1;
+  const forced =
+    human && car ? evaluateForcedOverview(human, car) : { force: false, reason: null as OverviewReason };
   return {
     ...session,
     transitionSeq: nextSeq,
     pendingReturnFocus: null,
-    cameraState: buildOverviewState(profile, 'user', nextSeq),
+    cameraState: buildOverviewState(
+      profile,
+      forced.force ? forced.reason : 'user',
+      nextSeq,
+    ),
   };
 }
 
@@ -1028,6 +1050,8 @@ export function applyLinearZoomToSession(
       cameraState: {
         ...prev,
         mode: prev.followingHuman ? 'FollowHuman' : 'Overview',
+        targetRoomId: prev.followingHuman ? prev.targetRoomId : null,
+        targetDeviceId: null,
         targetLabel: prev.followingHuman
           ? `跟随 · ${human.name}`
           : '公寓总览',
@@ -1082,6 +1106,7 @@ export function applyLinearZoomToSession(
     cameraState: {
       ...prev,
       mode: prev.mode === 'FocusRoom' ? 'FocusRoom' : 'Manual',
+      targetRoomId: prev.mode === 'FocusRoom' ? prev.targetRoomId : null,
       targetDeviceId: prev.mode === 'FocusRoom' ? (prev.targetDeviceId ?? null) : null,
       targetLabel:
         prev.mode === 'FocusRoom' && prev.targetRoomId
@@ -1248,6 +1273,7 @@ export function useSmartCamera(
   // Exact scalar fields read by evaluateForcedOverview & mode transitions (immune to per-tick object clones)
   const humanLocation = human.location;
   const humanActivity = human.activity;
+  const humanInCar = human.inCar;
   const humanControlMode = human.controlMode;
   const carTripStatus = car.tripStatus;
   const carLocation = car.location;
@@ -1269,6 +1295,7 @@ export function useSmartCamera(
   const prevSignalRef = useRef<CameraSignalSnapshot>({
     location: humanLocation,
     activity: humanActivity,
+    inCar: humanInCar,
     forced: forcedOverview.force,
     forcedReason: forcedOverview.reason,
     controlMode: humanControlMode,
@@ -1346,16 +1373,32 @@ export function useSmartCamera(
     prevSignalRef.current = {
       location: humanLocation,
       activity: humanActivity,
+      inCar: humanInCar,
       forced: forcedOverview.force,
       forcedReason: forcedOverview.reason,
       controlMode: humanControlMode,
     };
 
+    const prevFocusPt = getHumanFocusGridPoint({
+      location: prev.location,
+      activity: prev.activity,
+      inCar: prev.inCar ?? false,
+    });
+    const nextFocusPt = getHumanFocusGridPoint({
+      location: humanLocation,
+      activity: humanActivity,
+      inCar: humanInCar,
+    });
+    const focusPointShifted =
+      Math.hypot(nextFocusPt.x - prevFocusPt.x, nextFocusPt.y - prevFocusPt.y) >
+      0.05;
+
     if (
       prev.location === humanLocation &&
       prev.forced === forcedOverview.force &&
       prev.forcedReason === forcedOverview.reason &&
-      !enteredAutonomous
+      !enteredAutonomous &&
+      !focusPointShifted
     ) {
       return;
     }
@@ -1380,6 +1423,7 @@ export function useSmartCamera(
   }, [
     humanLocation,
     humanActivity,
+    humanInCar,
     humanControlMode,
     forcedOverview.force,
     forcedOverview.reason,
@@ -1450,7 +1494,14 @@ export function useSmartCamera(
   }, []);
 
   const resetOverview = useCallback(() => {
-    setSession((prev) => applyResetOverviewToSession(prev, profileRef.current));
+    setSession((prev) =>
+      applyResetOverviewToSession(
+        prev,
+        profileRef.current,
+        humanRef.current,
+        carRef.current,
+      ),
+    );
   }, []);
 
   const applyLinearZoom = useCallback(

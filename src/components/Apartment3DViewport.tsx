@@ -80,7 +80,8 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
 }: Apartment3DViewportProps) {
   const { state, selectedRoomId, selectedDeviceId, stateResetVersion } =
     useDormOSCore();
-  const { setSelectedRoomId, focusDevice } = useDormOSActions();
+  const { setSelectedRoomId, setSelectedDeviceId, focusDevice } =
+    useDormOSActions();
   const {
     runtimeRenderMode,
     preference,
@@ -96,6 +97,9 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   const labelRefs = useRef<Record<string, HTMLElement | null>>({});
   const prevResetVersionRef = useRef<number>(stateResetVersion);
   const [rafActive, setRafActive] = useState(false);
+  const [boardingPhase, setBoardingPhase] = useState<
+    'none' | 'walking_to_door' | 'entering_car'
+  >('none');
 
   const clockRef = useRef<ClockBridgeSnapshot>({
     simMinutes: 570,
@@ -130,6 +134,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     onFocusDevice,
     onSelectHuman,
     setSelectedRoomId,
+    setSelectedDeviceId,
     focusDevice,
     reportWebGLInitFailed,
     reportWebGLContextLost,
@@ -159,6 +164,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
       onFocusDevice,
       onSelectHuman,
       setSelectedRoomId,
+      setSelectedDeviceId,
       focusDevice,
       reportWebGLInitFailed,
       reportWebGLContextLost,
@@ -186,6 +192,7 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
     onFocusDevice,
     onSelectHuman,
     setSelectedRoomId,
+    setSelectedDeviceId,
     focusDevice,
     reportWebGLInitFailed,
     reportWebGLContextLost,
@@ -221,11 +228,13 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
         onAnimatingChange: (animating, transitionId) =>
           callbacksRef.current.onAnimatingChange?.(animating, transitionId),
         onLoopStateChange: (running) => setRafActive(running),
+        onBoardingPhaseChange: (phase) => setBoardingPhase(phase),
         onSelectRoom: (roomId) => {
           callbacksRef.current.setSelectedRoomId(roomId);
           callbacksRef.current.onFocusDeviceRoom?.(roomId);
         },
         onSelectHuman: () => {
+          callbacksRef.current.setSelectedDeviceId(null);
           callbacksRef.current.onSelectHuman?.();
         },
         onSelectVehicle: () => {
@@ -320,15 +329,20 @@ export const Apartment3DViewport = memo(function Apartment3DViewport({
   const entityVisibility = resolveEntityVisibility(state.human, state.car);
   const humanActivityShort =
     ACTIVITY_META[state.human.activity]?.shortLabel ?? '居家';
-  const humanLabelText = entityVisibility.showHumanInCar
-    ? `${state.human.name} · 车内${state.car.location === 'approaching' ? '返程' : '就绪'}`
-    : `${state.human.name} · ${humanActivityShort}`;
+  const humanLabelText =
+    boardingPhase !== 'none'
+      ? `${state.human.name} · ${boardingPhase === 'entering_car' ? '上车中' : '前往车位'}`
+      : entityVisibility.showHumanInCar
+        ? `${state.human.name} · 车内${state.car.location === 'approaching' ? '返程' : '就绪'}`
+        : `${state.human.name} · ${humanActivityShort}`;
   const carLabelText =
-    state.car.location === 'home'
-      ? `EV ${state.car.batteryPercent}%${state.car.charging ? ' · 充电中' : ''}`
-      : state.car.location === 'approaching'
-        ? `返程进库 · EV ${state.car.batteryPercent}%`
-        : `外出驾车中 · EV ${state.car.batteryPercent}%`;
+    boardingPhase !== 'none' && state.car.location === 'away'
+      ? `EV ${state.car.batteryPercent}% · 待发车`
+      : state.car.location === 'home'
+        ? `EV ${state.car.batteryPercent}%${state.car.charging ? ' · 充电中' : ''}`
+        : state.car.location === 'approaching'
+          ? `返程进库 · EV ${state.car.batteryPercent}%`
+          : `外出驾车中 · EV ${state.car.batteryPercent}%`;
 
   return (
     <div

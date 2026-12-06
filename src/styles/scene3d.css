@@ -218,6 +218,14 @@
 }
 
 @media (max-width: 760px) {
+  .scene3d-status-banner {
+    max-width: calc(100% - 24px);
+    white-space: normal;
+    text-align: center;
+    border-radius: 16px;
+    line-height: 1.35;
+  }
+
   .scene3d-proj-label--room,
   .scene3d-proj-label--human,
   .scene3d-proj-label--car {

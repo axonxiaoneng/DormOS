@@ -51,7 +51,7 @@ const AUTO_FALLBACK_MESSAGES: Record<
 
 export function HomePage({ isHomeActive = true }: HomePageProps) {
   const { state, selectedDeviceId, manualHoldActive } = useDormOSCore();
-  const { setHumanMode } = useDormOSActions();
+  const { setHumanMode, setSelectedDeviceId } = useDormOSActions();
   const {
     runtimeRenderMode,
     fallbackReason,
@@ -70,7 +70,26 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
     typeof document === 'undefined' ? true : !document.hidden,
   );
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const [workspaceHeightPx, setWorkspaceHeightPx] = useState<number>(0);
   const idleControllerRef = useRef<IdleAutoFollowController | null>(null);
+
+  useEffect(() => {
+    const el = workspaceRef.current;
+    if (!el) return;
+    const syncHeight = () => {
+      const h = el.clientHeight;
+      if (h > 0) {
+        setWorkspaceHeightPx((prev) => (prev === h ? prev : h));
+      }
+    };
+    syncHeight();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncHeight);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, []);
 
   const handleToggle = useCallback(() => {
     setSettleDurationMs(340);
@@ -104,17 +123,19 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
   const camera = useCamera();
   const isDragging = Boolean(dragMetrics?.active);
   const isMobileViewport = camera.profile.deviceProfile === 'mobile';
+  const effectiveWsHeight =
+    workspaceHeightPx ||
+    (typeof window !== 'undefined' ? window.innerHeight : 844);
+  const mobileExpandedCap =
+    effectiveWsHeight <= 340
+      ? Math.min(effectiveWsHeight * 0.82, 260)
+      : Math.min(effectiveWsHeight * 0.6, 440);
   const resolvedMobileSheetHeightPx = !isMobileViewport
     ? 0
     : dragMetrics?.active
       ? dragMetrics.heightPx
       : panelExpanded
-        ? Math.min(
-            (workspaceRef.current?.clientHeight ||
-              (typeof window !== 'undefined' ? window.innerHeight : 844)) *
-              0.6,
-            440,
-          )
+        ? mobileExpandedCap
         : 60;
   // On mobile, .home-hero-canvas ends 68px above workspace bottom; excess sheet height overlaps bottom canvas
   const mobileBottomOverlayPx = isMobileViewport
@@ -301,6 +322,13 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
     idleControllerRef.current?.setEnabled(idleAutoFollowEnabled);
   }, [idleAutoFollowEnabled]);
 
+  // Clear stale device highlight whenever camera leaves FocusRoom (Overview, FollowHuman, Manual)
+  useEffect(() => {
+    if (camera.cameraState.mode !== 'FocusRoom') {
+      setSelectedDeviceId(null);
+    }
+  }, [camera.cameraState.mode, setSelectedDeviceId]);
+
   // ADV-09: Clear transient mobile Bottom Sheet drag metrics immediately on page switch or breakpoint widening
   useEffect(() => {
     if (!isHomeActive || !isMobileViewport) {
@@ -408,6 +436,8 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
               onManualInteractingChange={camera.setManualInteracting}
               onAnimatingChange={camera.setAnimating}
               onFocusDeviceRoom={camera.focusRoom}
+              onFocusDevice={camera.focusDevice}
+              onSelectHuman={camera.followHumanNow}
             />
           ) : (
             <Suspense fallback={null}>
@@ -558,7 +588,10 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
             <button
               type="button"
               className="camera-hud-action"
-              onClick={camera.resetOverview}
+              onClick={() => {
+                setSelectedDeviceId(null);
+                camera.resetOverview();
+              }}
             >
               总览
             </button>
@@ -568,7 +601,10 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
               <button
                 type="button"
                 className="camera-hud-action is-primary"
-                onClick={camera.followHumanNow}
+                onClick={() => {
+                  setSelectedDeviceId(null);
+                  camera.followHumanNow();
+                }}
               >
                 跟随
               </button>

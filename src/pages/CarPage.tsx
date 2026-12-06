@@ -239,7 +239,9 @@ export function CarPage() {
                 {car.charging
                   ? '家充桩补能中 (+1%/3.5s)'
                   : atHome
-                    ? '未连接家充'
+                    ? car.batteryPercent >= 100
+                      ? '已充满'
+                      : '未连接家充'
                     : '行驶耗电态'}
               </span>
             </div>

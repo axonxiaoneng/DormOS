@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -224,10 +225,10 @@ export function createBottomSheetDragController(
     }
 
     const minHeight = SHEET_COLLAPSED_H;
-    const maxHeight = Math.max(
-      minHeight + 120,
-      Math.min(Math.round(wsHeight * 0.6), 440),
-    );
+    const maxHeight =
+      wsHeight <= 340
+        ? Math.max(minHeight + 100, Math.min(Math.round(wsHeight * 0.82), 260))
+        : Math.max(minHeight + 120, Math.min(Math.round(wsHeight * 0.6), 440));
     const liveHeight = Math.max(minHeight, Math.min(maxHeight, panelHeight));
 
     try {
@@ -390,6 +391,7 @@ export function FloatingSmartControlPanel({
   } = useDormOSCore();
   const {
     setSelectedRoomId,
+    setSelectedDeviceId,
     setActivePage,
     setHumanMode,
     setHumanPaused,
@@ -409,9 +411,12 @@ export function FloatingSmartControlPanel({
   const panelRef = useRef<HTMLElement | null>(null);
   const grabberRef = useRef<HTMLButtonElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
+  const humanDrawerOpenRef = useRef(humanDrawerOpen);
+  humanDrawerOpenRef.current = humanDrawerOpen;
   const onDragChangeRef = useRef(onDragChange);
   onDragChangeRef.current = onDragChange;
   const onToggleExpandedRef = useRef(onToggleExpanded);
@@ -454,9 +459,12 @@ export function FloatingSmartControlPanel({
     if (!deviceFlash) {
       return;
     }
+    const needsLayoutSettle =
+      !expandedRef.current || humanDrawerOpenRef.current;
     onForceExpand();
     setHumanDrawerOpen(false);
-    const timer = window.setTimeout(() => {
+
+    const scrollToCard = () => {
       const container = bodyRef.current;
       if (!container) return;
       const target = container.querySelector<HTMLElement>(
@@ -472,8 +480,18 @@ export function FloatingSmartControlPanel({
           behavior: 'smooth',
         });
       }
-    }, 45);
-    return () => window.clearTimeout(timer);
+    };
+
+    const timer = window.setTimeout(scrollToCard, 45);
+    const settleTimer = needsLayoutSettle
+      ? window.setTimeout(scrollToCard, 360)
+      : null;
+    return () => {
+      window.clearTimeout(timer);
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+    };
   }, [deviceFlash, onForceExpand]);
 
   // Keep selected room tab horizontally visible without causing outer page scroll
@@ -541,11 +559,27 @@ export function FloatingSmartControlPanel({
   const isOnTrip =
     state.human.location === 'outside' || state.car.location !== 'home';
 
-  const scrollTabsBy = (delta: number) => {
-    tabsRef.current?.scrollBy({ left: delta, behavior: 'smooth' });
-  };
-
   const contentVisible = expanded || isDragging;
+  const drawerVisible = expanded && humanDrawerOpen;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return;
+    if (!contentVisible && bodyRef.current?.contains(active)) {
+      active.blur();
+    } else if (!drawerVisible && drawerRef.current?.contains(active)) {
+      active.blur();
+    }
+  }, [contentVisible, drawerVisible]);
+
+  const handlePanelFocusDevice = useCallback(
+    (deviceId: string, roomId: RoomId, deviceName: string) => {
+      setSelectedDeviceId(deviceId);
+      onFocusDevice?.(deviceId, roomId, deviceName);
+    },
+    [onFocusDevice, setSelectedDeviceId],
+  );
 
   return (
     <aside
@@ -592,10 +626,7 @@ export function FloatingSmartControlPanel({
         </div>
 
         {/* Collapsible Secondary Controls inside Bottom Sheet on Mobile (always visible on PC) */}
-        <div
-          className={`fcp-sheet-subhead${contentVisible ? ' is-open' : ''}`}
-          aria-hidden={!contentVisible && undefined}
-        >
+        <div className={`fcp-sheet-subhead${contentVisible ? ' is-open' : ''}`}>
           {/* Compact 1-Row Human Mode & Quick Drawer Bar */}
           <div className="fcp-human-bar" aria-label="人物快捷控制">
             <span className="fcp-human-summary">
@@ -623,12 +654,16 @@ export function FloatingSmartControlPanel({
               <button
                 type="button"
                 className={`aqua-chip-btn aqua-chip-btn--mini${
-                  humanDrawerOpen ? ' is-active' : ''
+                  drawerVisible ? ' is-active' : ''
                 }`}
-                aria-expanded={humanDrawerOpen}
+                aria-expanded={drawerVisible}
                 onClick={() => {
-                  if (!expanded) onForceExpand();
-                  setHumanDrawerOpen((prev) => !prev);
+                  if (!expanded) {
+                    onForceExpand();
+                    setHumanDrawerOpen(true);
+                  } else {
+                    setHumanDrawerOpen((prev) => !prev);
+                  }
                 }}
               >
                 人物
@@ -648,6 +683,7 @@ export function FloatingSmartControlPanel({
 
       {/* Collapsible Compact Human Control Drawer (mounted inside smooth Grid shell) */}
       <div
+        ref={drawerRef}
         className={`fcp-drawer-shell${
           expanded && humanDrawerOpen ? ' is-open' : ''
         }`}
@@ -724,14 +760,6 @@ export function FloatingSmartControlPanel({
 
       {/* Horizontal Room & Car List — Direct switching, no animation */}
       <div className="fcp-tabs-shell">
-        <button
-          type="button"
-          className="fcp-tab-arrow"
-          aria-label="向左滚动房间列表"
-          onClick={() => scrollTabsBy(-120)}
-        >
-          ‹
-        </button>
         <div
           className="fcp-room-tabs"
           ref={tabsRef}
@@ -764,14 +792,6 @@ export function FloatingSmartControlPanel({
             );
           })}
         </div>
-        <button
-          type="button"
-          className="fcp-tab-arrow"
-          aria-label="向右滚动房间列表"
-          onClick={() => scrollTabsBy(120)}
-        >
-          ›
-        </button>
       </div>
 
       {/* Independent Scrollable Device Area (kept mounted inside smooth Grid collapse shell) */}
@@ -791,11 +811,14 @@ export function FloatingSmartControlPanel({
                   onFocusDevice || onFocusRoom ? ' device-card--focusable' : ''
                 }`}
                 data-device-id="garage_ev"
-                onClick={() =>
-                  onFocusDevice
-                    ? onFocusDevice('garage_ev', 'garage', state.car.modelName)
-                    : onFocusRoom?.('garage')
-                }
+                onClick={() => {
+                  setSelectedDeviceId(null);
+                  if (onFocusDevice) {
+                    onFocusDevice('garage_ev', 'garage', state.car.modelName);
+                  } else {
+                    onFocusRoom?.('garage');
+                  }
+                }}
               >
                 <div className="device-card-head">
                   <div className="device-title-wrap">
@@ -911,7 +934,7 @@ export function FloatingSmartControlPanel({
                   }
                   compact
                   onCardFocusRoom={onFocusRoom}
-                  onCardFocusDevice={onFocusDevice}
+                  onCardFocusDevice={handlePanelFocusDevice}
                 />
               ))
             )}
@@ -921,11 +944,14 @@ export function FloatingSmartControlPanel({
                 className={`device-card device-card--compact${
                   onFocusDevice || onFocusRoom ? ' device-card--focusable' : ''
                 }`}
-                onClick={() =>
-                  onFocusDevice
-                    ? onFocusDevice('sensor_presence', 'entryway', '玄关人体存在传感器')
-                    : onFocusRoom?.('entryway')
-                }
+                onClick={() => {
+                  setSelectedDeviceId(null);
+                  if (onFocusDevice) {
+                    onFocusDevice('sensor_presence', 'entryway', '玄关人体存在传感器');
+                  } else {
+                    onFocusRoom?.('entryway');
+                  }
+                }}
               >
                 <div className="device-card-head">
                   <div className="device-title-wrap">

@@ -242,7 +242,9 @@ export function EnvironmentPage() {
               <button
                 type="button"
                 className={`aqua-chip-btn${
-                  preference === 'auto_3d' && webglSupported ? ' is-active' : ''
+                  preference === 'auto_3d' && runtimeRenderMode !== 'svg_fallback'
+                    ? ' is-active'
+                    : ''
                 }`}
                 disabled={!webglSupported}
                 onClick={() => setRenderPreference('auto_3d')}

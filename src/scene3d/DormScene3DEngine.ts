@@ -108,6 +108,9 @@ export interface DormScene3DEngineCallbacks {
   onSelectDevice?: (deviceId: string, roomId: RoomId) => void;
   onSelectHuman?: () => void;
   onSelectVehicle?: () => void;
+  onBoardingPhaseChange?: (
+    phase: 'none' | 'walking_to_door' | 'entering_car',
+  ) => void;
 }
 
 export const ROOM_3D_FOCUS_CENTERS: Record<
@@ -354,6 +357,8 @@ export class DormScene3DEngine {
   // Layer 1 HTML 2D label projection refs (D-5: direct DOM transform writes, 0 React re-renders)
   private labelElements: Record<string, HTMLElement | null> = {};
   private lastLabelTransformCache: Record<string, string> = {};
+  private lastNotifiedBoardingPhase: 'none' | 'walking_to_door' | 'entering_car' =
+    'none';
 
   // Camera pose & transient damped micro-rotation state (D-3 / Q-2: never pollutes CameraState)
   private currentTarget = new Vector3(6, 0.6, 6.5);
@@ -1014,6 +1019,9 @@ export class DormScene3DEngine {
     if (this.canvas && this.entitiesRig) {
       const telemetry = this.entitiesRig.getEntityTelemetry();
       this.canvas.dataset.entityState = JSON.stringify(telemetry);
+      if (typeof this.emitBoardingPhaseIfChanged === 'function') {
+        this.emitBoardingPhaseIfChanged(telemetry.human.boardingPhase);
+      }
       this.apartmentRig?.setEntrywayDoorOpen(
         shouldOpenEntrywayDoorForTelemetry(telemetry),
         {
@@ -1022,6 +1030,16 @@ export class DormScene3DEngine {
         },
       );
     }
+  }
+
+  private emitBoardingPhaseIfChanged(
+    phase: 'none' | 'walking_to_door' | 'entering_car',
+  ): void {
+    if (this.lastNotifiedBoardingPhase === phase) {
+      return;
+    }
+    this.lastNotifiedBoardingPhase = phase;
+    this.callbacks.onBoardingPhaseChange?.(phase);
   }
 
   private applyVisualState(immediateEntities = false): void {
@@ -1504,6 +1522,9 @@ export class DormScene3DEngine {
     this.entitiesRig?.updateFrame(dtSeconds, this.elapsedSeconds);
     if (this.entitiesRig) {
       const entTel = this.entitiesRig.getEntityTelemetry();
+      if (typeof this.emitBoardingPhaseIfChanged === 'function') {
+        this.emitBoardingPhaseIfChanged(entTel.human.boardingPhase);
+      }
       this.apartmentRig?.setEntrywayDoorOpen(
         shouldOpenEntrywayDoorForTelemetry(entTel),
       );

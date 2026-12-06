@@ -397,6 +397,7 @@ export function reconcileHumanCarState(state: DormOSState): DormOSState {
           ...car,
           location: 'home',
           tripStatus: 'parked',
+          charging: car.batteryPercent >= 100 ? false : car.charging,
         }
       : {
           ...car,

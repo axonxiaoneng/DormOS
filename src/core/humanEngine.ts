@@ -1,6 +1,7 @@
 import type {
   CarState,
   DormEventType,
+  HomeSceneId,
   HumanActivity,
   HumanLocationId,
   HumanState,
@@ -327,6 +328,7 @@ export function planAutonomousTransition(
   prevHuman: HumanState,
   prevCar: CarState,
   targetSlot: ScheduleSlot,
+  activeScene?: HomeSceneId,
 ): AutonomousTransitionPlan {
   const locationChanged = prevHuman.location !== targetSlot.targetLocation;
   const activityChanged = prevHuman.activity !== targetSlot.activity;
@@ -337,8 +339,23 @@ export function planAutonomousTransition(
   const needsHumanUpdate = stateActuallyChanged || labelChanged;
 
   // Scenario B & D guard: if human is ALREADY in the exact target location/activity/inCar,
-  // never re-trigger automation rules or emit redundant transition events.
+  // never re-trigger automation rules or emit redundant transition events (except completing
+  // an unclosed departure after manual boarding when entering afternoon_board while home is still active).
   if (!stateActuallyChanged) {
+    if (
+      targetSlot.id === 'afternoon_board' &&
+      labelChanged &&
+      activeScene !== undefined &&
+      activeScene !== 'away' &&
+      prevHuman.scheduleLabel !== '15:00 经玄关准备出门'
+    ) {
+      return {
+        needsHumanUpdate: true,
+        stateActuallyChanged: false,
+        automationEvents: ['Human.LeftHome'],
+        busFallbackEvent: null,
+      };
+    }
     return {
       needsHumanUpdate,
       stateActuallyChanged: false,
@@ -358,7 +375,7 @@ export function planAutonomousTransition(
   const targetIsSleeping =
     targetSlot.targetLocation === 'bedroom' && targetSlot.activity === 'resting';
   const targetIsStudying = targetSlot.activity === 'studying';
-  const targetIsHome = !targetIsOutside && !targetIsReturning;
+  const targetIsHome = !targetIsOutside && !targetIsReturning && !targetIsLeaving;
   const targetIsAwakeAtHome = targetIsHome && !targetIsSleeping && !targetIsLeaving;
 
   const events: DormEventType[] = [];
@@ -394,7 +411,9 @@ export function planAutonomousTransition(
 
   // AUD-002: Jumping directly from inside home to outside/driving (or skipping afternoon_leave straight into afternoon_board) must still emit Human.LeftHome first
   if (
-    ((targetIsOutside && !prevBoardedFromSchedule) ||
+    ((targetIsOutside &&
+      (!prevBoardedFromSchedule ||
+        (activeScene !== undefined && activeScene !== 'away'))) ||
       targetSlot.id === 'afternoon_board') &&
     shouldEmitLeftHome(prevHuman)
   ) {

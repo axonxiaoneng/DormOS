@@ -1973,6 +1973,7 @@ export function buildProceduralEntities(
 
     // 1. Sync Human visibility, unified non-teleport boarding, & collision-validated doorway path
     const logicalTargetPose = resolveHumanPoseTarget(human, visibility);
+    const prevBoardingPhase = boardingPhase;
     const distToDriverDoor = Math.hypot(
       humanPos.x - ROOM_STAND_ANCHORS.garage.x,
       humanPos.z - ROOM_STAND_ANCHORS.garage.z,
@@ -2056,10 +2057,14 @@ export function buildProceduralEntities(
         settledPoseKind = targetPose.poseKind;
         applyHumanStaticPose(targetPose.poseKind, 0, false, 0, true);
       } else {
-        const wasHiddenInCarOrAway = !prevVisualStandingVisible;
+        const wasHiddenInCarOrAway =
+          !prevVisualStandingVisible || prevBoardingPhase === 'entering_car';
         const justExitedCarOrHidden =
           wasHiddenInCarOrAway &&
-          (prevHumanInCar || prevHumanLoc === 'outside' || !prevLogicalStandingVisible);
+          (prevHumanInCar ||
+            prevHumanLoc === 'outside' ||
+            !prevLogicalStandingVisible ||
+            prevBoardingPhase === 'entering_car');
 
         // S6-LOG-15: Only spawn beside the LHD driver door if character was hidden inside car / outside
         if (justExitedCarOrHidden) {
@@ -2412,6 +2417,8 @@ export function buildProceduralEntities(
             const dist = Math.hypot(dx, dz);
 
             if (dist <= remainingMove) {
+              const prevX = humanPos.x;
+              const prevZ = humanPos.z;
               const guarded = resolveStepAgainstColliders(
                 humanPos.x,
                 humanPos.z,
@@ -2423,6 +2430,10 @@ export function buildProceduralEntities(
               humanPos.x = guarded.x;
               humanPos.z = guarded.z;
               if (guarded.collided) {
+                if (Math.hypot(guarded.x - prevX, guarded.z - prevZ) < 1e-4) {
+                  waypointQueue = [];
+                  pathBlocked = true;
+                }
                 remainingMove = 0;
                 break;
               }
@@ -2432,6 +2443,8 @@ export function buildProceduralEntities(
               const ratio = remainingMove / dist;
               const candX = humanPos.x + dx * ratio;
               const candZ = humanPos.z + dz * ratio;
+              const prevX = humanPos.x;
+              const prevZ = humanPos.z;
               const guarded = resolveStepAgainstColliders(
                 humanPos.x,
                 humanPos.z,
@@ -2442,6 +2455,15 @@ export function buildProceduralEntities(
               );
               humanPos.x = guarded.x;
               humanPos.z = guarded.z;
+              if (
+                guarded.collided &&
+                Math.hypot(guarded.x - prevX, guarded.z - prevZ) < 1e-4
+              ) {
+                waypointQueue = [];
+                pathBlocked = true;
+                remainingMove = 0;
+                break;
+              }
               const desiredYaw = Math.atan2(dx, dz);
               humanYaw +=
                 normalizeAngleDelta(desiredYaw - humanYaw) *
@@ -2563,7 +2585,7 @@ export function buildProceduralEntities(
             : 1.85;
       humanLabelAnchor.set(humanPos.x, humanPos.y + labelHeadOffset, humanPos.z);
     } else if (seatedOccupantGroup.visible) {
-      humanLabelAnchor.set(carX, 1.65, PARKED_CAR_Z);
+      humanLabelAnchor.set(carX, 2.45, PARKED_CAR_Z);
     }
     carLabelAnchor.set(
       evRoot.visible ? carX : PARKED_CAR_X,
@@ -2832,13 +2854,15 @@ export function buildProceduralEntities(
         humanAssetState = 'glb_loaded';
         activeHumanClipName = null;
         activeHumanAction = null;
-        applyHumanStaticPose(
-          targetPose.poseKind,
-          0,
-          waypointQueue.length > 0,
-          0,
-          true,
-        );
+        if (!activeFurnitureAnim && boardingPhase !== 'entering_car') {
+          applyHumanStaticPose(
+            targetPose.poseKind,
+            0,
+            waypointQueue.length > 0,
+            0,
+            true,
+          );
+        }
         options?.onHumanAssetStateChange?.('glb_loaded');
       })
       .catch(() => {

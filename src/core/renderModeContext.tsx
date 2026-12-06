@@ -192,6 +192,14 @@ export function applyRenderPreferenceChange(
     : 'auto_3d';
 
   if (safePref === 'prefer_2d') {
+    if (
+      prev.preference === 'prefer_2d' &&
+      prev.runtimeRenderMode === 'svg_fallback' &&
+      prev.fallbackReason === 'user_prefer_2d' &&
+      prev.disposeRenderer === true
+    ) {
+      return prev;
+    }
     return {
       ...prev,
       preference: 'prefer_2d',
@@ -209,6 +217,16 @@ export function applyRenderPreferenceChange(
       fallbackReason: 'webgl_unsupported',
       disposeRenderer: true,
     };
+  }
+
+  if (
+    prev.preference === 'auto_3d' &&
+    prev.runtimeRenderMode === 'webgl_active' &&
+    !prev.disposeRenderer &&
+    prev.fallbackReason === null &&
+    prev.contextLostCount === 0
+  ) {
+    return prev;
   }
 
   return {
