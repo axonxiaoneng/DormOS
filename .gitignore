@@ -5,6 +5,9 @@ node_modules/
 dist/
 dist-ssr/
 
+# Archived release packages
+releases/
+
 # TypeScript incremental build caches
 *.tsbuildinfo
 
