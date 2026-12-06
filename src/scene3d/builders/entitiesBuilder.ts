@@ -1618,8 +1618,8 @@ export function buildProceduralEntities(
     if (isWalking) {
       if (hasGlbCharacter) {
         humanBodyPivot.position.set(0, 0, 0);
-        humanBodyPivot.rotation.set(0.05, 0, 0);
-        syncHumanSkeletalClip('walk', 1.55, false, false);
+        humanBodyPivot.rotation.set(0.03, 0, 0);
+        syncHumanSkeletalClip('walk', 1.12, false, false);
       } else {
         humanBodyPivot.position.set(0, Math.abs(Math.sin(walkCyclePhase)) * 0.045, 0);
         humanBodyPivot.rotation.set(0.08, 0, 0);
@@ -1636,10 +1636,10 @@ export function buildProceduralEntities(
     if (poseKind === 'sitting_sofa') {
       // Relaxed seating on living-room sofa chaise facing TV screen
       const sofaPose = resolveSofaSittingPose();
-      const breath = Math.sin(elapsedSeconds * 1.9) * 0.01;
+      const breath = Math.sin(elapsedSeconds * 1.9) * 0.008;
       if (hasGlbCharacter) {
-        humanBodyPivot.position.set(0, -0.04 + breath, 0);
-        humanBodyPivot.rotation.set(-0.06, 0, 0);
+        humanBodyPivot.position.set(0, -0.34 + breath, 0.08);
+        humanBodyPivot.rotation.set(-0.04, 0, 0);
         syncHumanSkeletalClip('sit', 1.0, true, elapsedSeconds === 0);
       } else {
         humanBodyPivot.position.set(0, sofaPose.pivotY + breath, 0);
@@ -1656,8 +1656,8 @@ export function buildProceduralEntities(
     if (poseKind === 'sitting_study') {
       // Seated on ergonomic chair facing monitor (-Z), subtle typing motion
       if (hasGlbCharacter) {
-        humanBodyPivot.position.set(0, -0.07, 0);
-        humanBodyPivot.rotation.set(0.05, 0, 0);
+        humanBodyPivot.position.set(0, -0.34, 0.04);
+        humanBodyPivot.rotation.set(0.03, 0, 0);
         syncHumanSkeletalClip('sit', 1.0, true, elapsedSeconds === 0);
       } else {
         humanBodyPivot.position.set(0, -0.32, 0);

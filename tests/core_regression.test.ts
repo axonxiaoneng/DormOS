@@ -10103,12 +10103,19 @@ async function runM6A1aAsyncTests(): Promise<void> {
         assert.equal((rig.root.getObjectByName('entity_human_left_leg') as Mesh).visible, false);
 
         let skinnedCount = 0;
+        let boneCount = 0;
         humanGlb.traverse((obj) => {
-          if ((obj as { isSkinnedMesh?: boolean }).isSkinnedMesh) {
+          const skinned = obj as {
+            isSkinnedMesh?: boolean;
+            skeleton?: { bones: unknown[] };
+          };
+          if (skinned.isSkinnedMesh) {
             skinnedCount += 1;
+            boneCount = skinned.skeleton?.bones.length ?? 0;
           }
         });
-        assert.equal(skinnedCount, 2, 'linqi_human.glb must preserve both SkinnedMeshes via SkeletonUtils.clone');
+        assert.equal(skinnedCount, 1, 'linqi_human.glb (characterMedium) must preserve its single SkinnedMesh via SkeletonUtils.clone');
+        assert.equal(boneCount, 45, 'linqi_human.glb must preserve the native 45-bone humanoid skeleton');
 
         rig.root.updateMatrixWorld(true);
         const hBox = new Box3().setFromObject(humanGlb);
