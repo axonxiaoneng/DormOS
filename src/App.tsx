@@ -21,6 +21,18 @@ function DormOSShell() {
     }
   }, [activePage]);
 
+  useEffect(() => {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    document.documentElement.classList.toggle('home-touch-lock', isHomeActive);
+    document.body.classList.toggle('home-touch-lock', isHomeActive);
+    return () => {
+      document.documentElement.classList.remove('home-touch-lock');
+      document.body.classList.remove('home-touch-lock');
+    };
+  }, [isHomeActive]);
+
   return (
     <>
       <AeroBackdrop />

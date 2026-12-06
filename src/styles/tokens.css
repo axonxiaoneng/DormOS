@@ -80,6 +80,9 @@
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
+  --host-top-safe: calc(
+    clamp(64px, 16.5vw, 76px) + env(safe-area-inset-top, 0px)
+  );
 
   --nav-mobile-height: 68px;
   --nav-desktop-width: 210px;
@@ -88,4 +91,10 @@
   --motion-ease: cubic-bezier(0.32, 0.72, 0, 1);
   --motion-fast: 180ms;
   --motion-base: 340ms;
+}
+
+@media (min-width: 761px) {
+  :root {
+    --host-top-safe: 0px;
+  }
 }

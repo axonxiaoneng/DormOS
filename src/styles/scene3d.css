@@ -34,6 +34,7 @@
   width: 100%;
   height: 100%;
   outline: none;
+  touch-action: none;
 }
 
 .scene3d-status-banner {
@@ -219,11 +220,16 @@
 
 @media (max-width: 760px) {
   .scene3d-status-banner {
+    top: calc(var(--host-top-safe) + 42px);
     max-width: calc(100% - 24px);
     white-space: normal;
     text-align: center;
     border-radius: 16px;
     line-height: 1.35;
+  }
+
+  .scene3d-fallback-pill {
+    top: calc(var(--host-top-safe) + 42px);
   }
 
   .scene3d-proj-label--room,

@@ -23,6 +23,16 @@ body {
   background-color: #dff5ff;
 }
 
+html.home-touch-lock,
+html.home-touch-lock body {
+  touch-action: none;
+  overscroll-behavior: none;
+}
+
+canvas {
+  touch-action: none;
+}
+
 body {
   background: radial-gradient(
       circle at 12% 8%,
@@ -67,7 +77,7 @@ body {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  padding-top: var(--safe-top);
+  padding-top: max(var(--safe-top), var(--host-top-safe));
   padding-bottom: calc(var(--nav-mobile-height) + var(--safe-bottom) + 12px);
 }
 
@@ -77,7 +87,8 @@ body {
   height: 100dvh;
   max-height: 100dvh;
   overflow: hidden;
-  touch-action: pan-x pan-y;
+  touch-action: none;
+  padding-top: 0;
   padding-bottom: calc(var(--nav-mobile-height) + var(--safe-bottom) + 8px);
 }
 
@@ -97,6 +108,10 @@ body {
 .app-shell.is-home-locked .main-content {
   height: 100%;
   overflow: hidden;
+}
+
+.app-shell.is-home-locked .app-layout {
+  padding-top: 0;
 }
 
 .main-content {
@@ -1175,7 +1190,7 @@ body {
 /* Compact Smart Camera HUD Pill (sits in open sky corner, zero obstruction) */
 .camera-hud-pill {
   position: absolute;
-  top: 6px;
+  top: calc(var(--host-top-safe) + 6px);
   left: 8px;
   z-index: 14;
   display: inline-flex;
@@ -1307,7 +1322,7 @@ body {
 
 .hero-hint-bar {
   position: absolute;
-  top: 42px;
+  top: calc(var(--host-top-safe) + 42px);
   right: auto;
   bottom: auto;
   left: 8px;

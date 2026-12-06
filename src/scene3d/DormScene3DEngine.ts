@@ -457,6 +457,7 @@ export class DormScene3DEngine {
       canvas.style.width = '100%';
       canvas.style.height = '100%';
       canvas.style.display = 'block';
+      canvas.style.touchAction = 'none';
       if (canvas.dataset) {
         canvas.dataset.resizeCount = '0';
       }
