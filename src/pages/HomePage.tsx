@@ -1,6 +1,4 @@
 import {
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
   useRef,
@@ -8,6 +6,7 @@ import {
   type CSSProperties,
 } from 'react';
 import { ApartmentIsoSvg } from '../components/ApartmentIsoSvg';
+import type { Apartment3DViewport as Viewport3D } from '../components/Apartment3DViewport';
 import {
   FloatingSmartControlPanel,
   type SheetDragMetrics,
@@ -26,13 +25,6 @@ import {
 } from '../core/renderModeContext';
 import { useDormOSActions, useDormOSCore } from '../core/store';
 
-// M6-A1b code splitting: load Three.js 3D viewport on demand so 2D / non-WebGL routes skip Three.js bundle
-const Apartment3DViewport = lazy(() =>
-  import('../components/Apartment3DViewport').then((mod) => ({
-    default: mod.Apartment3DViewport,
-  })),
-);
-
 export type { SheetDragMetrics };
 
 export interface HomePageProps {
@@ -45,6 +37,7 @@ const AUTO_FALLBACK_MESSAGES: Record<
 > = {
   webgl_unsupported: '当前环境不支持 WebGL，已自动切换至 2D 交互视图',
   webgl_init_failed: '3D 渲染初始化失败，已自动降级至 2D 交互视图',
+  scene_module_load_failed: '3D 资源加载失败，已切换至 2D 交互视图',
   context_lost_timeout: 'WebGL 上下文恢复超时，已自动降级至 2D 交互视图',
   context_lost_repeated: 'WebGL 上下文多次丢失，已自动降级至 2D 交互视图',
 };
@@ -57,8 +50,28 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
     fallbackReason,
     webglSupported,
     recoveryNonce,
+    reportWebGLInitFailed,
     retryWebGL,
   } = useRenderMode();
+  const [Apartment3DViewport, setApartment3DViewport] = useState<typeof Viewport3D | null>(null);
+  const use3D = runtimeRenderMode !== 'svg_fallback';
+
+  useEffect(() => {
+    if (!isHomeActive || !use3D || Apartment3DViewport) return;
+
+    let cancelled = false;
+    void import('../components/Apartment3DViewport').then(
+      ({ Apartment3DViewport: Viewport }) => {
+        if (!cancelled) setApartment3DViewport(() => Viewport);
+      },
+      () => {
+        if (!cancelled) reportWebGLInitFailed('scene_module_load_failed');
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [isHomeActive, use3D, recoveryNonce, Apartment3DViewport, reportWebGLInitFailed]);
 
   // Mobile portrait (<=760px) starts collapsed so the full centered apartment is hero; PC/PAD (>760px) starts expanded
   const [panelExpanded, setPanelExpanded] = useState<boolean>(() =>
@@ -440,7 +453,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
               onSelectHuman={camera.followHumanNow}
             />
           ) : (
-            <Suspense fallback={null}>
+            Apartment3DViewport && (
               <Apartment3DViewport
                 key={recoveryNonce}
                 isHomeActive={isHomeActive}
@@ -457,7 +470,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
                 onFocusDevice={camera.focusDevice}
                 onSelectHuman={camera.followHumanNow}
               />
-            </Suspense>
+            )
           )}
         </section>
       </div>
@@ -495,7 +508,7 @@ export function HomePage({ isHomeActive = true }: HomePageProps) {
                 className="camera-hud-action is-primary"
                 onClick={retryWebGL}
               >
-                恢复 3D
+                {fallbackReason === 'scene_module_load_failed' ? '重新加载页面' : '恢复 3D'}
               </button>
             )}
           </div>

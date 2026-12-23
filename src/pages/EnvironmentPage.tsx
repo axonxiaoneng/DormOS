@@ -27,6 +27,7 @@ const FALLBACK_REASON_LABELS: Record<Exclude<RenderFallbackReason, null>, string
   user_prefer_2d: '用户主动选择 2D 节能视图（已释放显存）',
   webgl_unsupported: '当前浏览器或设备不支持 WebGL',
   webgl_init_failed: 'WebGL 渲染器初始化失败，已自动降级',
+  scene_module_load_failed: '3D 资源加载失败，重新加载页面后可重试',
   context_lost_timeout: 'WebGL 上下文丢失超过 2 秒未恢复，已自动降级',
   context_lost_repeated: 'WebGL 上下文累计多次丢失，已锁定安全 2D 降级',
 };
@@ -82,6 +83,7 @@ export function EnvironmentPage() {
     runtimeRenderMode === 'svg_fallback' &&
     fallbackReason !== null &&
     fallbackReason !== 'user_prefer_2d' &&
+    fallbackReason !== 'scene_module_load_failed' &&
     fallbackReason !== 'webgl_unsupported';
 
   return (
@@ -247,9 +249,9 @@ export function EnvironmentPage() {
                     : ''
                 }`}
                 disabled={!webglSupported}
-                onClick={() => setRenderPreference('auto_3d')}
+                onClick={fallbackReason === 'scene_module_load_failed' ? retryWebGL : () => setRenderPreference('auto_3d')}
               >
-                自动 3D 视图
+                {fallbackReason === 'scene_module_load_failed' ? '重新加载页面' : '自动 3D 视图'}
               </button>
               <button
                 type="button"

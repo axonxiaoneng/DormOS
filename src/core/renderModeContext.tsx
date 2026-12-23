@@ -25,6 +25,7 @@ export type RenderFallbackReason =
   | 'user_prefer_2d'
   | 'webgl_unsupported'
   | 'webgl_init_failed'
+  | 'scene_module_load_failed'
   | 'context_lost_timeout'
   | 'context_lost_repeated';
 
@@ -242,6 +243,7 @@ export function applyRenderPreferenceChange(
 
 export function applyWebGLInitFailed(
   prev: RenderModeMachineState,
+  reason: 'webgl_init_failed' | 'scene_module_load_failed' = 'webgl_init_failed',
 ): RenderModeMachineState {
   if (prev.preference === 'prefer_2d') {
     return prev;
@@ -249,7 +251,7 @@ export function applyWebGLInitFailed(
   return {
     ...prev,
     runtimeRenderMode: 'svg_fallback',
-    fallbackReason: 'webgl_init_failed',
+    fallbackReason: reason,
     disposeRenderer: true,
   };
 }
@@ -368,7 +370,7 @@ export interface RenderModeController {
   getState: () => RenderModeMachineState;
   subscribe: (listener: (state: RenderModeMachineState) => void) => () => void;
   setRenderPreference: (nextPref: RenderPreference) => RenderModeMachineState;
-  reportWebGLInitFailed: () => RenderModeMachineState;
+  reportWebGLInitFailed: (reason?: 'scene_module_load_failed') => RenderModeMachineState;
   reportWebGLContextLost: () => RenderModeMachineState;
   reportWebGLContextRestored: () => RenderModeMachineState;
   retryWebGL: () => RenderModeMachineState;
@@ -451,8 +453,8 @@ export function createRenderModeController<TTimer = number>(
     },
     setRenderPreference: (nextPref) =>
       commit(applyRenderPreferenceChange(state, nextPref), 'cancel'),
-    reportWebGLInitFailed: () =>
-      commit(applyWebGLInitFailed(state), 'cancel'),
+    reportWebGLInitFailed: (reason) =>
+      commit(applyWebGLInitFailed(state, reason), 'cancel'),
     reportWebGLContextLost: () =>
       commit(applyWebGLContextLost(state), 'sync_watchdog'),
     reportWebGLContextRestored: () =>
@@ -518,7 +520,7 @@ export function subscribeWebGLContextCount(
 export interface RenderModeContextValue extends RenderModeMachineState {
   activeWebGLContexts: number;
   setRenderPreference: (pref: RenderPreference) => void;
-  reportWebGLInitFailed: () => void;
+  reportWebGLInitFailed: (reason?: 'scene_module_load_failed') => void;
   reportWebGLContextLost: () => void;
   reportWebGLContextRestored: () => void;
   retryWebGL: () => void;
@@ -580,8 +582,8 @@ export function RenderModeProvider({ children }: { children: React.ReactNode }) 
     [controller],
   );
 
-  const reportWebGLInitFailed = useCallback(() => {
-    controller.reportWebGLInitFailed();
+  const reportWebGLInitFailed = useCallback((reason?: 'scene_module_load_failed') => {
+    controller.reportWebGLInitFailed(reason);
   }, [controller]);
 
   const reportWebGLContextLost = useCallback(() => {
@@ -594,6 +596,10 @@ export function RenderModeProvider({ children }: { children: React.ReactNode }) 
 
   const retryWebGL = useCallback(() => {
     saveRenderPreference('auto_3d');
+    if (controller.getState().fallbackReason === 'scene_module_load_failed') {
+      window.location.reload();
+      return;
+    }
     controller.retryWebGL();
   }, [controller]);
 

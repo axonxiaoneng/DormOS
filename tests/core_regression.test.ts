@@ -12178,6 +12178,25 @@ runTest('M02-02', 'Both renderers resolve TV channels including persisted labels
   assert.equal(resolveTvChannelKey(''), 'sky');
 });
 
+runTest('M03-01', 'Scene chunk failure uses the 2D fallback and preserves an explicit 2D preference', () => {
+  const active = createInitialRenderModeState('auto_3d', true);
+  const controller = createRenderModeController({
+    initialState: active,
+    setTimer: () => 1,
+    clearTimer: () => {},
+  });
+  const failed = controller.reportWebGLInitFailed('scene_module_load_failed');
+  assert.equal(failed.runtimeRenderMode, 'svg_fallback');
+  assert.equal(failed.fallbackReason, 'scene_module_load_failed');
+  assert.equal(failed.disposeRenderer, true);
+  assert.equal(failed.preference, 'auto_3d');
+
+  const preferred = controller.setRenderPreference('prefer_2d');
+  assert.equal(controller.reportWebGLInitFailed('scene_module_load_failed'), preferred);
+  assert.equal(controller.reset().runtimeRenderMode, 'webgl_active');
+  controller.dispose();
+});
+
 void runM6A1aAsyncTests().then(() => {
   const passedCount = records.filter((r) => r.passed).length;
   const failed = records.filter((r) => !r.passed);
