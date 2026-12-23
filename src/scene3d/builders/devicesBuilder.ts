@@ -28,6 +28,7 @@ import {
   UnsignedByteType,
   Vector3,
 } from 'three';
+import { resolveTvChannelKey, STUDY_PLUG_POSITION } from '../../core/sceneAppearance';
 import type {
   AirConditionerDevice,
   RoomId,
@@ -568,12 +569,6 @@ function createTvChannelTexture(
   const tex = new CanvasTexture(canvas);
   tex.colorSpace = SRGBColorSpace;
   return tex;
-}
-
-function resolveTvChannelKey(channel: string): 'sky' | 'ocean' | 'city' {
-  if (channel.includes('海洋') || channel.includes('珊瑚')) return 'ocean';
-  if (channel.includes('未来') || channel.includes('都市')) return 'city';
-  return 'sky';
 }
 
 function createInvisibleHitbox(
@@ -1547,7 +1542,7 @@ export function buildProceduralDevices(
     plugBodyMat,
   );
   // ADV-11: Rest flush on the glass study desk top (x:[7.525,10.575], top y=0.975, z:[0.89,2.21])
-  plugBody.position.set(10.22, 1.065, 1.88);
+  plugBody.position.set(STUDY_PLUG_POSITION.x, 1.065, STUDY_PLUG_POSITION.z);
   plugBody.name = 'device_plug_study';
   root.add(plugBody);
 
@@ -1568,7 +1563,7 @@ export function buildProceduralDevices(
   studyMonitorScreen.name = 'study_monitor_screen';
   root.add(studyMonitorScreen);
 
-  registerDeviceHitbox('plug_study', 'study', 1.3, 1.3, 1.3, 10.22, 1.08, 1.88);
+  registerDeviceHitbox('plug_study', 'study', 1.3, 1.3, 1.3, STUDY_PLUG_POSITION.x, 1.08, STUDY_PLUG_POSITION.z);
 
   // =========================================================================
   // 6. ENTRYWAY HUMAN PRESENCE SENSOR & ANIMATED PULSE RING

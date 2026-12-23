@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { resolveSvgDayPhase, resolveTvChannelKey } from '../src/core/sceneAppearance';
 import {
   applyDevicePatch,
   evaluateAutomationRulesDetailed,
@@ -12157,6 +12158,25 @@ runTest('FA-13', 'Final audit: Cancelling entering_car unblocks walk, seated hum
 // =========================================================================
 // Report Summary
 // =========================================================================
+
+runTest('M02-01', 'SVG daylight phases track the 3D solar arc at clock presets and at its endpoints', () => {
+  assert.equal(resolveSvgDayPhase(0), 'night');
+  assert.equal(resolveSvgDayPhase(330), 'night');
+  assert.equal(resolveSvgDayPhase(425), 'twilight');
+  assert.equal(resolveSvgDayPhase(570), 'day');
+  assert.equal(resolveSvgDayPhase(1090), 'twilight');
+  assert.equal(resolveSvgDayPhase(1140), 'night');
+  assert.equal(resolveSvgDayPhase(1360), 'night');
+});
+
+runTest('M02-02', 'Both renderers resolve TV channels including persisted labels and the default', () => {
+  assert.equal(resolveTvChannelKey('晴空自然景观'), 'sky');
+  assert.equal(resolveTvChannelKey('海洋珊瑚水景'), 'ocean');
+  assert.equal(resolveTvChannelKey('珊瑚'), 'ocean');
+  assert.equal(resolveTvChannelKey('未来生态都市'), 'city');
+  assert.equal(resolveTvChannelKey('都市'), 'city');
+  assert.equal(resolveTvChannelKey(''), 'sky');
+});
 
 void runM6A1aAsyncTests().then(() => {
   const passedCount = records.filter((r) => r.passed).length;

@@ -20,6 +20,7 @@ import {
   PlaneGeometry,
   Texture,
 } from 'three';
+import { SOLAR_DAWN_MINUTE, SOLAR_DAYLIGHT_BLEND_LIMIT, SOLAR_DUSK_MINUTE } from '../../core/sceneAppearance';
 import type { RoomId, WeatherKind } from '../../types/dormos';
 import {
   createGlbAssetRegistry,
@@ -1175,8 +1176,8 @@ export function buildProceduralApartment(
   const nightGroundColor = new Color(0x0f2942);
   const dayGroundColor = new Color();
 
-  const DAWN_HOUR = 5.5; // 05:30
-  const DUSK_HOUR = 19.0; // 19:00
+  const DAWN_HOUR = SOLAR_DAWN_MINUTE / 60;
+  const DUSK_HOUR = SOLAR_DUSK_MINUTE / 60;
   const DAY_SPAN_HOURS = DUSK_HOUR - DAWN_HOUR; // 13.5h
   const NIGHT_SPAN_HOURS = 24 - DAY_SPAN_HOURS; // 10.5h
   const RAIN_MIN_Y = 0.2;
@@ -1258,7 +1259,7 @@ export function buildProceduralApartment(
       weather === 'sunny' ? 1.0 : weather === 'cloudy' ? 0.68 : 0.46;
 
     // C1-continuous blending across Night <-> Golden Twilight (07:05 & 18:10) <-> Daytime
-    const dayWeight = smoothstep(0.0, 0.56, solarSin);
+    const dayWeight = smoothstep(0.0, SOLAR_DAYLIGHT_BLEND_LIMIT, solarSin);
     const twilightBell = 4 * dayWeight * (1 - dayWeight);
     const twilightTintStrength =
       weather === 'sunny' ? 0.92 : weather === 'cloudy' ? 0.5 : 0.3;

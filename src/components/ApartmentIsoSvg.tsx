@@ -22,7 +22,8 @@ import {
 } from '../core/cameraController';
 import { resolveEntityVisibility } from '../core/entityVisibility';
 import { ACTIVITY_META, getHumanFocusGridPoint } from '../core/humanEngine';
-import { useDormOSActions, useDormOSCore } from '../core/store';
+import { resolveSvgDayPhase, resolveTvChannelKey, STUDY_PLUG_POSITION } from '../core/sceneAppearance';
+import { useDormOSActions, useDormOSClock, useDormOSCore } from '../core/store';
 import type {
   AirConditionerDevice,
   RoomId,
@@ -30,6 +31,7 @@ import type {
   SmartLightDevice,
   SmartPlugDevice,
   SmartTvDevice,
+  WeatherKind,
 } from '../types/dormos';
 
 // Clean 2:1 isometric projection helper (uses shared cameraController constants)
@@ -40,6 +42,74 @@ const STEP_Y = ISO_STEP_Y;
 const STEP_Z = ISO_STEP_Z;
 
 const PAN_THRESHOLD_PX = 6;
+
+const WINDOW_PALETTES = {
+  night: {
+    sunny: ['#172c4e', '#315481', '#82a5cb'],
+    cloudy: ['#192a43', '#3b4b65', '#72839e'],
+    rainy: ['#162436', '#35465d', '#657e96'],
+  },
+  twilight: {
+    sunny: ['#718cbb', '#f4b387', '#fef3c7'],
+    cloudy: ['#617691', '#9daac2', '#dce4ed'],
+    rainy: ['#465d77', '#748ba6', '#9cafc3'],
+  },
+  day: {
+    sunny: ['#38bdf8', '#bae6fd', '#e0f2fe'],
+    cloudy: ['#849db7', '#b6c8da', '#e1eafa'],
+    rainy: ['#4b6684', '#86a3bd', '#becfdf'],
+  },
+} as const;
+
+function SvgEnvironmentDefs({ weather }: { weather: WeatherKind }) {
+  const { simMinutes } = useDormOSClock();
+  return <SvgEnvironmentPalette phase={resolveSvgDayPhase(simMinutes)} weather={weather} />;
+}
+
+// Keep the 1 Hz clock subscription out of the interactive apartment tree.
+const SvgEnvironmentPalette = memo(function SvgEnvironmentPalette({
+  phase,
+  weather,
+}: {
+  phase: ReturnType<typeof resolveSvgDayPhase>;
+  weather: WeatherKind;
+}) {
+  const [top, middle, bottom] = WINDOW_PALETTES[phase][weather];
+  const weatherLight = weather === 'sunny' ? 1 : weather === 'cloudy' ? 0.52 : 0.22;
+  const sunBeam = (phase === 'night' ? 0 : phase === 'twilight' ? 0.55 : 1) * weatherLight;
+
+  return (
+    <>
+      <linearGradient id="windowSkyTint" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stopColor={top} stopOpacity={phase === 'night' ? 0.94 : 0.72} />
+        <stop offset="52%" stopColor={middle} stopOpacity={phase === 'night' ? 0.92 : 0.65} />
+        <stop offset="100%" stopColor={bottom} stopOpacity={phase === 'night' ? 0.85 : 0.52} />
+      </linearGradient>
+      <pattern id="windowSky" width="1" height="1" patternContentUnits="objectBoundingBox">
+        <rect width="1" height="1" fill="url(#windowSkyTint)" />
+        {weather === 'rainy' && (
+          <path
+            d="M.13 .28l-.045 .19 M.26 .53l-.045 .19 M.36 .29l-.045 .19 M.52 .43l-.045 .19 M.61 .18l-.045 .19 M.7 .63l-.045 .19 M.8 .38l-.045 .19 M.94 .63l-.045 .19"
+            stroke="#dbeafe"
+            strokeOpacity="0.62"
+            strokeWidth="0.012"
+          />
+        )}
+      </pattern>
+      <linearGradient id="sunBeamGrad" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stopColor={phase === 'twilight' ? '#fed7aa' : '#fef9c3'} stopOpacity={0.62 * sunBeam} />
+        <stop offset="55%" stopColor="#ffffff" stopOpacity={0.34 * sunBeam} />
+        <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+      </linearGradient>
+    </>
+  );
+});
+
+const TV_GRADIENTS = {
+  sky: ['#38bdf8', '#22c3c9', '#4ade80'],
+  ocean: ['#22d3ee', '#0284c7', '#0c4a6e'],
+  city: ['#075985', '#38bdf8', '#34d399'],
+} as const;
 
 interface RenderedCamera {
   x: number;
@@ -1059,6 +1129,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
   const [humanX, humanY] = pt(humanAnchor.x, humanAnchor.y, 0);
   const entityVisibility = resolveEntityVisibility(state.human, state.car);
   const carAtHome = entityVisibility.showCarAtBay;
+  const [plugX, plugY] = pt(STUDY_PLUG_POSITION.x, STUDY_PLUG_POSITION.z, 1.1);
   const humanBadgeText = `${state.human.name} · ${
     ACTIVITY_META[state.human.activity]?.shortLabel ?? '居家'
   }`;
@@ -1111,16 +1182,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
           <stop offset="55%" stopColor="#ecfdf5" stopOpacity="0.88" />
           <stop offset="100%" stopColor="#d8f5ea" stopOpacity="0.86" />
         </linearGradient>
-        <linearGradient id="windowSky" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.72" />
-          <stop offset="52%" stopColor="#bae6fd" stopOpacity="0.65" />
-          <stop offset="100%" stopColor="#e0f2fe" stopOpacity="0.52" />
-        </linearGradient>
-        <linearGradient id="sunBeamGrad" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#fef9c3" stopOpacity="0.62" />
-          <stop offset="55%" stopColor="#ffffff" stopOpacity="0.34" />
-          <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-        </linearGradient>
+        <SvgEnvironmentDefs weather={state.environment.weather} />
         <linearGradient id="curtainFabric" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor="#ffffff" stopOpacity="0.96" />
           <stop offset="100%" stopColor="#cdeeff" stopOpacity="0.92" />
@@ -1134,11 +1196,13 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
           <stop offset="0%" stopColor="#7dd3fc" />
           <stop offset="100%" stopColor="#0ea5e9" />
         </linearGradient>
-        <linearGradient id="tvVista" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#38bdf8" />
-          <stop offset="52%" stopColor="#22c3c9" />
-          <stop offset="100%" stopColor="#4ade80" />
-        </linearGradient>
+        {Object.entries(TV_GRADIENTS).map(([channel, [top, middle, bottom]]) => (
+          <linearGradient key={channel} id={`tv-${channel}`} x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor={top} />
+            <stop offset="52%" stopColor={middle} />
+            <stop offset="100%" stopColor={bottom} />
+          </linearGradient>
+        ))}
         <linearGradient id="evPaint" x1="0" y1="0" x2="1" y2="1">
           <stop offset="0%" stopColor="#ffffff" />
           <stop offset="45%" stopColor="#cdeeff" />
@@ -1412,7 +1476,7 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         <polygon
           className="svg-smooth"
           points={poly([[8.3, 1.15, 1.3], [9.9, 1.15, 1.3], [9.9, 1.15, 2.4], [8.3, 1.15, 2.4]])}
-          fill={plugStudy?.on ? 'url(#tvVista)' : '#1e293b'}
+          fill={plugStudy?.on ? 'url(#tv-sky)' : '#1e293b'}
           stroke="#ffffff"
           strokeWidth="1.4"
         />
@@ -1465,8 +1529,8 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         onKeyDown={handleDeviceKey('plug_study')}
       >
         <rect
-          x={pt(11.1, 1.9, 0.9)[0] - 16}
-          y={pt(11.1, 1.9, 0.9)[1] - 11}
+          x={plugX - 19}
+          y={plugY - 22}
           width="38"
           height="22"
           rx="11"
@@ -1476,14 +1540,14 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
           strokeWidth={selectedDeviceId === 'plug_study' ? 2.4 : 1.5}
         />
         <circle
-          cx={pt(11.1, 1.9, 0.9)[0] - 6}
-          cy={pt(11.1, 1.9, 0.9)[1]}
+          cx={plugX - 9}
+          cy={plugY - 11}
           r="3.8"
           fill={plugStudy?.on ? '#22c55e' : '#94a3b8'}
         />
         <text
-          x={pt(11.1, 1.9, 0.9)[0] + 10}
-          y={pt(11.1, 1.9, 0.9)[1] + 3.5}
+          x={plugX + 7}
+          y={plugY - 7.5}
           textAnchor="middle"
           fontSize="9.5"
           fontWeight="800"
@@ -1733,13 +1797,8 @@ export const ApartmentIsoSvg = memo(function ApartmentIsoSvg({
         <polygon
           className="svg-smooth"
           points={poly([[9.95, 6.55, 0.7], [9.95, 8.25, 0.7], [9.95, 8.25, 2.05], [9.95, 6.55, 2.05]])}
-          fill={
-            tvLiving?.on
-              ? tvLiving.playing
-                ? 'url(#tvVista)'
-                : '#38bdf8'
-              : '#1e293b'
-          }
+          fill={tvLiving?.on ? `url(#tv-${resolveTvChannelKey(tvLiving.channel)})` : '#1e293b'}
+          fillOpacity={tvLiving?.on && !tvLiving.playing ? 0.55 : 1}
           stroke={selectedDeviceId === 'tv_living' ? '#0ea5e9' : '#ffffff'}
           strokeWidth={selectedDeviceId === 'tv_living' ? 2.6 : 1.5}
         />
