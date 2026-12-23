@@ -1914,6 +1914,10 @@ export function createActionDispatcher(deps: ActionDispatcherDeps) {
           isFirst = false;
         }
 
+        // Start the new history after any preceding action's entire batch, before publishing the reset event.
+        if (currentAction.type === 'RESET_STATE') {
+          deps.eventBus.clearHistory();
+        }
         // Complete publishing the entire event batch for currentAction BEFORE popping next re-entrant action
         for (const evt of emittedEvents) {
           deps.eventBus.publish(evt);
@@ -2294,6 +2298,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       getState: () => stateRef.current,
       executeStep: (step) => executeTripDemoStepRef.current(step),
       onRunningChange: setTripDemoRunning,
+      readPageVisibility: () => typeof document === 'undefined' || !document.hidden,
     });
   }
 
@@ -2502,9 +2507,12 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     const handleVisibility = () => {
-      setIsPageVisible(!document.hidden);
+      const visible = !document.hidden;
+      tripDemoRef.current?.setPageVisible(visible);
+      setIsPageVisible(visible);
     };
     document.addEventListener('visibilitychange', handleVisibility);
+    handleVisibility();
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
     };
@@ -2522,7 +2530,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     const timer = window.setInterval(() => {
-      dispatchAction({ type: 'CAR_CHARGE_TICK' });
+      if (!document.hidden) dispatchAction({ type: 'CAR_CHARGE_TICK' });
     }, 3500);
     return () => window.clearInterval(timer);
   }, [canChargeTick, dispatchAction]);
@@ -2536,6 +2544,7 @@ export function DormOSProvider({ children }: { children: React.ReactNode }) {
     }
 
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       const stepMinutes = stateRef.current.environment.timeScale;
       dispatchAction({ type: 'TICK_SIMULATION', deltaMinutes: stepMinutes });
     }, 1000);

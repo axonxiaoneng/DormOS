@@ -1979,6 +1979,7 @@ function createProviderDemoHarness(initial: DormOSState, timers: ReturnType<type
     onRunningChange: (r) => runningHistory.push(r),
     setTimer: timers.setTimer,
     clearTimer: timers.clearTimer,
+    now: timers.getNow,
   });
 
   // Public manual overrides (mirror DormOSProvider: stop demo first, check exact same guards)
@@ -2397,6 +2398,107 @@ runTest('VL-05', 'AUD-008: RESET_STATE cleans demo & runId generation guard prev
   reentrantCoord.start();
   assert.equal(reentrantRunning, false);
   assert.equal(reentrantTimers.pendingCount(), 0);
+});
+
+runTest('M01-01', 'Trip pauses each pending step and resumes once with its remaining foreground delay', () => {
+  const timers = createFakeTimerHarness();
+  const initial = createInitialState();
+  const demo = createProviderDemoHarness(initial, timers);
+  const referenceTimers = createFakeTimerHarness();
+  const reference = createProviderDemoHarness(initial, referenceTimers);
+  demo.coordinator.start();
+  reference.coordinator.start();
+
+  for (const [delay, location] of [[1400, 'away'], [2000, 'approaching'], [2000, 'home']] as const) {
+    timers.advanceBy(300);
+    const stateAtHide = demo.getState();
+    const eventsAtHide = [...demo.observedEvents];
+    demo.coordinator.setPageVisible(false);
+    demo.coordinator.setPageVisible(false);
+    assert.equal(timers.pendingCount(), 0);
+    timers.advanceBy(8000);
+    assert.equal(demo.getState(), stateAtHide);
+    assert.deepEqual(demo.observedEvents, eventsAtHide);
+    assert.equal(demo.coordinator.isRunning(), true);
+
+    demo.coordinator.setPageVisible(true);
+    demo.coordinator.setPageVisible(true);
+    assert.equal(timers.pendingCount(), 1);
+    timers.advanceBy(delay - 301);
+    assert.equal(demo.getState(), stateAtHide);
+    timers.advanceBy(1);
+    referenceTimers.advanceBy(delay);
+    assert.equal(demo.getState().car.location, location);
+    assert.deepEqual(demo.getState(), reference.getState());
+    assert.deepEqual(demo.observedEvents, reference.observedEvents);
+  }
+  assert.deepEqual(demo.runningHistory, [true, false]);
+  assert.equal(timers.pendingCount(), 0);
+});
+
+runTest('M01-02', 'Visibility, cancellation and reset invalidate queued trip callbacks including same-run callbacks', () => {
+  const harness = createFakeTimerHarness();
+  const demo = createProviderDemoHarness(createInitialState(), harness);
+  demo.coordinator.start();
+  demo.coordinator.setPageVisible(false);
+  demo.manualReset();
+  const resetState = demo.getState();
+  demo.coordinator.setPageVisible(true);
+  harness.advanceBy(6000);
+  assert.equal(demo.getState(), resetState);
+  assert.equal(resetState.human.location, 'living');
+  assert.deepEqual(demo.observedEvents, ['Human.EnteredCar']);
+  demo.coordinator.start();
+  demo.coordinator.setPageVisible(false);
+  demo.manualMoveHuman('study');
+  demo.coordinator.setPageVisible(true);
+  harness.advanceBy(6000);
+  assert.equal(demo.getState().human.location, 'study');
+  assert.equal(demo.getState().car.location, 'home');
+
+  const callbacks: (() => void)[] = [];
+  const steps: TripDemoStepKind[] = [];
+  const cleared: number[] = [];
+  let visible = true;
+  let now = 0;
+  const boarded = dormOSReducer(createInitialState(), { type: 'CAR_BOARD' });
+  const coordinator = createTripDemoCoordinator({
+    getState: () => boarded,
+    executeStep: (step) => {
+      steps.push(step);
+      return true;
+    },
+    onRunningChange: () => {},
+    setTimer: (fn) => callbacks.push(fn),
+    clearTimer: (id) => cleared.push(id),
+    now: () => now,
+    readPageVisibility: () => visible,
+  });
+  coordinator.start();
+  assert.deepEqual(steps, ['start_trip']);
+  now = 500;
+  visible = false;
+  coordinator.setPageVisible(false);
+  visible = true;
+  coordinator.setPageVisible(true);
+  callbacks[0]();
+  assert.deepEqual(steps, ['start_trip']);
+  assert.deepEqual(cleared, [1]);
+
+  // A timer becomes runnable before the browser dispatches visibilitychange.
+  now = 2000;
+  visible = false;
+  callbacks[1]();
+  coordinator.setPageVisible(false);
+  assert.deepEqual(steps, ['start_trip']);
+  visible = true;
+  coordinator.setPageVisible(true);
+  callbacks[2]();
+  assert.deepEqual(steps, ['start_trip', 'approach']);
+  coordinator.stop();
+  callbacks[3]();
+  assert.deepEqual(cleared, [1, 4]);
+  assert.deepEqual(steps, ['start_trip', 'approach']);
 });
 
 runTest('VL-06', 'AUD-008: Mid-demo precondition divergence triggers automatic fail-safe abort with zero phantom events', () => {
@@ -12158,6 +12260,60 @@ runTest('FA-13', 'Final audit: Cancelling entering_car unblocks walk, seated hum
 // =========================================================================
 // Report Summary
 // =========================================================================
+
+runTest('M01-03', 'A re-entrant reset clears completed event history, keeps diagnostics and preserves later rule dispatch', () => {
+  const bus = new DormEventBus();
+  let state = createInitialState();
+  const fresh = createInitialState();
+  const dispatcher = createActionDispatcher({
+    eventBus: bus,
+    getState: () => state,
+    commitState: (next) => { state = next; },
+  });
+  const events: string[] = [];
+  const historyAtPublish: string[][] = [];
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    bus.emit({ type: 'System.Initialized', source: 'system', simMinutes: 570 });
+    const unsubscribe = bus.subscribe('Human.LeftHome', () => {
+      dispatcher.dispatchAction({ type: 'RESET_STATE', nextState: fresh });
+      throw new Error('test listener diagnostic');
+    });
+    const resetSnapshots: DormOSState[] = [];
+    bus.subscribe('System.Initialized', () => {
+      resetSnapshots.push(state);
+      dispatcher.dispatchAction({ type: 'SET_WEATHER', weather: 'cloudy' });
+    });
+    bus.subscribe('*', (event) => {
+      events.push(event.type);
+      historyAtPublish.push(bus.getHistory().map(({ type }) => type));
+    });
+    dispatcher.dispatchAction({ type: 'MANUAL_LEAVE_HOME' });
+    unsubscribe();
+    const resetIndex = events.indexOf('System.Initialized');
+    assert.ok(resetIndex > 1);
+    assert.equal(events[0], 'Human.LeftHome');
+    assert.ok(events.slice(0, resetIndex).includes('Scene.Activated'));
+    assert.equal(historyAtPublish[resetIndex - 1].filter((type) => type === 'System.Initialized').length, 1);
+    assert.deepEqual(historyAtPublish[resetIndex], ['System.Initialized']);
+    assert.deepEqual(events.slice(resetIndex), ['System.Initialized', 'Environment.Updated']);
+    assert.deepEqual(resetSnapshots, [fresh]);
+    assert.deepEqual(bus.getHistory().map(({ type }) => type), ['Environment.Updated', 'System.Initialized']);
+    assert.equal(bus.getHistory()[1].payload.reset, true);
+    assert.equal(bus.getListenerErrors().length, 1);
+    assert.equal(bus.getListenerErrors()[0].eventType, 'Human.LeftHome');
+    assert.deepEqual(state.automation.logs, fresh.automation.logs);
+    assert.equal(state.environment.weather, 'cloudy');
+
+    dispatcher.dispatchAction({ type: 'MANUAL_LEAVE_HOME' });
+    assert.ok(state.automation.logs.some(({ eventType }) => eventType === 'Human.LeftHome'));
+    assert.ok(bus.getHistory().some(({ type }) => type === 'Scene.Activated'));
+    assert.equal(bus.getListenerErrors().length, 1);
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
 
 runTest('M02-01', 'SVG daylight phases track the 3D solar arc at clock presets and at its endpoints', () => {
   assert.equal(resolveSvgDayPhase(0), 'night');

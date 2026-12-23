@@ -17,11 +17,14 @@ export interface TripDemoCoordinatorDeps {
   onRunningChange: (running: boolean) => void;
   setTimer?: (fn: () => void, ms: number) => number;
   clearTimer?: (id: number) => void;
+  now?: () => number;
+  readPageVisibility?: () => boolean;
 }
 
 export interface TripDemoCoordinator {
   start: () => boolean;
   stop: () => void;
+  setPageVisible: (visible: boolean) => void;
   isRunning: () => boolean;
   getRunId: () => number;
 }
@@ -58,6 +61,7 @@ export function planTripDemoSteps(
  * Global chained-timer trip demo coordinator (AUD-008):
  * - Single active timer handle at any time (no timer array drift)
  * - Monotonic runId generation guard blocks all stale or re-entrant callbacks
+ * - Hidden pages retain only the pending step and its remaining foreground delay
  * - Automatic fail-safe abort if any step fails its state precondition
  * - Injectable timer primitives for deterministic Node unit testing
  */
@@ -81,9 +85,13 @@ export function createTripDemoCoordinator(
       }
     });
 
+  const now = deps.now ?? (() => performance.now());
+  const readPageVisibility = deps.readPageVisibility ?? (() => true);
   let runId = 0;
   let running = false;
-  let timerId: number | null = null;
+  let pageVisible = readPageVisibility();
+  let pending: { execute: () => void; remainingMs: number } | null = null;
+  let timer: { id: number; dueAt: number } | null = null;
 
   const setRunning = (next: boolean) => {
     if (running !== next) {
@@ -92,13 +100,53 @@ export function createTripDemoCoordinator(
     }
   };
 
+  const cancelPendingTimer = () => {
+    if (timer) {
+      const { id } = timer;
+      timer = null;
+      cancelTimer(id);
+    }
+  };
+
   const stop = () => {
     runId += 1;
-    if (timerId !== null) {
-      cancelTimer(timerId);
-      timerId = null;
-    }
+    pending = null;
+    cancelPendingTimer();
     setRunning(false);
+  };
+
+  const armPendingTimer = () => {
+    const step = pending;
+    if (!pageVisible || !step || timer) return;
+
+    const dueAt = now() + step.remainingMs;
+    const id = scheduleTimer(() => {
+      if (timer !== armed) return;
+      timer = null;
+      // The timer task can run before the queued visibilitychange handler.
+      if (!readPageVisibility()) {
+        pageVisible = false;
+        step.remainingMs = Math.max(0, dueAt - now());
+        return;
+      }
+      pending = null;
+      step.execute();
+    }, step.remainingMs);
+    const armed = { id, dueAt };
+    timer = armed;
+  };
+
+  const setPageVisible = (visible: boolean) => {
+    if (pageVisible === visible) return;
+    pageVisible = visible;
+    if (visible) {
+      armPendingTimer();
+    } else {
+      if (pending && timer) {
+        pending.remainingMs = Math.max(0, timer.dueAt - now());
+      }
+      cancelPendingTimer();
+    }
   };
 
   const runIndex = (activeRunId: number, steps: TripDemoStep[], idx: number) => {
@@ -112,16 +160,15 @@ export function createTripDemoCoordinator(
     }
 
     if (!ok || idx + 1 >= steps.length) {
-      timerId = null;
       setRunning(false);
       return;
     }
 
-    const nextStep = steps[idx + 1];
-    timerId = scheduleTimer(() => {
-      timerId = null;
-      runIndex(activeRunId, steps, idx + 1);
-    }, nextStep.delayMs);
+    pending = {
+      execute: () => runIndex(activeRunId, steps, idx + 1),
+      remainingMs: steps[idx + 1].delayMs,
+    };
+    armPendingTimer();
   };
 
   const start = (): boolean => {
@@ -133,13 +180,21 @@ export function createTripDemoCoordinator(
     }
     const activeRunId = ++runId;
     setRunning(true);
-    runIndex(activeRunId, steps, 0);
+    if (runId !== activeRunId) return true;
+
+    if (pageVisible && readPageVisibility()) {
+      runIndex(activeRunId, steps, 0);
+    } else {
+      pageVisible = false;
+      pending = { execute: () => runIndex(activeRunId, steps, 0), remainingMs: 0 };
+    }
     return true;
   };
 
   return {
     start,
     stop,
+    setPageVisible,
     isRunning: () => running,
     getRunId: () => runId,
   };

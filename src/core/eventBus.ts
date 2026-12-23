@@ -133,6 +133,10 @@ export class DormEventBus {
     return this.history;
   }
 
+  clearHistory(): void {
+    this.history = [];
+  }
+
   getListenerErrors(): readonly EventListenerError[] {
     return this.listenerErrors;
   }
